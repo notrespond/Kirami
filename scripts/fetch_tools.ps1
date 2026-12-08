@@ -12,7 +12,7 @@ param(
     [switch]$SkipExisting,
     [switch]$FolderPickerOnly,
     [string]$Aria2Url = "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip",
-    [string]$FfmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+    [string]$FfmpegUrl = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,12 +22,22 @@ $root = Split-Path -Parent $PSScriptRoot
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("kirami-tools-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 
-function Invoke-DownloadFile([string]$Url, [string]$OutFile) {
-    Write-Host "Downloading: $Url" -ForegroundColor Cyan
-    & curl.exe --fail --location --show-error --connect-timeout 20 --max-time 300 --output $OutFile $Url
-    if ($LASTEXITCODE -ne 0) {
-        throw "Download failed ($LASTEXITCODE): $Url"
+function Invoke-DownloadFile([string[]]$Urls, [string]$OutFile) {
+    $lastError = $null
+    foreach ($url in $Urls) {
+        if ([string]::IsNullOrWhiteSpace($url)) { continue }
+        Write-Host "Downloading: $url" -ForegroundColor Cyan
+        & curl.exe --fail --location --show-error --retry 3 --retry-delay 3 --retry-all-errors --connect-timeout 20 --max-time 300 --output $OutFile $url
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $OutFile)) {
+            return
+        }
+        $lastError = "Download failed ($LASTEXITCODE): $url"
+        Write-Warning $lastError
+        if (Test-Path -LiteralPath $OutFile) {
+            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+        }
     }
+    throw $lastError
 }
 
 function Build-FolderPicker {
@@ -76,7 +86,7 @@ try {
     if (-not ($SkipExisting -and (Test-Path -LiteralPath $aria2Exe))) {
         $aria2Zip = Join-Path $tempRoot "aria2.zip"
         $aria2Unpack = Join-Path $tempRoot "aria2"
-        Invoke-DownloadFile $Aria2Url $aria2Zip
+        Invoke-DownloadFile @($Aria2Url) $aria2Zip
         Expand-Archive -LiteralPath $aria2Zip -DestinationPath $aria2Unpack -Force
         $foundAria2 = Get-ChildItem -LiteralPath $aria2Unpack -Recurse -Filter "aria2c.exe" | Select-Object -First 1
         if (-not $foundAria2) { throw "aria2c.exe was not found in archive." }
@@ -92,7 +102,12 @@ try {
     if (-not ($SkipExisting -and (Test-Path -LiteralPath $ffmpegExe))) {
         $ffmpegZip = Join-Path $tempRoot "ffmpeg.zip"
         $ffmpegUnpack = Join-Path $tempRoot "ffmpeg"
-        Invoke-DownloadFile $FfmpegUrl $ffmpegZip
+        $ffmpegUrls = @(
+            $FfmpegUrl,
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+        )
+        Invoke-DownloadFile $ffmpegUrls $ffmpegZip
         Expand-Archive -LiteralPath $ffmpegZip -DestinationPath $ffmpegUnpack -Force
         $foundFfmpeg = Get-ChildItem -LiteralPath $ffmpegUnpack -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
         if (-not $foundFfmpeg) { throw "ffmpeg.exe was not found in archive." }
