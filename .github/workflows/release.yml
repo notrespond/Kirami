@@ -99,6 +99,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           robocopy build/windows/x64/runner/Release $stage /E /XD KiramiData BiliPureData smoke-temp /XF *.pdb /NFL /NDL /NJH /NJS | Out-Null
           if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
+          $global:LASTEXITCODE = 0
           $zipPath = Join-Path (Resolve-Path "dist").Path "Kirami-Portable-$v-x64.zip"
           if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
           [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path "portable-stage").Path, $zipPath)
