@@ -8,13 +8,14 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-windows:
+  test-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.47.9'
           channel: stable
           cache: true
 
@@ -24,11 +25,32 @@ jobs:
           flutter pub get
           powershell -ExecutionPolicy Bypass -File scripts\prepare_windows.ps1
 
-      - name: Analyze and test
+      - name: Analyze and run unit tests
         shell: pwsh
         run: |
           flutter analyze --no-fatal-infos
-          flutter test
+          flutter test -j 4
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+
+      - name: Get dependencies and prepare Windows symlinks
+        shell: pwsh
+        run: |
+          flutter pub get
+          powershell -ExecutionPolicy Bypass -File scripts\prepare_windows.ps1
+
+      - name: Static analysis
+        shell: pwsh
+        run: flutter analyze --no-fatal-infos
 
       - name: Fetch runtime tools and compile folder picker
         shell: pwsh
@@ -41,8 +63,8 @@ jobs:
       - name: Build Windows release and installer
         shell: pwsh
         env:
-          ANIME_SOURCES_PRIMARY_URL: ${{ vars.ANIME_SOURCES_PRIMARY_URL }}
-          ANIME_DANDANPLAY_PROXY_URL: ${{ vars.ANIME_DANDANPLAY_PROXY_URL }}
+          ANIME_SOURCES_PRIMARY_URL: ${{ secrets.ANIME_SOURCES_PRIMARY_URL }}
+          ANIME_DANDANPLAY_PROXY_URL: ${{ secrets.ANIME_DANDANPLAY_PROXY_URL }}
         run: |
           $defines = @()
           if ($env:ANIME_SOURCES_PRIMARY_URL) {

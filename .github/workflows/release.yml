@@ -45,6 +45,7 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.47.9'
           channel: stable
           cache: true
 
@@ -61,8 +62,8 @@ jobs:
       - name: Build Windows release binary
         shell: pwsh
         env:
-          ANIME_SOURCES_PRIMARY_URL: ${{ vars.ANIME_SOURCES_PRIMARY_URL }}
-          ANIME_DANDANPLAY_PROXY_URL: ${{ vars.ANIME_DANDANPLAY_PROXY_URL }}
+          ANIME_SOURCES_PRIMARY_URL: ${{ secrets.ANIME_SOURCES_PRIMARY_URL }}
+          ANIME_DANDANPLAY_PROXY_URL: ${{ secrets.ANIME_DANDANPLAY_PROXY_URL }}
         run: |
           $flutterArgs = @('build', 'windows', '--release')
           if ($env:ANIME_SOURCES_PRIMARY_URL) {

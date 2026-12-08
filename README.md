@@ -16,7 +16,7 @@
 
 - **运行环境**：Windows 10 / Windows 11 (x64)
 - **开发环境**：
-  - Flutter SDK（stable 通道，Dart `^3.13.7`）
+  - Flutter SDK（已验证 `3.47.9` stable，Dart `^3.13.7`）
   - Visual Studio 2022（包含“使用 C++ 的桌面开发”及 Windows SDK）
   - Inno Setup 6（仅构建安装程序时需要）
 
