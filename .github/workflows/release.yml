@@ -14,14 +14,8 @@ permissions:
   contents: write
   actions: read
 
-env:
-  SIGNPATH_PROJECT: Kirami
-  SIGNPATH_POLICY: release-signing
-  SIGNPATH_CONFIG_APP: app
-  SIGNPATH_CONFIG_SETUP: installer
-
 jobs:
-  build-sign-release:
+  build-release:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -59,114 +53,28 @@ jobs:
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts\fetch_tools.ps1
 
-      - name: Build Windows release binary
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build Windows release and installer
         shell: pwsh
         env:
           ANIME_SOURCES_PRIMARY_URL: ${{ secrets.ANIME_SOURCES_PRIMARY_URL }}
           ANIME_DANDANPLAY_PROXY_URL: ${{ secrets.ANIME_DANDANPLAY_PROXY_URL }}
         run: |
-          $flutterArgs = @('build', 'windows', '--release')
+          $defines = @()
           if ($env:ANIME_SOURCES_PRIMARY_URL) {
-            $flutterArgs += "--dart-define=ANIME_SOURCES_PRIMARY_URL=$($env:ANIME_SOURCES_PRIMARY_URL)"
+            $defines += "ANIME_SOURCES_PRIMARY_URL=$($env:ANIME_SOURCES_PRIMARY_URL)"
           }
           if ($env:ANIME_DANDANPLAY_PROXY_URL) {
-            $flutterArgs += "--dart-define=ANIME_DANDANPLAY_PROXY_URL=$($env:ANIME_DANDANPLAY_PROXY_URL)"
+            $defines += "ANIME_DANDANPLAY_PROXY_URL=$($env:ANIME_DANDANPLAY_PROXY_URL)"
           }
-          & flutter @flutterArgs
-          if ($LASTEXITCODE -ne 0) { throw "flutter build windows --release failed ($LASTEXITCODE)" }
-
-      # ---------- Sign Kirami.exe when SignPath secrets are configured ----------
-      - name: Check SignPath configuration
-        id: sp
-        shell: pwsh
-        env:
-          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
-          HAS_ORG: ${{ secrets.SIGNPATH_ORG_ID != '' }}
-        run: |
-          $ready = ($env:HAS_TOKEN -eq 'true') -and ($env:HAS_ORG -eq 'true')
-          "enabled=$ready" >> $env:GITHUB_OUTPUT
-
-      - name: Upload unsigned Kirami.exe
-        if: steps.sp.outputs.enabled == 'true'
-        id: upload-app
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-unsigned
-          path: build/windows/x64/runner/Release/Kirami.exe
-          archive: false
-          if-no-files-found: error
-
-      - name: Sign Kirami.exe via SignPath
-        if: steps.sp.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
-          project-slug: ${{ env.SIGNPATH_PROJECT }}
-          signing-policy-slug: ${{ env.SIGNPATH_POLICY }}
-          artifact-configuration-slug: ${{ env.SIGNPATH_CONFIG_APP }}
-          github-artifact-id: ${{ steps.upload-app.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: signed-app
-          skip-decompress: true
-
-      - name: Replace Kirami.exe with signed binary
-        if: steps.sp.outputs.enabled == 'true'
-        shell: pwsh
-        run: |
-          $signed = (Get-ChildItem signed-app -Recurse -Filter Kirami.exe | Select-Object -First 1).FullName
-          if (-not $signed) { throw 'Signed Kirami.exe not found' }
-          Copy-Item $signed build/windows/x64/runner/Release/Kirami.exe -Force
-
-      # ---------- Compile Inno Setup installer ----------
-      - name: Install Inno Setup
-        shell: pwsh
-        run: choco install innosetup --no-progress -y
-
-      - name: Build installer and initial manifest
-        shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -SkipBuild
-
-      # ---------- Sign installer and refresh manifest SHA-256 ----------
-      - name: Upload unsigned installer
-        if: steps.sp.outputs.enabled == 'true'
-        id: upload-setup
-        uses: actions/upload-artifact@v4
-        with:
-          name: setup-unsigned
-          path: dist/Kirami-Setup-${{ steps.ver.outputs.version }}-x64.exe
-          archive: false
-          if-no-files-found: error
-
-      - name: Sign installer via SignPath
-        if: steps.sp.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
-          project-slug: ${{ env.SIGNPATH_PROJECT }}
-          signing-policy-slug: ${{ env.SIGNPATH_POLICY }}
-          artifact-configuration-slug: ${{ env.SIGNPATH_CONFIG_SETUP }}
-          github-artifact-id: ${{ steps.upload-setup.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: signed-setup
-          skip-decompress: true
-
-      - name: Replace installer with signed binary and refresh manifest hash
-        if: steps.sp.outputs.enabled == 'true'
-        shell: pwsh
-        run: |
-          $setup = "dist/Kirami-Setup-${{ steps.ver.outputs.version }}-x64.exe"
-          $signed = (Get-ChildItem signed-setup -Recurse -Filter *Setup*.exe | Select-Object -First 1).FullName
-          if (-not $signed) { throw 'Signed setup exe not found' }
-          Copy-Item $signed $setup -Force
-          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-          $size = (Get-Item -LiteralPath $setup).Length
-          $manifest = Get-Content -Raw -LiteralPath dist/latest.json -Encoding UTF8 | ConvertFrom-Json
-          $manifest.sha256 = $hash
-          $manifest.fileSize = [long]$size
-          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-          [IO.File]::WriteAllText((Resolve-Path dist/latest.json).Path, ($manifest | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
+          if ($defines.Count -gt 0) {
+            & .\scripts\build_installer.ps1 -DartDefine $defines
+          } else {
+            & .\scripts\build_installer.ps1
+          }
 
       - name: Build portable zip (excluding KiramiData)
         shell: pwsh

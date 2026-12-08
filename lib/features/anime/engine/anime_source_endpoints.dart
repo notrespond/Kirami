@@ -16,7 +16,7 @@ abstract final class AnimeSourceEndpoints {
   static const fallbackUrl = String.fromEnvironment(
     'ANIME_SOURCES_FALLBACK_URL',
     defaultValue:
-        'https://raw.githubusercontent.com/notrespond/pilipala-sources-public/main/dist/sources.json',
+        'https://raw.githubusercontent.com/notrespond/kirami-sources-public/main/dist/sources.json',
   );
 
   /// Optional DanDanPlay proxy. The app never holds the DanDanPlay AppSecret;

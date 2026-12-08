@@ -56,11 +56,6 @@ flutter build windows --release `
 - 随包分发的 `HarmonyOS Sans SC` 字体文件受华为官方字体授权约束（免费商用、非 GPL 开源许可证），详见 [assets/licenses/HarmonyOS_Sans_NOTICE.md](assets/licenses/HarmonyOS_Sans_NOTICE.md)。
 - 外部运行时工具 `aria2c`（GPL-2.0+）与 `ffmpeg`（GPL/LGPL，取决于构建配置）在打包阶段通过 `scripts/fetch_tools.ps1` 获取，不直接提交至源码仓库。
 
-## Code signing policy
+## 隐私说明
 
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
-- Committers and reviewers: [notrespond](https://github.com/notrespond)
-- Approvers: [notrespond](https://github.com/notrespond)
-
-Privacy policy: see [PRIVACY.md](PRIVACY.md). This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+请参阅 [PRIVACY.md](PRIVACY.md)。除用户主动操作或明确开启的功能（B 站官方 API、自动更新检查、外部看番源/弹幕等）外，Kirami 不会向外部收集或上传任何本地数据与账号凭据。

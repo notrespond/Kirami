@@ -240,7 +240,7 @@ void main() {
       'sha256':
           'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
       'releaseNotesUrl':
-          'https://github.com/notrespond/pilipala-releases/releases/tag/v1.2.0',
+          'https://github.com/notrespond/kirami-releases/releases/tag/v1.2.0',
     });
     final release = manifest.latest;
     expect(release.channel, 'preview');

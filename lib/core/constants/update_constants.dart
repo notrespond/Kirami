@@ -6,25 +6,27 @@
 /// fallback is skipped and the primary source is still used.
 abstract final class UpdateConstants {
   static const String primaryManifestUrl = String.fromEnvironment(
-    'PILIPALA_UPDATE_URL',
+    'KIRAMI_UPDATE_URL',
     defaultValue: 'https://kirami.otakusdremingworld.xyz/latest.json',
   );
 
   static const String fallbackManifestUrl = String.fromEnvironment(
-    'PILIPALA_UPDATE_FALLBACK_URL',
-    defaultValue: 'https://raw.githubusercontent.com/notrespond/pilipala-releases/main/latest.json',
+    'KIRAMI_UPDATE_FALLBACK_URL',
+    defaultValue:
+        'https://raw.githubusercontent.com/notrespond/kirami-releases/main/latest.json',
   );
 
   /// Optional remote changelog. The bundled `assets/changelog.json` is always
   /// shown first, so offline/up-to-date installs never see an empty dialog.
   static const String changelogUrl = String.fromEnvironment(
-    'PILIPALA_CHANGELOG_URL',
+    'KIRAMI_CHANGELOG_URL',
     defaultValue: 'https://kirami.otakusdremingworld.xyz/changelog.json',
   );
 
   static const String changelogFallbackUrl = String.fromEnvironment(
-    'PILIPALA_CHANGELOG_FALLBACK_URL',
-    defaultValue: 'https://raw.githubusercontent.com/notrespond/pilipala-releases/main/changelog.json',
+    'KIRAMI_CHANGELOG_FALLBACK_URL',
+    defaultValue:
+        'https://raw.githubusercontent.com/notrespond/kirami-releases/main/changelog.json',
   );
 
   /// The primary manifest must answer within this window before the fallback

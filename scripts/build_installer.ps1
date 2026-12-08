@@ -14,7 +14,7 @@
 param(
     [switch]$SkipBuild,
     [string]$DownloadBaseUrl = "https://kirami.otakusdremingworld.xyz/releases",
-    [string]$FallbackBaseUrl = "https://github.com/notrespond/pilipala-releases/releases/download",
+    [string]$FallbackBaseUrl = "https://github.com/notrespond/kirami-releases/releases/download",
     [ValidateSet("stable", "preview")]
     [string]$Channel = "stable",
     [string]$Highlights = "",
@@ -154,7 +154,7 @@ if ($Added.Count -eq 0) { $Added = @("Describe a new feature here.") }
 if ($Improved.Count -eq 0) { $Improved = @("Describe an improvement here.") }
 if ($Fixed.Count -eq 0) { $Fixed = @("Describe a fix here.") }
 if ([string]::IsNullOrWhiteSpace($ReleaseNotesUrl)) {
-    $ReleaseNotesUrl = "https://github.com/notrespond/pilipala-releases/releases/tag/v$version"
+    $ReleaseNotesUrl = "https://github.com/notrespond/kirami-releases/releases/tag/v$version"
 }
 # Keep the legacy flat list for older clients while new clients render the
 # structured highlights/sections.

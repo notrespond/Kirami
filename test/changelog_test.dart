@@ -23,7 +23,7 @@ const _current = UpdateRelease(
   buildNumber: 3,
   highlights: '收藏夹与个人空间升级。',
   releaseNotesUrl:
-      'https://github.com/notrespond/pilipala-releases/releases/tag/v0.1.2',
+      'https://github.com/notrespond/kirami-releases/releases/tag/v0.1.2',
   sections: {
     'added': ['新增收藏夹管理'],
     'improved': ['优化返回 Tab 保活'],
