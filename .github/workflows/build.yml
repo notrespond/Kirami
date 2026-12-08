@@ -1,0 +1,64 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Get dependencies and prepare Windows symlinks
+        shell: pwsh
+        run: |
+          flutter pub get
+          powershell -ExecutionPolicy Bypass -File scripts\prepare_windows.ps1
+
+      - name: Analyze and test
+        shell: pwsh
+        run: |
+          flutter analyze --no-fatal-infos
+          flutter test
+
+      - name: Fetch runtime tools and compile folder picker
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts\fetch_tools.ps1
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build Windows release and installer
+        shell: pwsh
+        env:
+          ANIME_SOURCES_PRIMARY_URL: ${{ vars.ANIME_SOURCES_PRIMARY_URL }}
+          ANIME_DANDANPLAY_PROXY_URL: ${{ vars.ANIME_DANDANPLAY_PROXY_URL }}
+        run: |
+          $defines = @()
+          if ($env:ANIME_SOURCES_PRIMARY_URL) {
+            $defines += "ANIME_SOURCES_PRIMARY_URL=$($env:ANIME_SOURCES_PRIMARY_URL)"
+          }
+          if ($env:ANIME_DANDANPLAY_PROXY_URL) {
+            $defines += "ANIME_DANDANPLAY_PROXY_URL=$($env:ANIME_DANDANPLAY_PROXY_URL)"
+          }
+          if ($defines.Count -gt 0) {
+            & .\scripts\build_installer.ps1 -DartDefine $defines
+          } else {
+            & .\scripts\build_installer.ps1
+          }
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kirami-windows-dist
+          path: dist/

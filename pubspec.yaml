@@ -1,0 +1,69 @@
+name: bilipure
+description: Kirami, a pure Material 3 Bilibili client for Windows.
+publish_to: none
+version: 0.1.6+7
+
+environment:
+  sdk: ^3.13.7
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  flutter_riverpod: ^3.5.0
+  go_router: ^18.1.3
+  window_manager: ^0.6.0
+  animations: ^2.1.0
+  flex_color_scheme: ^8.4.0
+  cached_network_image: ^4.0.6
+  flutter_cache_manager: ^3.5.0
+  file: ^7.0.1
+  dio: ^5.11.1
+  cookie_jar: ^4.0.9
+  dio_cookie_manager: ^3.5.0
+  crypto: ^3.0.8
+  archive: ^4.6.0
+  xml: ^7.1.0
+  path_provider: ^2.1.6
+  package_info_plus: ^9.0.1
+  path: ^1.9.1
+  media_kit: ^1.2.6
+  media_kit_video: ^2.0.1
+  media_kit_libs_windows_video: ^1.0.11
+  canvas_danmaku:
+    path: packages/canvas_danmaku
+  qr_flutter: ^4.1.0
+  webview_windows:
+    path: packages/webview_windows
+  flutter_staggered_grid_view: ^0.7.0
+  palette_generator: ^0.3.3+7
+  html: 0.15.7
+  file_selector: 1.1.0
+  enough_convert: ^1.7.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/changelog.json
+    - assets/images/app_icon.png
+    - assets/shaders/anime/
+    - assets/shaders/video/
+    - assets/shaders/manifest.json
+    - assets/licenses/
+  fonts:
+    - family: HarmonyOSSansSC
+      fonts:
+        - asset: assets/fonts/HarmonyOS_Sans_SC_Regular.ttf
+          weight: 400
+        - asset: assets/fonts/HarmonyOS_Sans_SC_Medium.ttf
+          weight: 500
+        - asset: assets/fonts/HarmonyOS_Sans_SC_SemiBold.ttf
+          weight: 600

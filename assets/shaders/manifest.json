@@ -1,0 +1,57 @@
+[
+    {
+        "file": "anime/Anime4K_Clamp_Highlights.glsl",
+        "source": "https://github.com/bloc97/Anime4K/releases/download/v4.0.1/Anime4K_v4.0.zip",
+        "sha256": "8c5fb67c76bed3021f8a27b050c3b97a6ac1b284f9ce91c04189015c354c0217"
+    },
+    {
+        "file": "anime/Anime4K_Restore_CNN_M.glsl",
+        "source": "https://github.com/bloc97/Anime4K/releases/download/v4.0.1/Anime4K_v4.0.zip",
+        "sha256": "67ea3ed26539e8de3b7d307688535d2ff17e8d147e11dda0247da7770dbecf41"
+    },
+    {
+        "file": "anime/Anime4K_Upscale_CNN_x2_M.glsl",
+        "source": "https://github.com/bloc97/Anime4K/releases/download/v4.0.1/Anime4K_v4.0.zip",
+        "sha256": "716e02098a68f0d648761f2b96b4dd139e1cb09b174bb369fca3aa34328fff7e"
+    },
+    {
+        "file": "video/FSR.glsl",
+        "source": "https://gist.githubusercontent.com/agyild/82219c545228d70c5604f865ce0b0ce5/raw/f1794d720013ccd9c5c86a0f20fddd71e0375f94/FSR.glsl",
+        "sha256": "56d8597fc6b7bf6d13f8c3b2bdf1cdc43b06175d51746aab44cf1dca16929b9e"
+    },
+    {
+        "file": "video/CAS-scaled.glsl",
+        "source": "https://gist.githubusercontent.com/agyild/bbb4e58298b2f86aa24da3032a0d2ee6/raw/90897bf9bbec2a22eb719874ea278d436c650ec1/CAS-scaled.glsl",
+        "sha256": "fe678abb821e72f839f3f3a6af0105c543a1a9d9ae6c927185cfd400cebab217"
+    },
+    {
+        "file": "video/FSRCNNX_x2_8-0-4-1.glsl",
+        "source": "https://github.com/igv/FSRCNN-TensorFlow/releases/download/1.1/FSRCNNX_x2_8-0-4-1.glsl",
+        "sha256": "e800dbc5c1c95185cc82216c597724533ff5f2880179f256eef600f03e8dc2ae"
+    },
+    {
+        "file": "anime/Anime4K_Restore_CNN_VL.glsl",
+        "source": "https://github.com/bloc97/Anime4K/releases/download/v4.0.1/Anime4K_v4.0.zip",
+        "sha256": "35036722733305cd4d4e57660b883bbe2569ba2914033c254327107d7b77e35e"
+    },
+    {
+        "file": "anime/Anime4K_Upscale_CNN_x2_VL.glsl",
+        "source": "https://github.com/bloc97/Anime4K/releases/download/v4.0.1/Anime4K_v4.0.zip",
+        "sha256": "5638fe31c37c151a3443fea3451a3ef91af073f4dbb9615f6c0d1e29db11493d"
+    },
+    {
+        "file": "anime/Anime4K_AutoDownscalePre_x2.glsl",
+        "source": "https://github.com/bloc97/Anime4K/releases/download/v4.0.1/Anime4K_v4.0.zip",
+        "sha256": "9141668ced0b26512253e6396e805820716f35b57c92950d9da489f8b96a7ba4"
+    },
+    {
+        "file": "anime/Anime4K_AutoDownscalePre_x4.glsl",
+        "source": "https://github.com/bloc97/Anime4K/releases/download/v4.0.1/Anime4K_v4.0.zip",
+        "sha256": "dadb7b713cfa1d810c55b5deff616072f3390e546fed1e6a54f80ea555f7b95d"
+    },
+    {
+        "file": "video/FSRCNNX_x2_16-0-4-1.glsl",
+        "source": "https://github.com/igv/FSRCNN-TensorFlow/releases/download/1.1/FSRCNNX_x2_16-0-4-1.glsl",
+        "sha256": "d5a24a271e5d9a3f7f7a053b150c460a44c25b3cf7f770857d57cc3a2e1c9965"
+    }
+]
