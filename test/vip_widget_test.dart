@@ -45,8 +45,8 @@ void main() {
       );
       expect(network.headers?['Referer'], 'https://www.bilibili.com/');
       expect(network.headers?['User-Agent'], contains('Chrome/126.0.0.0'));
-      // 解码尺寸在绘制阶段按 DPR 计算，不再让缓存层在磁盘上重编码。
-      expect(resized.width, 480);
+      // 解码尺寸在绘制阶段按 DPR 计算（48 * 3.0 = 144），不再让缓存层在磁盘上重编码。
+      expect(resized.width, 144);
       await tester.pumpWidget(const SizedBox());
     },
   );
