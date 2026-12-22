@@ -61,9 +61,14 @@ VideoDetail _videoDetail() => VideoDetail(
 );
 
 class _FakePlaybackService extends BiliPlaybackService {
-  _FakePlaybackService(super.client, this.commentsToLoad);
+  _FakePlaybackService(
+    super.client,
+    this.commentsToLoad, {
+    this.likeStats = const {},
+  });
 
   List<DanmakuComment> commentsToLoad;
+  Map<String, DanmakuLikeInfo> likeStats;
 
   @override
   Future<List<DanmakuComment>> fetchDanmaku(
@@ -73,6 +78,14 @@ class _FakePlaybackService extends BiliPlaybackService {
     Duration duration = Duration.zero,
     CancelToken? cancelToken,
   }) async => commentsToLoad;
+
+  @override
+  Future<Map<String, DanmakuLikeInfo>> fetchLikeStats({
+    required int cid,
+    required Iterable<String> dmids,
+  }) async => {
+    for (final dmid in dmids) dmid: ?likeStats[dmid],
+  };
 }
 
 Future<void> _drain(WidgetTester tester, [int frames = 6]) async {
@@ -526,6 +539,130 @@ void main() {
       expect(screen.scrollDanmaku, isNotEmpty);
       expect(screen.scrollDanmaku.first.content.count, 10);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'highLikeRepaintListenable ticks synchronously on VSync without notifying session',
+      (tester) async {
+        final comments = [_comment('高赞弹幕', 1, dmid: 'hot1')];
+        final client = BiliDioClient(cookies: CookieService(CookieJar()));
+        final service = _FakePlaybackService(
+          client,
+          comments,
+          likeStats: const {'hot1': DanmakuLikeInfo(likes: 256, liked: false)},
+        );
+        final session = PlayerSession(service: service)
+          ..video = _videoDetail()
+          ..currentCid = 100
+          ..playing = true;
+        addTearDown(() {
+          session.dispose();
+          client.close();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SizedBox(
+              width: 640,
+              height: 360,
+              child: DanmakuScreen<DanmakuComment>(
+                option: session.danmakuOption,
+                createdController: session.attachDanmakuController,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.runAsync(() async {
+          await session.retryDanmaku();
+          await session.ensureLikeStats(session.comments);
+        });
+
+        session.advanceDanmakuForTest(const Duration(seconds: 2));
+        await _drain(tester, 3);
+        expect(session.highLikeDanmaku, isNotEmpty);
+        expect(
+          session.highLikeDanmaku.any(
+            (item) =>
+                item.content.text == '高赞弹幕' && item.content.hasHighLikeBadge,
+          ),
+          isTrue,
+        );
+
+        var sessionNotifies = 0;
+        var badgeRepaints = 0;
+        session.addListener(() => sessionNotifies++);
+        session.highLikeRepaintListenable.addListener(() => badgeRepaints++);
+
+        for (var frame = 0; frame < 4; frame++) {
+          await tester.pump(const Duration(microseconds: 6944));
+        }
+        expect(badgeRepaints, 4);
+        expect(sessionNotifies, 0);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    test('inline high-like badge shares the text center and total width', () {
+      const fontSize = 25.0;
+      const strokeWidth = 2.0;
+      final content = DanmakuContentItem<DanmakuComment>(
+        '高赞弹幕',
+        likeCount: 102,
+      );
+      final paragraph = DmUtils.generateParagraph(
+        content: content,
+        fontSize: fontSize,
+        fontWeight: 5,
+      );
+      addTearDown(paragraph.dispose);
+      final layout = DmUtils.measureDanmakuLayout(
+        contentParagraph: paragraph,
+        content: content,
+        fontSize: fontSize,
+        strokeWidth: strokeWidth,
+      );
+      final badge = layout.badge!;
+      final textTop = strokeWidth / 2;
+      expect(badge.height, closeTo(layout.textHeight * 0.78, 0.01));
+      expect(badge.height, lessThanOrEqualTo(layout.textHeight));
+      expect(
+        badge.top + badge.height / 2,
+        closeTo(textTop + layout.textHeight / 2, 0.01),
+      );
+      expect(badge.left, closeTo(textTop + layout.textWidth + 6.0, 0.01));
+
+      final plainContent = DanmakuContentItem<DanmakuComment>('高赞弹幕');
+      final plainParagraph = DmUtils.generateParagraph(
+        content: plainContent,
+        fontSize: fontSize,
+        fontWeight: 5,
+      );
+      addTearDown(plainParagraph.dispose);
+      final plainLayout = DmUtils.measureDanmakuLayout(
+        contentParagraph: plainParagraph,
+        content: plainContent,
+        fontSize: fontSize,
+        strokeWidth: strokeWidth,
+      );
+      expect(plainLayout.badge, isNull);
+      expect(
+        layout.width,
+        closeTo(plainLayout.width + 6.0 + badge.width, 0.01),
+      );
+      expect(layout.height, closeTo(plainLayout.height, 0.01));
+
+      final image = DmUtils.recordDanmakuImage(
+        contentParagraph: paragraph,
+        content: content,
+        fontSize: fontSize,
+        fontWeight: 5,
+        strokeWidth: strokeWidth,
+        devicePixelRatio: 1,
+      );
+      addTearDown(image.dispose);
+      expect(image.width, layout.width.ceil());
+      expect(image.height, layout.height.ceil());
     });
   });
 }

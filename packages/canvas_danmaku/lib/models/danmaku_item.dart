@@ -73,6 +73,13 @@ class DanmakuItem<T> {
   /// 上次绘制时间
   int? drawTick;
 
+  /// 上次推进位置的高精度时间戳（微秒）
+  int? drawTickUs;
+
+  /// 固定/特殊弹幕按播放倍速累计的已显示时长（毫秒）。
+  /// 每帧 `elapsedMs += dt * rate`，切倍速时只改变后续增量斜率。
+  double elapsedMs = 0;
+
   /// 弹幕布局缓存
   ui.Image? image;
 
@@ -81,6 +88,9 @@ class DanmakuItem<T> {
   bool expired = false;
 
   bool suspend = false;
+
+  /// Row index assigned by [DanmakuScreen] for its current track list.
+  int? trackIndex;
 
   @pragma("vm:prefer-inline")
   bool needRemove(bool needRemove) {
@@ -110,8 +120,23 @@ class DanmakuItem<T> {
     this.yPosition = 0,
     this.image,
     this.drawTick,
+    this.trackIndex,
     VoidCallback? onDisposeImage,
   }) : _onDisposeImage = onDisposeImage;
+
+  /// Releases the previous texture and installs a freshly rasterized bitmap.
+  void replaceImage({
+    required ui.Image image,
+    required VoidCallback onDisposeImage,
+    required double width,
+    required double height,
+  }) {
+    dispose();
+    this.image = image;
+    this.width = width;
+    this.height = height;
+    _onDisposeImage = onDisposeImage;
+  }
 
   void drawParagraphIfNeeded(
     double fontSize,
@@ -126,18 +151,27 @@ class DanmakuItem<T> {
     StrokeCap strokeCap = StrokeCap.round,
   }) {
     if (image == null) {
+      final effectiveFontSize = DmUtils.effectiveFontSize(content, fontSize);
       final paragraph = DmUtils.generateParagraph(
         content: content,
-        fontSize: fontSize,
+        fontSize: effectiveFontSize,
         fontWeight: fontWeight,
         fontFamily: fontFamily,
         fontFamilyFallback: fontFamilyFallback,
         shadows: shadows,
       );
+      final layout = DmUtils.measureDanmakuLayout(
+        contentParagraph: paragraph,
+        content: content,
+        fontSize: effectiveFontSize,
+        strokeWidth: strokeWidth,
+        fontFamily: fontFamily,
+        fontFamilyFallback: fontFamilyFallback,
+      );
       image = DmUtils.recordDanmakuImage(
         contentParagraph: paragraph,
         content: content,
-        fontSize: fontSize,
+        fontSize: effectiveFontSize,
         fontWeight: fontWeight,
         strokeWidth: strokeWidth,
         devicePixelRatio: devicePixelRatio,
@@ -147,10 +181,8 @@ class DanmakuItem<T> {
         strokeJoin: strokeJoin,
         strokeCap: strokeCap,
       );
-      width = paragraph.maxIntrinsicWidth +
-          strokeWidth +
-          (content.selfSend ? 4.0 : 0.0);
-      height = paragraph.height + strokeWidth;
+      width = layout.width;
+      height = layout.height;
       paragraph.dispose();
     }
   }

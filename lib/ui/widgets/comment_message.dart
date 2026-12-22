@@ -5,10 +5,12 @@ import 'package:flutter/material.dart';
 
 import '../../core/content/bili_emote_parser.dart';
 import '../../core/content/comment_image_saver.dart';
+import '../../core/webview/in_app_link_policy.dart';
 import '../../core/widgets/pili_loader.dart';
 import '../../core/widgets/pili_text_context_menu.dart';
 import '../../core/widgets/pili_toast.dart';
 import '../../../models/comment_item.dart';
+import '../pages/messages/widgets/message_link_opener.dart';
 import 'bili_network_image.dart';
 import 'external_link_popconfirm.dart';
 
@@ -17,6 +19,7 @@ class CommentMessage extends StatefulWidget {
     super.key,
     required this.message,
     required this.emotes,
+    this.biliJumpUrls = const [],
     this.style,
     this.onSeek,
     this.onOpenLink,
@@ -26,6 +29,7 @@ class CommentMessage extends StatefulWidget {
 
   final String message;
   final List<CommentEmote> emotes;
+  final List<BiliJumpUrlItem> biliJumpUrls;
   final TextStyle? style;
   final ValueChanged<Duration>? onSeek;
   final ValueChanged<String>? onOpenLink;
@@ -41,6 +45,7 @@ class _CommentMessageState extends State<CommentMessage> {
   // when moving to the context menu, or player position ticks) preserve
   // SelectableText.rich's internal TextEditingController and active selection.
   TextSpan? _cachedRichSpan;
+  bool _hasWidgetSpan = false;
   final List<TapGestureRecognizer> _linkRecognizers = [];
   ExternalLinkPopconfirmSession? _linkPopconfirm;
   Color? _lastPrimaryColor;
@@ -79,7 +84,9 @@ class _CommentMessageState extends State<CommentMessage> {
         (widget.onSeek != null) != (oldWidget.onSeek != null) ||
         (widget.onOpenLink != null) != (oldWidget.onOpenLink != null) ||
         widget.highlightReplyMention != oldWidget.highlightReplyMention ||
-        !_sameEmotes(widget.emotes, oldWidget.emotes)) {
+        widget.style?.fontSize != oldWidget.style?.fontSize ||
+        !_sameEmotes(widget.emotes, oldWidget.emotes) ||
+        !_sameJumpUrls(widget.biliJumpUrls, oldWidget.biliJumpUrls)) {
       if (widget.message != oldWidget.message) {
         _expanded = false;
       }
@@ -94,6 +101,12 @@ class _CommentMessageState extends State<CommentMessage> {
       return;
     }
     if (!mounted) return;
+    final parsed = Uri.tryParse(url);
+    if (parsed != null &&
+        isSupportedBuiltInWebUri(normalizeBuiltInWebUri(parsed))) {
+      unawaited(openMessageLink(context, url));
+      return;
+    }
     _linkPopconfirm = showExternalLinkPopconfirm(
       context,
       rawUrl: url,
@@ -105,21 +118,50 @@ class _CommentMessageState extends State<CommentMessage> {
     _disposeLinkRecognizers();
     if (widget.message.isEmpty ||
         (widget.emotes.isEmpty &&
+            widget.biliJumpUrls.isEmpty &&
             widget.onSeek == null &&
             !widget.highlightReplyMention &&
             !BiliEmoteParser.hasLink(widget.message))) {
       _cachedRichSpan = null;
+      _hasWidgetSpan = false;
       return;
     }
+    final theme = Theme.of(context);
     _cachedRichSpan = BiliEmoteParser.buildRichSpan(
       message: widget.message,
       emotes: widget.emotes,
+      jumpUrls: widget.biliJumpUrls,
       primaryColor: primaryColor,
       onSeek: widget.onSeek,
       onTapLink: _handleOpenLink,
       recognizers: _linkRecognizers,
       highlightReplyMention: widget.highlightReplyMention,
+      fontSize:
+          widget.style?.fontSize ?? theme.textTheme.bodyMedium?.fontSize ?? 14,
     );
+    _hasWidgetSpan = _containsWidgetSpan(_cachedRichSpan);
+  }
+
+  static bool _sameJumpUrls(
+    List<BiliJumpUrlItem> a,
+    List<BiliJumpUrlItem> b,
+  ) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  static bool _containsWidgetSpan(InlineSpan? span) {
+    if (span is WidgetSpan) return true;
+    if (span is TextSpan && span.children != null) {
+      for (final child in span.children!) {
+        if (_containsWidgetSpan(child)) return true;
+      }
+    }
+    return false;
   }
 
   static bool _sameEmotes(List<CommentEmote> a, List<CommentEmote> b) {
@@ -147,6 +189,7 @@ class _CommentMessageState extends State<CommentMessage> {
   bool _exceedsMaxLines(
     BuildContext context, {
     required TextStyle effectiveStyle,
+    required StrutStyle strutStyle,
     required double maxWidth,
   }) {
     if (widget.maxLinesBeforeFold <= 0 || maxWidth <= 0) return false;
@@ -163,6 +206,7 @@ class _CommentMessageState extends State<CommentMessage> {
       textDirection: Directionality.of(context),
       textScaler: MediaQuery.textScalerOf(context),
       textHeightBehavior: _heightBehavior,
+      strutStyle: strutStyle,
     );
     if (_cachedRichSpan != null) {
       painter.setPlaceholderDimensions(
@@ -178,41 +222,33 @@ class _CommentMessageState extends State<CommentMessage> {
     return didExceed;
   }
 
-  Widget _buildFullSelectable(TextStyle? effective) {
+  Widget _buildSelectableText({
+    required TextStyle? effective,
+    required StrutStyle strutStyle,
+    required bool collapsed,
+  }) {
     final richSpan = _cachedRichSpan;
+    final maxLines = collapsed ? widget.maxLinesBeforeFold : null;
+    final overflow = collapsed ? TextOverflow.ellipsis : TextOverflow.visible;
     return SelectionArea(
       contextMenuBuilder: buildPiliSelectableContextMenu,
       child: richSpan == null
           ? Text(
               widget.message,
               style: effective,
+              strutStyle: strutStyle,
               textHeightBehavior: _heightBehavior,
+              maxLines: maxLines,
+              overflow: overflow,
             )
           : Text.rich(
               richSpan,
               style: effective,
+              strutStyle: strutStyle,
               textHeightBehavior: _heightBehavior,
+              maxLines: maxLines,
+              overflow: overflow,
             ),
-    );
-  }
-
-  Widget _buildCollapsedText(TextStyle? effective) {
-    final richSpan = _cachedRichSpan;
-    if (richSpan == null) {
-      return Text(
-        widget.message,
-        style: effective,
-        textHeightBehavior: _heightBehavior,
-        maxLines: widget.maxLinesBeforeFold,
-        overflow: TextOverflow.ellipsis,
-      );
-    }
-    return Text.rich(
-      richSpan,
-      style: effective,
-      textHeightBehavior: _heightBehavior,
-      maxLines: widget.maxLinesBeforeFold,
-      overflow: TextOverflow.ellipsis,
     );
   }
 
@@ -226,27 +262,41 @@ class _CommentMessageState extends State<CommentMessage> {
     if (widget.message.isEmpty) {
       return Text(widget.message, style: effective);
     }
+    final mergedStyle = DefaultTextStyle.of(context).style.merge(effective);
+    final strutStyle = StrutStyle(
+      fontFamily: mergedStyle.fontFamily,
+      fontFamilyFallback: mergedStyle.fontFamilyFallback,
+      fontSize: mergedStyle.fontSize,
+      height: mergedStyle.height,
+      leadingDistribution: TextLeadingDistribution.even,
+      forceStrutHeight: !_hasWidgetSpan,
+    );
     return LayoutBuilder(
       builder: (context, constraints) {
-        final effectiveStyle =
-            effective ?? DefaultTextStyle.of(context).style;
         final overflow =
             constraints.maxWidth.isFinite &&
             _exceedsMaxLines(
               context,
-              effectiveStyle: effectiveStyle,
+              effectiveStyle: mergedStyle,
+              strutStyle: strutStyle,
               maxWidth: constraints.maxWidth,
             );
         if (!overflow) {
-          return _buildFullSelectable(effective);
+          return _buildSelectableText(
+            effective: effective,
+            strutStyle: strutStyle,
+            collapsed: false,
+          );
         }
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            _expanded
-                ? _buildFullSelectable(effective)
-                : _buildCollapsedText(effective),
+            _buildSelectableText(
+              effective: effective,
+              strutStyle: strutStyle,
+              collapsed: !_expanded,
+            ),
             const SizedBox(height: 3),
             MouseRegion(
               cursor: SystemMouseCursors.click,

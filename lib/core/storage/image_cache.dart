@@ -34,8 +34,8 @@ Future<Directory>? _fallbackBangumiCacheDirectory;
 HttpClient? _imageHttpClient;
 
 /// Enables per-request cover timing logs in a diagnostic build:
-/// `flutter build windows --release --dart-define=KIRAMI_IMAGE_TIMING=true`.
-const _imageTimingEnabled = bool.fromEnvironment('KIRAMI_IMAGE_TIMING');
+/// `flutter build windows --release --dart-define=PILIPALA_IMAGE_TIMING=true`.
+const _imageTimingEnabled = bool.fromEnvironment('PILIPALA_IMAGE_TIMING');
 int _imageTimingLogged = 0;
 
 /// One process-wide client for cover downloads.

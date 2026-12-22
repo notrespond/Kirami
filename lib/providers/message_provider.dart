@@ -389,7 +389,9 @@ class WhisperSessionsController extends AsyncNotifier<WhisperSessionsState> {
       if (fallbackSession == null) return;
       final created = fallbackSession.copyWith(
         lastMsg: message,
-        lastSeqno: message.msgSeqno,
+        lastSeqno: message.msgSeqno > 0
+            ? message.msgSeqno
+            : fallbackSession.lastSeqno,
         sessionTimestamp: message.timestamp,
         unreadCount: 0,
       );
@@ -399,7 +401,9 @@ class WhisperSessionsController extends AsyncNotifier<WhisperSessionsState> {
 
     final session = current.sessions[index].copyWith(
       lastMsg: message,
-      lastSeqno: message.msgSeqno,
+      lastSeqno: message.msgSeqno > 0
+          ? message.msgSeqno
+          : current.sessions[index].lastSeqno,
       sessionTimestamp: message.timestamp,
       unreadCount: 0,
     );
@@ -487,6 +491,9 @@ class WhisperChatController extends AsyncNotifier<WhisperChatState> {
   WhisperChatController(this.chatKey);
 
   final WhisperChatKey chatKey;
+  int _localOrderCounter = 0;
+  int _localClientCounter = 0;
+  int _inFlightSends = 0;
 
   @override
   Future<WhisperChatState> build() async {
@@ -504,22 +511,28 @@ class WhisperChatController extends AsyncNotifier<WhisperChatState> {
       sessionType: chatKey.sessionType,
       cancelToken: token,
     );
+    final messages = _mergeMessages(const [], res.messages);
 
-    if (res.messages.isNotEmpty) {
-      final lastSeq = res.messages.last.msgSeqno;
-      Future.microtask(() {
-        if (ref.mounted) {
-          unawaited(
-            ref
-                .read(whisperSessionsProvider.notifier)
-                .markSessionRead(chatKey.talkerId, seqnoOverride: lastSeq),
-          );
-        }
-      });
+    if (messages.isNotEmpty) {
+      final lastSeq = _lastConfirmedSeqno(messages);
+      if (lastSeq > 0) {
+        Future.microtask(() {
+          if (ref.mounted) {
+            unawaited(
+              ref
+                  .read(whisperSessionsProvider.notifier)
+                  .markSessionRead(
+                    chatKey.talkerId,
+                    seqnoOverride: lastSeq,
+                  ),
+            );
+          }
+        });
+      }
     }
 
     return WhisperChatState(
-      messages: res.messages,
+      messages: messages,
       hasMore: res.hasMore,
       minSeqno: res.minSeqno,
     );
@@ -527,7 +540,7 @@ class WhisperChatController extends AsyncNotifier<WhisperChatState> {
 
   Future<void> pollLatest() async {
     final current = state.asData?.value;
-    if (current == null || current.sending || !ref.mounted) return;
+    if (current == null || !ref.mounted) return;
     try {
       final service = await ref.read(messageServiceProvider.future);
       final latest = await service.fetchSessionMessages(
@@ -535,16 +548,19 @@ class WhisperChatController extends AsyncNotifier<WhisperChatState> {
         sessionType: chatKey.sessionType,
       );
       if (!ref.mounted) return;
-      final merged = _mergeMessages(current.messages, latest.messages);
-      if (!_sameWhisperMessages(current.messages, merged)) {
-        state = AsyncData(current.copyWith(messages: merged));
-        if (merged.isNotEmpty) {
+      final now = state.asData?.value;
+      if (now == null) return;
+      final merged = _mergeMessages(now.messages, latest.messages);
+      if (!_sameWhisperMessages(now.messages, merged)) {
+        state = AsyncData(now.copyWith(messages: merged));
+        final lastSeq = _lastConfirmedSeqno(merged);
+        if (lastSeq > 0) {
           unawaited(
             ref
                 .read(whisperSessionsProvider.notifier)
                 .markSessionRead(
                   chatKey.talkerId,
-                  seqnoOverride: merged.last.msgSeqno,
+                  seqnoOverride: lastSeq,
                 ),
           );
         }
@@ -564,16 +580,23 @@ class WhisperChatController extends AsyncNotifier<WhisperChatState> {
         endSeqno: current.minSeqno,
       );
       if (!ref.mounted) return;
+      final latest = state.asData?.value;
+      if (latest == null) return;
       state = AsyncData(
-        current.copyWith(
-          messages: _mergeMessages(older.messages, current.messages),
+        latest.copyWith(
+          messages: _mergeMessages(older.messages, latest.messages),
           hasMore: older.hasMore,
           minSeqno: older.minSeqno,
           loadingOlder: false,
         ),
       );
     } catch (_) {
-      if (ref.mounted) state = AsyncData(current.copyWith(loadingOlder: false));
+      if (ref.mounted) {
+        final latest = state.asData?.value;
+        if (latest != null) {
+          state = AsyncData(latest.copyWith(loadingOlder: false));
+        }
+      }
     }
   }
 
@@ -584,38 +607,125 @@ class WhisperChatController extends AsyncNotifier<WhisperChatState> {
   }) async {
     final trimmed = text.trim();
     final current = state.asData?.value;
-    if (trimmed.isEmpty || current == null || current.sending) return false;
+    if (trimmed.isEmpty || current == null) return false;
 
-    state = AsyncData(current.copyWith(sending: true, sendError: null));
+    final effectiveSenderUid =
+        senderUid ?? ref.read(accountProvider).asData?.value?.mid ?? 0;
+    final pending = _createPendingMessage(
+      current.messages,
+      text: trimmed,
+      senderUid: effectiveSenderUid,
+    );
+    _inFlightSends++;
+    state = AsyncData(
+      current.copyWith(
+        messages: _mergeMessages(current.messages, [pending]),
+        sending: true,
+        sendError: null,
+      ),
+    );
     try {
       final service = await ref.read(messageServiceProvider.future);
       final sent = await service.sendWhisperText(
         talkerId: chatKey.talkerId,
         text: trimmed,
-        senderUid: senderUid,
+        senderUid: senderUid ?? (effectiveSenderUid > 0 ? effectiveSenderUid : null),
         sessionType: chatKey.sessionType,
       );
-      if (!ref.mounted) return true;
-      final nextMessages = _mergeMessages(current.messages, [sent]);
-      state = AsyncData(current.copyWith(messages: nextMessages, sending: false));
+      if (!ref.mounted) {
+        _settleSend();
+        return true;
+      }
+      final remainingSends = _settleSend();
+      final latest = state.asData?.value ?? current;
+      final nextMessages = _mergeMessages(
+        latest.messages,
+        [sent],
+        replacingClientMsgId: pending.clientMsgId,
+      );
+      state = AsyncData(
+        latest.copyWith(
+          messages: nextMessages,
+          sending: remainingSends > 0,
+          sendError: null,
+        ),
+      );
+      final confirmed = nextMessages.lastWhere(
+        (m) =>
+            !_isLocalPendingMessage(m) &&
+            ((sent.msgKey > 0 && m.msgKey == sent.msgKey) ||
+                m.clientMsgId == pending.clientMsgId),
+        orElse: () => sent,
+      );
       ref
           .read(whisperSessionsProvider.notifier)
           .applySentMessage(
             chatKey.talkerId,
-            sent,
+            confirmed,
             fallbackSession: fallbackSession,
           );
       return true;
     } catch (err) {
+      final remainingSends = _settleSend();
       if (!ref.mounted) return false;
+      final latest = state.asData?.value ?? current;
+      final nextMessages = [
+        for (final item in latest.messages)
+          if (!(_isLocalPendingMessage(item) &&
+              item.clientMsgId == pending.clientMsgId))
+            item,
+      ];
       state = AsyncData(
-        current.copyWith(
-          sending: false,
+        latest.copyWith(
+          messages: nextMessages,
+          sending: remainingSends > 0,
           sendError: '发送失败：${err.toString()}',
         ),
       );
       return false;
     }
+  }
+
+  int _settleSend() {
+    if (_inFlightSends > 0) _inFlightSends--;
+    return _inFlightSends;
+  }
+
+  WhisperMessage _createPendingMessage(
+    List<WhisperMessage> messages, {
+    required String text,
+    required int senderUid,
+  }) {
+    var maxSeqno = 0;
+    var maxLocalOrder = 0;
+    for (final message in messages) {
+      if (message.msgSeqno > maxSeqno) maxSeqno = message.msgSeqno;
+      if (message.localOrder > maxLocalOrder) {
+        maxLocalOrder = message.localOrder;
+      }
+    }
+    if (_localOrderCounter < maxLocalOrder) {
+      _localOrderCounter = maxLocalOrder;
+    }
+    final localOrder = ++_localOrderCounter;
+    final now = DateTime.now();
+    final unixSeconds = now.millisecondsSinceEpoch ~/ 1000;
+    final clientMsgId =
+        'local-${now.microsecondsSinceEpoch}-${++_localClientCounter}';
+    return WhisperMessage(
+      msgKey: 0,
+      msgSeqno: maxSeqno + 1,
+      senderUid: senderUid,
+      receiverId: chatKey.talkerId,
+      msgType: 1,
+      timestamp: DateTime.fromMillisecondsSinceEpoch(unixSeconds * 1000),
+      displayText: text,
+      isPending: true,
+      isLocalPending: true,
+      clientMsgId: clientMsgId,
+      localCreatedAt: now,
+      localOrder: localOrder,
+    );
   }
 
   Future<void> recallMessage(WhisperMessage message, {int? senderUid}) async {
@@ -629,36 +739,188 @@ class WhisperChatController extends AsyncNotifier<WhisperChatState> {
       sessionType: chatKey.sessionType,
     );
     if (!ref.mounted) return;
+    final latest = state.asData?.value ?? current;
     final recalled = message.asRecalled();
     final updated = [
-      for (final item in current.messages)
+      for (final item in latest.messages)
         if (item.msgKey == message.msgKey) recalled else item,
-    ];
-    state = AsyncData(current.copyWith(messages: updated));
+    ]..sort(_compareMessage);
+    state = AsyncData(latest.copyWith(messages: updated));
     ref
         .read(whisperSessionsProvider.notifier)
         .applyRecalledMessage(chatKey.talkerId, recalled);
   }
 }
 
+bool _isLocalPendingMessage(WhisperMessage message) =>
+    isLocalPendingWhisper(message);
+
+/// Canonical old -> new message order shared by initial load, optimistic
+/// insertion, polling, older-page merge and send confirmation.
+int _compareMessage(WhisperMessage a, WhisperMessage b) =>
+    compareWhisperMessages(a, b);
+
+bool _contentMatchesServer(WhisperMessage local, WhisperMessage server) {
+  if (_isLocalPendingMessage(server)) return false;
+  if (local.msgType != server.msgType ||
+      local.displayText != server.displayText) {
+    return false;
+  }
+  if (local.senderUid > 0 &&
+      server.senderUid > 0 &&
+      local.senderUid != server.senderUid) {
+    return false;
+  }
+  return local.timestamp.difference(server.timestamp).abs() <=
+      const Duration(seconds: 10);
+}
+
+bool _pendingMatchesServer(WhisperMessage pending, WhisperMessage server) {
+  if (!_isLocalPendingMessage(pending)) return false;
+  return _contentMatchesServer(pending, server);
+}
+
+/// Merges message batches into the canonical old -> new order. Server messages
+/// replace local pending entries in place (matching by msg_key first, then by
+/// sender/content/time proximity), and later syncs keep the original
+/// clientMsgId so the list key and bubble element remain stable.
 List<WhisperMessage> _mergeMessages(
-  List<WhisperMessage> a,
-  List<WhisperMessage> b,
-) {
-  final byKey = <int, WhisperMessage>{};
-  for (final msg in a) {
-    byKey[msg.msgKey > 0 ? msg.msgKey : msg.msgSeqno] = msg;
+  List<WhisperMessage> existing,
+  List<WhisperMessage> incoming, {
+  String? replacingClientMsgId,
+}) {
+  final result = List<WhisperMessage>.from(existing);
+  for (final raw in incoming) {
+    if (_isLocalPendingMessage(raw)) {
+      var pendingIndex = -1;
+      if (raw.clientMsgId.isNotEmpty) {
+        pendingIndex = result.indexWhere(
+          (m) =>
+              _isLocalPendingMessage(m) && m.clientMsgId == raw.clientMsgId,
+        );
+      } else if (raw.localOrder > 0) {
+        pendingIndex = result.indexWhere(
+          (m) => _isLocalPendingMessage(m) && m.localOrder == raw.localOrder,
+        );
+      }
+      if (pendingIndex >= 0) {
+        result[pendingIndex] = raw;
+      } else {
+        result.add(raw);
+      }
+      continue;
+    }
+
+    var serverIndex = -1;
+    if (raw.msgKey > 0) {
+      serverIndex = result.indexWhere(
+        (m) => !_isLocalPendingMessage(m) && m.msgKey == raw.msgKey,
+      );
+    } else if (raw.msgSeqno > 0) {
+      serverIndex = result.indexWhere(
+        (m) =>
+            !_isLocalPendingMessage(m) &&
+            m.msgKey <= 0 &&
+            m.msgSeqno == raw.msgSeqno &&
+            m.senderUid == raw.senderUid &&
+            m.displayText == raw.displayText,
+      );
+    }
+    if (serverIndex < 0 &&
+        replacingClientMsgId != null &&
+        replacingClientMsgId.isNotEmpty) {
+      serverIndex = result.indexWhere(
+        (m) =>
+            !_isLocalPendingMessage(m) &&
+            m.clientMsgId == replacingClientMsgId,
+      );
+    }
+
+    var pendingIndex = -1;
+    if (replacingClientMsgId != null && replacingClientMsgId.isNotEmpty) {
+      pendingIndex = result.indexWhere(
+        (m) =>
+            _isLocalPendingMessage(m) &&
+            m.clientMsgId == replacingClientMsgId,
+      );
+    } else if (serverIndex < 0) {
+      pendingIndex = result.indexWhere(
+        (m) => _isLocalPendingMessage(m) && _pendingMatchesServer(m, raw),
+      );
+    }
+
+    if (serverIndex < 0 && pendingIndex < 0) {
+      if (raw.msgKey <= 0 && raw.msgSeqno <= 0) {
+        serverIndex = result.indexWhere(
+          (m) =>
+              !_isLocalPendingMessage(m) &&
+              m.msgKey <= 0 &&
+              m.msgSeqno <= 0 &&
+              _contentMatchesServer(m, raw),
+        );
+      } else if (replacingClientMsgId == null ||
+          replacingClientMsgId.isEmpty) {
+        // A provisional send response may have used a fallback msgKey while
+        // the fetched row carries the authoritative key/seqno. Merge by
+        // content/time only when there is no local pending entry to consume.
+        serverIndex = result.indexWhere(
+          (m) =>
+              !_isLocalPendingMessage(m) &&
+              m.clientMsgId.isNotEmpty &&
+              _contentMatchesServer(m, raw),
+        );
+      }
+    }
+
+    final existingServer = serverIndex >= 0 ? result[serverIndex] : null;
+    final existingPending = pendingIndex >= 0 ? result[pendingIndex] : null;
+    final preservedClientMsgId =
+        existingPending?.clientMsgId.isNotEmpty == true
+        ? existingPending!.clientMsgId
+        : existingServer != null && existingServer.clientMsgId.isNotEmpty
+        ? existingServer.clientMsgId
+        : raw.clientMsgId;
+    final preservedOrder =
+        existingPending?.localOrder ?? existingServer?.localOrder ?? raw.localOrder;
+    final preservedCreatedAt =
+        existingPending?.localCreatedAt ??
+        existingServer?.localCreatedAt ??
+        raw.localCreatedAt;
+
+    final confirmed = raw.copyWith(
+      msgKey: raw.msgKey > 0 ? raw.msgKey : (existingServer?.msgKey ?? raw.msgKey),
+      msgSeqno: raw.msgSeqno > 0
+          ? raw.msgSeqno
+          : (existingServer?.msgSeqno ?? raw.msgSeqno),
+      clientMsgId: preservedClientMsgId,
+      localOrder: preservedOrder,
+      localCreatedAt: preservedCreatedAt,
+      isPending: false,
+      isLocalPending: false,
+    );
+
+    if (pendingIndex >= 0 && pendingIndex != serverIndex) {
+      result.removeAt(pendingIndex);
+      if (serverIndex >= 0 && pendingIndex < serverIndex) serverIndex--;
+    }
+    if (serverIndex >= 0) {
+      result[serverIndex] = confirmed;
+    } else {
+      result.add(confirmed);
+    }
   }
-  for (final msg in b) {
-    byKey[msg.msgKey > 0 ? msg.msgKey : msg.msgSeqno] = msg;
+  result.sort(_compareMessage);
+  return result;
+}
+
+int _lastConfirmedSeqno(List<WhisperMessage> messages) {
+  for (var i = messages.length - 1; i >= 0; i--) {
+    final message = messages[i];
+    if (!_isLocalPendingMessage(message) && message.msgSeqno > 0) {
+      return message.msgSeqno;
+    }
   }
-  final merged = byKey.values.toList();
-  merged.sort((x, y) {
-    final bySeq = x.msgSeqno.compareTo(y.msgSeqno);
-    if (bySeq != 0) return bySeq;
-    return x.timestamp.compareTo(y.timestamp);
-  });
-  return merged;
+  return 0;
 }
 
 bool _sameWhisperMessages(List<WhisperMessage> a, List<WhisperMessage> b) {
@@ -667,7 +929,12 @@ bool _sameWhisperMessages(List<WhisperMessage> a, List<WhisperMessage> b) {
     if (a[i].msgKey != b[i].msgKey ||
         a[i].msgSeqno != b[i].msgSeqno ||
         a[i].isRecalled != b[i].isRecalled ||
-        a[i].msgStatus != b[i].msgStatus) {
+        a[i].msgStatus != b[i].msgStatus ||
+        a[i].isPending != b[i].isPending ||
+        a[i].isLocalPending != b[i].isLocalPending ||
+        a[i].clientMsgId != b[i].clientMsgId ||
+        a[i].displayText != b[i].displayText ||
+        a[i].timestamp != b[i].timestamp) {
       return false;
     }
   }

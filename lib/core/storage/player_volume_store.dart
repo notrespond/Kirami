@@ -89,7 +89,7 @@ class PlayerVolumeStore {
   final int maxEntries;
 
   Future<File> _file() async {
-    final root = directory ?? await AppStorage.ensureKiramiDataDir();
+    final root = directory ?? await AppStorage.ensurePiliPalaDataDir();
     if (!await root.exists()) {
       await AppStorage.retryFileSystem(() => root.create(recursive: true));
     }

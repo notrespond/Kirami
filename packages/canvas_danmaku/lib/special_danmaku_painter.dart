@@ -5,10 +5,14 @@ import 'package:canvas_danmaku/base_danmaku_painter.dart';
 import 'package:canvas_danmaku/models/danmaku_content_item.dart';
 import 'package:canvas_danmaku/models/danmaku_item.dart';
 import 'package:canvas_danmaku/utils/utils.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 final class SpecialDanmakuPainter extends BaseDanmakuPainter {
+  final ValueListenable<int>? tickMsListenable;
+
   SpecialDanmakuPainter({
+    super.repaint,
     required super.length,
     required super.danmakuItems,
     required super.fontSize,
@@ -17,6 +21,7 @@ final class SpecialDanmakuPainter extends BaseDanmakuPainter {
     required super.devicePixelRatio,
     required super.running,
     required super.tick,
+    this.tickMsListenable,
     super.opacity,
     super.fontFamily,
     super.fontFamilyFallback,
@@ -24,6 +29,7 @@ final class SpecialDanmakuPainter extends BaseDanmakuPainter {
     super.strokeColor,
     super.strokeJoin,
     super.strokeCap,
+    super.safeBottomY,
     super.batchThreshold,
   });
 
@@ -31,9 +37,11 @@ final class SpecialDanmakuPainter extends BaseDanmakuPainter {
 
   @override
   void paintDanmaku(ui.Canvas canvas, ui.Size size, DanmakuItem item) {
-    final elapsed = tick - (item.drawTick ??= tick);
+    // The screen accumulates `elapsedMs += dt * rate` each tick so the same
+    // item keeps its progress across playback-rate changes.
+    final elapsed = item.elapsedMs;
     final content = item.content as SpecialDanmakuContentItem;
-    if (0 <= elapsed && elapsed < content.duration) {
+    if (elapsed >= 0 && elapsed < content.duration) {
       _paintSpecialDanmaku(canvas, item, content, size, elapsed);
     } else {
       item.expired = true;
@@ -42,7 +50,7 @@ final class SpecialDanmakuPainter extends BaseDanmakuPainter {
 
   @pragma("vm:prefer-inline")
   void _paintSpecialDanmaku(Canvas canvas, DanmakuItem dm,
-      SpecialDanmakuContentItem item, Size size, int elapsed) {
+      SpecialDanmakuContentItem item, Size size, double elapsed) {
     // 透明度动画（叠加整层不透明度，避免外层 Opacity 离屏合成）
     final animatedAlpha = item.alphaTween == null
         ? item.color.a

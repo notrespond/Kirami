@@ -342,7 +342,6 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
         const SizedBox(width: 8),
         _BouncyAction(
           key: const Key('video-follow'),
-          tooltip: _following ? '取消关注' : '关注',
           onTap: _toggleFollow,
           child: _FollowPill(following: _following),
         ),
@@ -410,7 +409,7 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
             const Spacer(),
             _BouncyAction(
               key: const Key('video-cache'),
-              tooltip: '缓存',
+              tooltip: compactCache ? '缓存' : null,
               onTap: widget.onCache ?? () => _toast('当前视频暂不支持缓存'),
               child: _ActionChip(
                 icon: Icons.download_rounded,
@@ -684,12 +683,7 @@ class _OwnerProfileButtonState extends State<OwnerProfileButton> {
         child: content,
       ),
     );
-    if (widget.ownerName.isEmpty) return interactive;
-    return Tooltip(
-      message: '进入 ${widget.ownerName} 主页',
-      waitDuration: const Duration(milliseconds: 450),
-      child: interactive,
-    );
+    return interactive;
   }
 }
 
@@ -824,14 +818,14 @@ class _BouncyAction extends StatefulWidget {
   const _BouncyAction({
     super.key,
     required this.child,
-    required this.tooltip,
+    this.tooltip,
     this.onTap,
     this.onDoubleTap,
     this.onLongPress,
   });
 
   final Widget child;
-  final String tooltip;
+  final String? tooltip;
   final VoidCallback? onTap;
   final VoidCallback? onDoubleTap;
   final VoidCallback? onLongPress;
@@ -850,26 +844,26 @@ class _BouncyActionState extends State<_BouncyAction> {
 
   @override
   Widget build(BuildContext context) {
-    return Tooltip(
-      message: widget.tooltip,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapDown: (_) => _setPressed(true),
-          onTapUp: (_) => _setPressed(false),
-          onTapCancel: () => _setPressed(false),
-          onTap: widget.onTap,
-          onDoubleTap: widget.onDoubleTap,
-          onLongPress: widget.onLongPress,
-          child: AnimatedScale(
-            scale: _pressed ? 0.96 : 1.0,
-            duration: const Duration(milliseconds: 80),
-            curve: Curves.easeOutCubic,
-            child: widget.child,
-          ),
+    final content = MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => _setPressed(true),
+        onTapUp: (_) => _setPressed(false),
+        onTapCancel: () => _setPressed(false),
+        onTap: widget.onTap,
+        onDoubleTap: widget.onDoubleTap,
+        onLongPress: widget.onLongPress,
+        child: AnimatedScale(
+          scale: _pressed ? 0.96 : 1.0,
+          duration: const Duration(milliseconds: 80),
+          curve: Curves.easeOutCubic,
+          child: widget.child,
         ),
       ),
     );
+    final tooltip = widget.tooltip;
+    if (tooltip == null || tooltip.isEmpty) return content;
+    return Tooltip(message: tooltip, child: content);
   }
 }

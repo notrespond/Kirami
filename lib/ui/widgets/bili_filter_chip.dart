@@ -77,6 +77,7 @@ class _BiliFilterChipState extends State<BiliFilterChip> {
               height: 1.2,
               fontWeight: widget.selected ? FontWeight.w500 : FontWeight.w500,
               color: labelColor,
+              fontFeatures: const [FontFeature.tabularFigures()],
             ),
           ),
         ),

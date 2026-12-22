@@ -77,18 +77,59 @@ class DashAudioStream {
       );
 }
 
+class PlaybackVolumeInfo {
+  const PlaybackVolumeInfo({
+    required this.measuredI,
+    this.measuredLra = double.nan,
+    this.measuredTp = double.nan,
+    this.measuredThreshold = double.nan,
+    this.targetOffset = 0.0,
+    this.targetI = -14.0,
+    this.targetTp = -1.0,
+  });
+
+  final double measuredI;
+  final double measuredLra;
+  final double measuredTp;
+  final double measuredThreshold;
+  final double targetOffset;
+  final double targetI;
+  final double targetTp;
+
+  /// True when the server provided a plausible integrated loudness measurement.
+  bool get isValid => measuredI.isFinite && measuredI < 0 && measuredI > -70;
+
+  static PlaybackVolumeInfo? tryParse(Object? raw) {
+    if (raw is! Map) return null;
+    final measuredI = _nullableDouble(raw['measured_i']);
+    if (measuredI == null) return null;
+    final info = PlaybackVolumeInfo(
+      measuredI: measuredI,
+      measuredLra: _nullableDouble(raw['measured_lra']) ?? double.nan,
+      measuredTp: _nullableDouble(raw['measured_tp']) ?? double.nan,
+      measuredThreshold: _nullableDouble(raw['measured_threshold']) ?? double.nan,
+      targetOffset: _nullableDouble(raw['target_offset']) ?? 0.0,
+      targetI: _nullableDouble(raw['target_i']) ?? -14.0,
+      targetTp: _nullableDouble(raw['target_tp']) ?? -1.0,
+    );
+    return info.isValid ? info : null;
+  }
+}
+
 class PlaybackStreamInfo {
   const PlaybackStreamInfo({
     required this.quality,
     required this.qualities,
     required this.videos,
     required this.audios,
+    this.volume,
   });
 
   final int quality;
   final List<QualityOption> qualities;
   final List<DashVideoStream> videos;
   final List<DashAudioStream> audios;
+  final PlaybackVolumeInfo? volume;
 
   factory PlaybackStreamInfo.fromJson(Map<String, dynamic> json) {
     final dash = json['dash'];
@@ -162,6 +203,7 @@ class PlaybackStreamInfo {
       qualities: qualities,
       videos: videos,
       audios: audios,
+      volume: PlaybackVolumeInfo.tryParse(json['volume']),
     );
   }
 
@@ -243,6 +285,12 @@ int _int(Object? value, {int fallback = 0}) => switch (value) {
   num v => v.toInt(),
   String v => int.tryParse(v) ?? fallback,
   _ => fallback,
+};
+
+double? _nullableDouble(Object? value) => switch (value) {
+  num v when v.isFinite => v.toDouble(),
+  String v => double.tryParse(v),
+  _ => null,
 };
 
 /// Prefers standard upos mirrors, then regular bilivideo nodes, then other

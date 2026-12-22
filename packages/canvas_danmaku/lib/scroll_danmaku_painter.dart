@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 
 final class ScrollDanmakuPainter extends BaseDanmakuPainter {
   final double durationInMilliseconds;
+  final double rate;
+  final bool positionsManagedExternally;
 
   late final Paint selfSendPaint = Paint()
     ..style = PaintingStyle.stroke
@@ -13,6 +15,7 @@ final class ScrollDanmakuPainter extends BaseDanmakuPainter {
     ..color = Colors.green;
 
   ScrollDanmakuPainter({
+    super.repaint,
     required super.length,
     required super.danmakuItems,
     required this.durationInMilliseconds,
@@ -29,7 +32,10 @@ final class ScrollDanmakuPainter extends BaseDanmakuPainter {
     super.strokeColor,
     super.strokeJoin,
     super.strokeCap,
+    super.safeBottomY,
     super.batchThreshold,
+    this.rate = 1.0,
+    this.positionsManagedExternally = false,
   });
 
   @override
@@ -46,22 +52,27 @@ final class ScrollDanmakuPainter extends BaseDanmakuPainter {
       strokeJoin: strokeJoin,
       strokeCap: strokeCap,
     );
-    if (!item.suspend) {
-      final startPosition = size.width;
-      final endPosition = -item.width;
-      final distance = startPosition - endPosition;
-      final previousTick = item.drawTick;
-      // Advance by the elapsed wall time, but cap a stalled frame at 50ms so
-      // one janky frame cannot teleport the whole layer across the screen.
-      if (previousTick != null && durationInMilliseconds > 0) {
-        final elapsed = (tick - previousTick).clamp(0, 50);
-        item.xPosition -= elapsed / durationInMilliseconds * distance;
+    if (!positionsManagedExternally) {
+      if (!item.suspend) {
+        final startPosition = size.width;
+        final endPosition = -item.width;
+        final distance = startPosition - endPosition;
+        final previousTick = item.drawTick;
+        // Advance by the elapsed wall time, but cap a stalled frame at 50ms so
+        // one janky frame cannot teleport the whole layer across the screen.
+        if (previousTick != null && durationInMilliseconds > 0) {
+          final elapsed = (tick - previousTick).clamp(0, 50);
+          final baseVelocity = distance / durationInMilliseconds;
+          item.xPosition -= baseVelocity * elapsed * rate;
+        }
+
+        if (item.xPosition < endPosition || item.xPosition > startPosition) {
+          item.expired = true;
+          return;
+        }
       }
 
-      if (item.xPosition < endPosition || item.xPosition > startPosition) {
-        item.expired = true;
-        return;
-      }
+      item.drawTick = tick;
     }
 
     BaseDanmakuPainter.paintImg(
@@ -72,7 +83,5 @@ final class ScrollDanmakuPainter extends BaseDanmakuPainter {
       devicePixelRatio,
       opacity: opacity,
     );
-
-    item.drawTick = tick;
   }
 }

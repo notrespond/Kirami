@@ -1,7 +1,7 @@
 name: bilipure
-description: Kirami, a pure Material 3 Bilibili client for Windows.
+description: PiliPala, a pure Material 3 Bilibili client for Windows.
 publish_to: none
-version: 0.1.6+7
+version: 0.3.0+12
 
 environment:
   sdk: ^3.13.7
@@ -29,7 +29,8 @@ dependencies:
   package_info_plus: ^9.0.1
   path: ^1.9.1
   media_kit: ^1.2.6
-  media_kit_video: ^2.0.1
+  media_kit_video:
+    path: packages/media_kit_video
   media_kit_libs_windows_video: ^1.0.11
   canvas_danmaku:
     path: packages/canvas_danmaku

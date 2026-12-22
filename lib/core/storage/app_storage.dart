@@ -32,7 +32,7 @@ abstract final class AppStorage {
   /// Stores and the settings controller can call this concurrently during
   /// startup; the first future is shared, so only one candidate directory is
   /// created/probed. A failed future is not cached.
-  static Future<Directory> ensureKiramiDataDir() => resolveRoot();
+  static Future<Directory> ensurePiliPalaDataDir() => resolveRoot();
 
   static Future<Directory> resolveRoot({
     List<Future<Directory?> Function()>? providers,
@@ -94,7 +94,7 @@ abstract final class AppStorage {
           ),
           () async {
             final cache = await getApplicationCacheDirectory();
-            return Directory(p.join(cache.path, 'kirami_fallback'));
+            return Directory(p.join(cache.path, 'pilipala_fallback'));
           },
         ];
     final failures = <String>[];

@@ -75,6 +75,41 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('context menu anchor is snapped to physical pixels', (
+    tester,
+  ) async {
+    const dpr = 1.25;
+    tester.view.physicalSize = const Size(1000, 750);
+    tester.view.devicePixelRatio = dpr;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    late BuildContext context;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (value) {
+            context = value;
+            return const Scaffold(body: SizedBox.expand());
+          },
+        ),
+      ),
+    );
+
+    final selected = showPiliContextMenu<String>(
+      context: context,
+      globalPosition: const Offset(120.3, 100.7),
+      items: const [PiliPopoverMenuItem(value: 'link', label: '复制链接')],
+    );
+    await tester.pump();
+    final rect = tester.getRect(find.byKey(const Key('pili-context-menu')));
+    expect(((rect.left * dpr) - (rect.left * dpr).round()).abs(), lessThan(1e-6));
+    expect(((rect.top * dpr) - (rect.top * dpr).round()).abs(), lessThan(1e-6));
+    await tester.tapAt(const Offset(10, 450));
+    await tester.pump();
+    expect(await selected, isNull);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('context menu owns Escape and dismisses itself', (tester) async {
     late BuildContext context;
     await tester.pumpWidget(

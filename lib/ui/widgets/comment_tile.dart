@@ -8,10 +8,13 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/comment/ai_comment_detector.dart';
 import '../../core/comment/ai_comment_memory_store.dart';
+import '../../core/content/bili_emote_parser.dart';
 import '../../core/content/comment_image_saver.dart';
 import '../../core/content/content_text.dart';
 import '../../core/network/api_exception.dart';
+import '../../core/widgets/pili_context_menu.dart';
 import '../../core/widgets/pili_loader.dart';
+import '../../core/widgets/pili_popover_menu.dart';
 import '../../core/widgets/pili_toast.dart';
 import '../../models/comment_item.dart';
 import '../../models/comment_thread_tree.dart';
@@ -66,7 +69,11 @@ class CommentTile extends ConsumerStatefulWidget {
   final ValueChanged<Duration>? onSeek;
   final String Function()? onInsertTimecode;
   final ValueChanged<CommentItem>? onReply;
-  final Future<CommentItem?> Function(CommentItem target, String text)?
+  final Future<CommentItem?> Function(
+    CommentItem target,
+    String text,
+    List<CommentEmote> emotes,
+  )?
   onSubmitReply;
   final ValueChanged<CommentItem>? onOpenThread;
   final bool? liked;
@@ -137,7 +144,11 @@ class _CommentTileState extends ConsumerState<CommentTile> {
     );
   }
 
+  bool _savingImage = false;
+
   Future<void> _saveImage(String url) async {
+    if (_savingImage) return;
+    _savingImage = true;
     try {
       final saved = await saveCommentImage(url);
       if (!mounted) return;
@@ -151,6 +162,8 @@ class _CommentTileState extends ConsumerState<CommentTile> {
         '保存图片失败：$error',
         icon: Icons.error_outline_rounded,
       );
+    } finally {
+      _savingImage = false;
     }
   }
 
@@ -220,14 +233,19 @@ class _CommentTileState extends ConsumerState<CommentTile> {
         avatarUrl: widget.currentUserAvatar,
         replyToName: target.uname,
         onInsertTimecode: widget.onInsertTimecode,
-        onSubmit: (text) => _submitInlineReply(target, text),
+        onSubmitWithEmotes: (text, emotes) =>
+            _submitInlineReply(target, text, emotes),
       );
       return;
     }
     setState(() => _replyingInline = !_replyingInline);
   }
 
-  Future<void> _submitInlineReply(CommentItem target, String rawText) async {
+  Future<void> _submitInlineReply(
+    CommentItem target,
+    String rawText,
+    List<CommentEmote> emotes,
+  ) async {
     final text = rawText.trim();
     if (text.isEmpty) return;
 
@@ -236,10 +254,18 @@ class _CommentTileState extends ConsumerState<CommentTile> {
     final formattedMessage = widget.compact && !text.startsWith('回复 @')
         ? '回复 @${target.uname} : $text'
         : text;
+    final usedEmotes = [
+      for (final emote in emotes)
+        if (formattedMessage.contains(emote.key)) emote,
+    ];
 
     CommentItem? created;
     if (widget.onSubmitReply != null) {
-      created = await widget.onSubmitReply!(target, formattedMessage);
+      created = await widget.onSubmitReply!(
+        target,
+        formattedMessage,
+        usedEmotes,
+      );
     } else {
       if (widget.aid <= 0) {
         throw StateError('评论信息尚未就绪');
@@ -259,7 +285,7 @@ class _CommentTileState extends ConsumerState<CommentTile> {
         uname: widget.currentUserFallback,
         avatarUrl: widget.currentUserAvatar,
         message: formattedMessage,
-        emotes: const [],
+        emotes: usedEmotes,
         pictures: const [],
         likeCount: 0,
         replyCount: 0,
@@ -389,20 +415,36 @@ class _CommentTileState extends ConsumerState<CommentTile> {
 
   Future<void> _openMoreMenu(BuildContext anchorContext) async {
     final box = anchorContext.findRenderObject() as RenderBox?;
-    final overlay =
-        Overlay.of(context, rootOverlay: true).context.findRenderObject()
-            as RenderBox?;
-    if (box == null || overlay == null) return;
-    final rect = box.localToGlobal(Offset.zero, ancestor: overlay) & box.size;
+    if (box == null) return;
+    const menuWidth = 176.0;
+    final bottomRight = box.localToGlobal(
+      Offset(box.size.width, box.size.height + 6),
+    );
+    final showWhitelist = widget.onAllowMid != null || widget.comment.mid > 0;
     setState(() => _menuOpen = true);
-    final selected = await showMenu<String>(
+    final selected = await showPiliContextMenu<String>(
       context: context,
-      position: RelativeRect.fromRect(rect, Offset.zero & overlay.size),
+      globalPosition: Offset(bottomRight.dx - menuWidth, bottomRight.dy),
+      width: menuWidth,
       items: [
-        const PopupMenuItem(value: 'copy', child: Text('复制评论')),
-        if (widget.onAllowMid != null || widget.comment.mid > 0)
-          const PopupMenuItem(value: 'whitelist', child: Text('误判放行此用户')),
-        const PopupMenuItem(value: 'report', child: Text('举报评论')),
+        PiliPopoverMenuItem(
+          value: 'copy',
+          label: '复制评论',
+          icon: Icons.content_copy_rounded,
+          dividerAfter: !showWhitelist,
+        ),
+        if (showWhitelist)
+          const PiliPopoverMenuItem(
+            value: 'whitelist',
+            label: '误判放行此用户',
+            icon: Icons.verified_user_outlined,
+            dividerAfter: true,
+          ),
+        const PiliPopoverMenuItem(
+          value: 'report',
+          label: '举报评论',
+          icon: Icons.flag_outlined,
+        ),
       ],
     );
     if (mounted) setState(() => _menuOpen = false);
@@ -586,14 +628,18 @@ class _CommentTileState extends ConsumerState<CommentTile> {
       onLike: () => unawaited(_toggleSubReplyLike(reply)),
       onDislike: () => unawaited(_toggleSubReplyDislike(reply)),
       onReply: widget.onReply,
-      onSubmitReply: (target, text) async {
+      onSubmitReply: (target, text, emotes) async {
         final rootRpid = widget.comment.rpid;
         final formatted = text.startsWith('回复 @')
             ? text
             : '回复 @${target.uname} : $text';
+        final usedEmotes = [
+          for (final emote in emotes)
+            if (formatted.contains(emote.key)) emote,
+        ];
         CommentItem? created;
         if (widget.onSubmitReply != null) {
-          created = await widget.onSubmitReply!(target, formatted);
+          created = await widget.onSubmitReply!(target, formatted, usedEmotes);
         } else {
           final service = await ref.read(contentServiceProvider.future);
           final newRpid = await service.sendComment(
@@ -610,7 +656,7 @@ class _CommentTileState extends ConsumerState<CommentTile> {
             uname: widget.currentUserFallback,
             avatarUrl: widget.currentUserAvatar,
             message: formatted,
-            emotes: const [],
+            emotes: usedEmotes,
             pictures: const [],
             likeCount: 0,
             replyCount: 0,
@@ -927,8 +973,11 @@ class _CommentTileState extends ConsumerState<CommentTile> {
               ),
               SizedBox(height: widget.compact ? 3 : 4),
               CommentMessage(
-                message: comment.message,
+                message: widget.compact
+                    ? BiliEmoteParser.stripLeadingReplyPrefix(comment.message)
+                    : comment.message,
                 emotes: comment.emotes,
+                biliJumpUrls: comment.biliJumpUrls,
                 onSeek: widget.onSeek,
                 highlightReplyMention: widget.compact,
                 style: TextStyle(
@@ -1026,7 +1075,8 @@ class _CommentTileState extends ConsumerState<CommentTile> {
                     alwaysShowActions: true,
                     onInsertTimecode: widget.onInsertTimecode,
                     onCancel: () => setState(() => _replyingInline = false),
-                    onSubmit: (text) => _submitInlineReply(comment, text),
+                    onSubmitWithEmotes: (text, emotes) =>
+                        _submitInlineReply(comment, text, emotes),
                   ),
                 ),
             ],
@@ -1925,18 +1975,21 @@ class _CommentPictureThumbState extends State<_CommentPictureThumb> {
   bool _hovered = false;
 
   Future<void> _showContextMenu(BuildContext context, Offset globalPos) async {
-    final overlay =
-        Overlay.of(context).context.findRenderObject() as RenderBox?;
-    if (overlay == null) return;
-    final action = await showMenu<String>(
+    final action = await showPiliContextMenu<String>(
       context: context,
-      position: RelativeRect.fromRect(
-        globalPos & const Size(1, 1),
-        Offset.zero & overlay.size,
-      ),
+      globalPosition: globalPos,
+      width: 152,
       items: const [
-        PopupMenuItem(value: 'open', child: Text('查看大图')),
-        PopupMenuItem(value: 'save', child: Text('保存图片')),
+        PiliPopoverMenuItem(
+          value: 'open',
+          label: '查看大图',
+          icon: Icons.open_in_full_rounded,
+        ),
+        PiliPopoverMenuItem(
+          value: 'save',
+          label: '保存图片',
+          icon: Icons.download_rounded,
+        ),
       ],
     );
     if (!mounted) return;

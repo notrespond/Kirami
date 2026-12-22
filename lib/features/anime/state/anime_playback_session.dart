@@ -5,6 +5,7 @@ import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 
+import '../../../core/player/audio_loudness_normalizer.dart';
 import '../../../core/player/player_engine.dart';
 import '../../../core/player/shader_service.dart';
 import '../../../core/player/super_resolution_renderer.dart';
@@ -50,6 +51,12 @@ class AnimePlaybackSession extends ChangeNotifier {
   bool _volumeRamping = false;
   bool _volumeFadingOut = false;
   int _volumeRamp = 0;
+  double? _lastAppliedMpvVolume;
+  bool audioNormalizationEnabled = false;
+  AudioNormalizationTarget audioNormalizationTarget =
+      AudioNormalizationTarget.standard;
+  ValueChanged<bool>? onAudioNormalizationChanged;
+  ValueChanged<AudioNormalizationTarget>? onAudioNormalizationTargetChanged;
 
   void setInitialVolume({required double volume, required bool muted}) {
     final normalized = volume.clamp(0, 100).toDouble();
@@ -105,6 +112,10 @@ class AnimePlaybackSession extends ChangeNotifier {
 
   final ValueNotifier<Duration> positionNotifier = ValueNotifier(Duration.zero);
   final ValueNotifier<Duration> bufferedNotifier = ValueNotifier(Duration.zero);
+
+  /// Dedicated rate listenable so anime speed UI updates in isolation.
+  final ValueNotifier<double> rateNotifier = ValueNotifier<double>(1.0);
+  ValueListenable<double> get rateListenable => rateNotifier;
   double volume = 80;
   double lastNonZeroVolume = 80;
   bool muted = false;
@@ -157,6 +168,29 @@ class AnimePlaybackSession extends ChangeNotifier {
     _subscriptions.clear();
   }
 
+  /// Aborts any in-flight playlist prepare / stream open (for example on load
+  /// timeout or source switch) so stale loads cannot finish late or keep
+  /// holding `HlsAdFilterProxy` and libmpv network retries.
+  void cancelLoad({bool stopPlayer = true}) {
+    if (_disposed) return;
+    _loadGeneration++;
+    _streamEpoch++;
+    _loadCancel?.cancel('load_cancelled');
+    _loadCancel = null;
+    _hwdecProbeTimer?.cancel();
+    _hwdecProbeTimer = null;
+    _adProxy?.dispose();
+    _adProxy = null;
+    adSkipped = Duration.zero;
+    adFilterActive = false;
+    loading = false;
+    buffering = false;
+    if (stopPlayer && _player != null && PlayerEngine.isOwnedBy(this)) {
+      unawaited(PlayerEngine.stopActiveStream(this));
+    }
+    _notify();
+  }
+
   Future<void> initialize() async {
     if (_player != null) return;
     final player = await PlayerEngine.acquire(this, stopPrevious: true);
@@ -187,7 +221,7 @@ class AnimePlaybackSession extends ChangeNotifier {
       volume = muted ? 0 : volume.clamp(0, 100).toDouble();
     }
     try {
-      await player.setVolume(volume);
+      await _writeMpvVolume(volume);
     } catch (error) {
       debugPrint('[anime] initial volume failed: $error');
     }
@@ -296,15 +330,23 @@ class AnimePlaybackSession extends ChangeNotifier {
     _subscriptions.add(
       player.stream.volume.listen((value) {
         if (_volumeRamping || _volumeFadingOut) return;
-        volume = value;
-        if (value > 0) lastNonZeroVolume = value;
+        final lastMpv = _lastAppliedMpvVolume;
+        if (lastMpv != null && (value - lastMpv).abs() < 0.25) return;
+        final logical = AudioLoudnessNormalizer.logicalFromMpvVolume(
+          value,
+          currentLoudnessGain,
+        );
+        volume = logical;
+        if (logical > 0) lastNonZeroVolume = logical;
         _notify();
       }),
     );
     _subscriptions.add(
       player.stream.rate.listen((value) {
+        if (_inactive) return;
+        if ((rate - value).abs() < 0.001) return;
         rate = value;
-        _notify();
+        rateNotifier.value = value;
       }),
     );
     _subscriptions.add(
@@ -312,6 +354,17 @@ class AnimePlaybackSession extends ChangeNotifier {
         debugPrint('[anime] mpv error: $message');
         error = '播放出错，请重试或切换线路';
         loading = false;
+        _notify();
+      }),
+    );
+    _subscriptions.add(
+      player.stream.log.listen((log) {
+        if (_inactive || !identical(_player, player)) return;
+        if (!PlayerEngine.isMissingAudioFilterLog(log.text)) return;
+        if (!PlayerEngine.supportsAudioDynamicsFilter) return;
+        PlayerEngine.disableAudioDynamicsFilter(log.text);
+        unawaited(_applyAudioFilter());
+        unawaited(_applyEffectiveVolume());
         _notify();
       }),
     );
@@ -631,6 +684,10 @@ class AnimePlaybackSession extends ChangeNotifier {
           loadCancel.isCancelled) {
         return;
       }
+      // Third-party streams carry no loudness metadata; clear any prior PGC gain.
+      biliStream = null;
+      unawaited(_applyAudioFilter());
+      unawaited(_applyEffectiveVolume());
       if (_inactive || loadCancel.isCancelled) return;
       await _player?.play();
     } catch (reason) {
@@ -751,6 +808,8 @@ class AnimePlaybackSession extends ChangeNotifier {
         );
       }
       if (!isCurrent()) return;
+      unawaited(_applyAudioFilter());
+      unawaited(_applyEffectiveVolume());
       if (playWhenReady) {
         await profiler.timeAsync('anime.play', player.play);
       }
@@ -960,9 +1019,123 @@ class AnimePlaybackSession extends ChangeNotifier {
   Future<void> setRate(double value) async {
     if (_inactive) return;
     final next = value.clamp(0.5, 3.0).toDouble();
-    await _player?.setRate(next);
+    if ((rate - next).abs() < 0.001) return;
+    // Optimistic local update; mpv speed only (no seek / shader / page notify).
     rate = next;
+    rateNotifier.value = next;
+    final player = _player;
+    if (player == null) return;
+    try {
+      await player.setRate(next);
+    } catch (error) {
+      debugPrint('[anime] setRate failed: $error');
+    }
+  }
+
+  bool get audioDynamicsFilterActive =>
+      audioNormalizationEnabled && PlayerEngine.supportsAudioDynamicsFilter;
+
+  LoudnessGainResult get currentLoudnessGain {
+    final useFilter =
+        audioNormalizationEnabled &&
+        PlayerEngine.supportsAudioDynamicsFilter &&
+        (biliStream?.volume?.isValid ?? false);
+    return AudioLoudnessNormalizer.compute(
+      biliStream?.volume,
+      enabled: audioNormalizationEnabled,
+      target: audioNormalizationTarget,
+      hasLimiter: useFilter,
+      gainInFilter: useFilter,
+    );
+  }
+
+  Future<void> _applyAudioFilter() async {
+    final player = _player;
+    if (player == null || _inactive) return;
+    final gain = currentLoudnessGain;
+    final filter = AudioLoudnessNormalizer.buildAudioFilterGraph(
+      enabled: audioNormalizationEnabled,
+      hasMetadata: biliStream?.volume?.isValid ?? false,
+      target: audioNormalizationTarget,
+      dynamicsSupported: PlayerEngine.supportsAudioDynamicsFilter,
+      gainDb: gain.applied ? gain.gainDb : 0.0,
+    );
+    await PlayerEngine.applySharedAudioFilter(player, filter);
+  }
+
+  Future<void> _writeMpvVolume(double logicalVolume) async {
+    final player = _player;
+    if (player == null || _volumeFadingOut) return;
+    final effective = AudioLoudnessNormalizer.effectiveMpvVolume(
+      logicalVolume,
+      currentLoudnessGain,
+    );
+    _lastAppliedMpvVolume = effective;
+    await player.setVolume(effective);
+  }
+
+  Future<void> _applyEffectiveVolume({
+    Duration duration = const Duration(milliseconds: 60),
+  }) async {
+    final player = _player;
+    if (player == null || _volumeFadingOut) return;
+    final targetMpv = AudioLoudnessNormalizer.effectiveMpvVolume(
+      volume,
+      currentLoudnessGain,
+    );
+    final startMpv = _lastAppliedMpvVolume ?? volume;
+    if ((startMpv - targetMpv).abs() < 0.1) {
+      await _writeMpvVolume(volume);
+      return;
+    }
+    final ramp = ++_volumeRamp;
+    _volumeRamping = true;
+    const steps = 4;
+    try {
+      for (var step = 1; step <= steps; step++) {
+        if (ramp != _volumeRamp || _volumeFadingOut) return;
+        final sample = startMpv + (targetMpv - startMpv) * step / steps;
+        _lastAppliedMpvVolume = sample;
+        await player.setVolume(sample);
+        if (step < steps) {
+          await Future<void>.delayed(
+            Duration(microseconds: duration.inMicroseconds ~/ steps),
+          );
+        }
+      }
+      if (ramp == _volumeRamp && !_volumeFadingOut) {
+        _lastAppliedMpvVolume = targetMpv;
+        await player.setVolume(targetMpv);
+      }
+    } catch (error) {
+      debugPrint('[anime] loudness volume ramp failed: $error');
+    } finally {
+      if (ramp == _volumeRamp) _volumeRamping = false;
+    }
+  }
+
+  Future<void> updateAudioNormalization({
+    bool? enabled,
+    AudioNormalizationTarget? target,
+    bool notifyCallback = false,
+  }) async {
+    final nextEnabled = enabled ?? audioNormalizationEnabled;
+    final nextTarget = target ?? audioNormalizationTarget;
+    if (nextEnabled == audioNormalizationEnabled &&
+        nextTarget == audioNormalizationTarget) {
+      return;
+    }
+    final enabledChanged = nextEnabled != audioNormalizationEnabled;
+    final targetChanged = nextTarget != audioNormalizationTarget;
+    audioNormalizationEnabled = nextEnabled;
+    audioNormalizationTarget = nextTarget;
+    if (notifyCallback) {
+      if (enabledChanged) onAudioNormalizationChanged?.call(nextEnabled);
+      if (targetChanged) onAudioNormalizationTargetChanged?.call(nextTarget);
+    }
     _notify();
+    await _applyAudioFilter();
+    await _applyEffectiveVolume();
   }
 
   void _applyUserVolume(double next) {
@@ -981,7 +1154,7 @@ class AnimePlaybackSession extends ChangeNotifier {
     _volumeRamp++;
     _volumeRamping = false;
     _applyUserVolume(next);
-    await _player?.setVolume(next);
+    await _writeMpvVolume(next);
     _notify();
     onVolumeUserChanged?.call(lastNonZeroVolume, muted, immediate);
   }
@@ -993,12 +1166,16 @@ class AnimePlaybackSession extends ChangeNotifier {
     if (_volumeFadingOut) return;
     final target = value.clamp(0, 100).toDouble();
     final player = _player;
-    final start = volume;
+    final gain = currentLoudnessGain;
+    final startMpv =
+        _lastAppliedMpvVolume ??
+        AudioLoudnessNormalizer.effectiveMpvVolume(volume, gain);
+    final targetMpv = AudioLoudnessNormalizer.effectiveMpvVolume(target, gain);
     final ramp = ++_volumeRamp;
     _applyUserVolume(target);
     _notify();
     onVolumeUserChanged?.call(lastNonZeroVolume, muted, true);
-    if (player == null || (start - target).abs() < 0.01) {
+    if (player == null || (startMpv - targetMpv).abs() < 0.01) {
       if (ramp == _volumeRamp) _volumeRamping = false;
       return;
     }
@@ -1007,14 +1184,19 @@ class AnimePlaybackSession extends ChangeNotifier {
     try {
       for (var step = 1; step <= steps; step++) {
         if (ramp != _volumeRamp) return;
-        await player.setVolume(start + (target - start) * step / steps);
+        final sample = startMpv + (targetMpv - startMpv) * step / steps;
+        _lastAppliedMpvVolume = sample;
+        await player.setVolume(sample);
         if (step < steps) {
           await Future<void>.delayed(
             Duration(microseconds: duration.inMicroseconds ~/ steps),
           );
         }
       }
-      if (ramp == _volumeRamp) await player.setVolume(target);
+      if (ramp == _volumeRamp) {
+        _lastAppliedMpvVolume = targetMpv;
+        await player.setVolume(targetMpv);
+      }
     } catch (error) {
       debugPrint('[anime] volume ramp failed: $error');
     } finally {
@@ -1056,9 +1238,12 @@ class AnimePlaybackSession extends ChangeNotifier {
     biliStream = null;
     _settings = null;
     onVolumeUserChanged = null;
+    onAudioNormalizationChanged = null;
+    onAudioNormalizationTargetChanged = null;
     _preparedPgcDecoding = null;
     positionNotifier.dispose();
     bufferedNotifier.dispose();
+    rateNotifier.dispose();
     // The page already paused on exit; unload the stream and restore base
     // network options so no audio or buffered work survives route teardown.
     unawaited(PlayerEngine.suspend(this, restoreBaseNetwork: true));

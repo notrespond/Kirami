@@ -10,6 +10,7 @@ import '../../core/search/search_direct.dart';
 import '../../core/update/update_highlights.dart';
 import '../../core/widgets/pili_toast.dart';
 import '../../models/global_search.dart';
+import '../../models/shortcut_bindings.dart';
 import '../../models/update_manifest.dart';
 import '../../providers/account_anchor_provider.dart';
 import '../../providers/ambient_glow_provider.dart';
@@ -18,6 +19,7 @@ import '../../providers/changelog_provider.dart';
 import '../../providers/dynamic_providers.dart';
 import '../../providers/global_search_provider.dart';
 import '../../providers/history_provider.dart';
+import '../../providers/mini_pip_provider.dart';
 import '../../providers/player_providers.dart';
 import '../../providers/update_provider.dart';
 import '../pages/dynamic/dynamic_page.dart';
@@ -109,9 +111,15 @@ const _destinations = [
 ];
 
 class AppShell extends ConsumerStatefulWidget {
-  const AppShell({super.key, required this.location, required this.child});
+  const AppShell({
+    super.key,
+    required this.location,
+    required this.child,
+    this.currentPlayerBvid,
+  });
   final String location;
   final Widget child;
+  final String? currentPlayerBvid;
 
   @override
   ConsumerState<AppShell> createState() => _AppShellState();
@@ -158,14 +166,20 @@ class _AppShellState extends ConsumerState<AppShell> {
   void initState() {
     super.initState();
     _shortcutHandler = (event) {
-      if (event is KeyDownEvent &&
-          event.logicalKey == LogicalKeyboardKey.keyK &&
-          HardwareKeyboard.instance.isControlPressed) {
-        if (HardwareKeyboard.instance.isShiftPressed) {
-          _openCommandPalette();
-        } else {
-          ref.read(globalSearchProvider.notifier).focusNode.requestFocus();
-        }
+      if (event is! KeyDownEvent) return false;
+      if (ref.read(shortcutRecordingActiveProvider)) return false;
+      final shortcuts = ref.read(appSettingsProvider).shortcuts;
+      final keyboard = HardwareKeyboard.instance;
+      if (shortcuts.matches(
+        ShortcutAction.openCommandPalette,
+        event,
+        keyboard,
+      )) {
+        _openCommandPalette();
+        return true;
+      }
+      if (shortcuts.matches(ShortcutAction.focusSearch, event, keyboard)) {
+        ref.read(globalSearchProvider.notifier).focusNode.requestFocus();
         return true;
       }
       return false;
@@ -412,6 +426,13 @@ class _AppShellState extends ConsumerState<AppShell> {
         if (mounted) ref.read(monitorModeProvider.notifier).setValue(false);
       });
     }
+    final miniPip = ref.watch(miniPipProvider);
+    if (miniPip.visible && miniPip.pinned) {
+      return const Scaffold(
+        backgroundColor: Color(0xFF0B0B0E),
+        body: MiniPipPinnedWindow(),
+      );
+    }
     if (ref.watch(immersivePlayerProvider) || monitor) {
       return Scaffold(backgroundColor: Colors.black, body: widget.child);
     }
@@ -443,6 +464,7 @@ class _AppShellState extends ConsumerState<AppShell> {
       onScopeChanged: _onScopeChanged,
       watchLaterActive: watchLaterActive,
       messagesActive: messagesActive,
+      currentPlayerBvid: widget.currentPlayerBvid,
     );
     final compactTitleBar = WindowTitleBar(
       compact: true,
@@ -452,6 +474,7 @@ class _AppShellState extends ConsumerState<AppShell> {
       onScopeChanged: _onScopeChanged,
       watchLaterActive: watchLaterActive,
       messagesActive: messagesActive,
+      currentPlayerBvid: widget.currentPlayerBvid,
     );
     final searchFocus = ref.read(globalSearchProvider.notifier).focusNode;
     return Focus(
@@ -522,6 +545,15 @@ class _AppShellState extends ConsumerState<AppShell> {
                                                     Positioned.fill(
                                                       child: widget.child,
                                                     ),
+                                                  if (!widget.location
+                                                          .startsWith(
+                                                            '/live/',
+                                                          ) &&
+                                                      widget.location !=
+                                                          '/anime/player')
+                                                    const Positioned.fill(
+                                                      child: MiniPipWindow(),
+                                                    ),
                                                 ],
                                               ),
                                             ),
@@ -562,15 +594,7 @@ class _AppShellState extends ConsumerState<AppShell> {
                     const Positioned(
                       right: 16,
                       bottom: 16,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          UpdateToastCard(),
-                          SizedBox(height: 10),
-                          MiniPipWindow(),
-                        ],
-                      ),
+                      child: UpdateToastCard(),
                     ),
                   ],
                 ),

@@ -9,10 +9,6 @@ import 'video_buffering_pill.dart';
 /// Thinnest obsidian canvas colour shared by the video and live stages.
 const Color kBiliPlayerCanvasColor = Color(0xFF0B0B0E);
 
-/// Sakura accent shared by every player-stage loading visual. The stage is
-/// always near-black, so this stays fixed instead of following the palette.
-const Color kPlayerStageLoadingAccent = Color(0xFFF49CB5);
-
 /// Compact status capsule used for quality switching, live line switching and
 /// reconnect progress. It is intentionally matte: no blur, no backdrop filter.
 class BiliStatusPill extends StatelessWidget {
@@ -43,7 +39,6 @@ class BiliStatusPill extends StatelessWidget {
           if (showSpinner) ...[
             PiliLoader.switchStream(
               size: ringSize,
-              color: kPlayerStageLoadingAccent,
               dark: true,
             ),
             const SizedBox(width: 8),

@@ -288,9 +288,9 @@ void main() {
     expect(
       rewriteBangumiImageUrl(
         '//lain.bgm.tv/pic/cover/l/a.jpg',
-        'http://proxy.example/bgm-img',
+        'http://198.51.100.10/pilipala/bgm-img',
       ),
-      'http://proxy.example/bgm-img/pic/cover/l/a.jpg',
+      'http://198.51.100.10/pilipala/bgm-img/pic/cover/l/a.jpg',
     );
   });
 

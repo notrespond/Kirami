@@ -4,6 +4,7 @@ import 'package:bilipure/core/network/cookie_service.dart';
 import 'package:bilipure/core/network/dio_client.dart';
 import 'package:bilipure/core/player/bili_playback_service.dart';
 import 'package:bilipure/core/player/player_session.dart';
+import 'package:bilipure/models/danmaku_style.dart';
 import 'package:cookie_jar/cookie_jar.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -17,7 +18,12 @@ void main() {
     });
 
     final option = session.danmakuOption;
-    expect(option.strokeWidth, 1.8);
+    expect(option.fontSize, kDanmakuFontStandard);
+    expect(
+      option.strokeWidth,
+      danmakuStrokeWidthForFontSize(kDanmakuFontStandard),
+    );
+    expect(option.strokeWidth, 2.0);
     expect(option.fontWeight, 5);
     expect(option.fontFamily, 'HarmonyOSSansSC');
     expect(

@@ -4,7 +4,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show debugPrint, kReleaseMode, visibleForTesting;
 import 'package:flutter/services.dart' show ByteData, rootBundle;
 import 'package:media_kit/media_kit.dart';
 import 'package:path/path.dart' as p;
@@ -158,7 +159,9 @@ class ShaderService {
   void markCopyFallback(String reason) {
     if (_forceCopyHwdec) return;
     _forceCopyHwdec = true;
-    debugPrint('[shader] zero-copy hwdec fallback -> auto-copy: $reason');
+    if (!kReleaseMode) {
+      debugPrint('[shader] zero-copy hwdec fallback -> auto-copy: $reason');
+    }
   }
 
   String? get error => _error;
@@ -546,13 +549,15 @@ class ShaderService {
         ? 'auto-safe'
         : 'auto-copy';
     final mounted = await native.getProperty('glsl-shaders');
-    debugPrint(
-      '[shader] profile=${plan.profile.name} tier=${plan.tier.name} '
-      'names=${chain.join(' -> ')} chain=${files.length} '
-      'mounted=${mounted.trim()} hwdec=$hwdec '
-      'scale=${enabled ? 'spline36' : 'bilinear'} '
-      'upscaleSkipped=${plan.upscaleSkipped} heavy=${plan.heavy}',
-    );
+    if (!kReleaseMode) {
+      debugPrint(
+        '[shader] profile=${plan.profile.name} tier=${plan.tier.name} '
+        'names=${chain.join(' -> ')} chain=${files.length} '
+        'mounted=${mounted.trim()} hwdec=$hwdec '
+        'scale=${enabled ? 'spline36' : 'bilinear'} '
+        'upscaleSkipped=${plan.upscaleSkipped} heavy=${plan.heavy}',
+      );
+    }
     if (files.isNotEmpty && mounted.trim().isEmpty) {
       throw StateError('着色器挂载校验失败：glsl-shaders 为空');
     }
@@ -598,11 +603,13 @@ class ShaderService {
       'shader.setHwdec',
       () => native.command(['set', 'hwdec', hwdec]),
     );
-    debugPrint(
-      '[shader] decoding vo=libmpv hwdec=$hwdec '
-      'upscaling=$upscaling preferZeroCopy=$preferZeroCopy '
-      'forceCopy=$_forceCopyHwdec',
-    );
+    if (!kReleaseMode) {
+      debugPrint(
+        '[shader] decoding vo=libmpv hwdec=$hwdec '
+        'upscaling=$upscaling preferZeroCopy=$preferZeroCopy '
+        'forceCopy=$_forceCopyHwdec',
+      );
+    }
   }
 
   /// Ordered `change-list` commands for a hot shader switch.

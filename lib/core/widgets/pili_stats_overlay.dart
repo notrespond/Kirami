@@ -55,6 +55,9 @@ class PiliMpvStats {
     this.containerFps,
     this.estimatedFps,
     this.frameDropCount,
+    this.decoderFrameDropCount,
+    this.voDelayedFrameCount,
+    this.positionSeconds,
     this.videoCodec,
     this.videoBitrate,
     this.audioCodec,
@@ -74,7 +77,21 @@ class PiliMpvStats {
   final int? videoHeight;
   final double? containerFps;
   final double? estimatedFps;
+  /// Frames dropped by the video output (cumulative for the current file).
   final int? frameDropCount;
+
+  /// Frames dropped by the decoder when falling behind audio.
+  final int? decoderFrameDropCount;
+
+  /// Frames presented late by the video output.
+  final int? voDelayedFrameCount;
+
+  /// Current playback timestamp in seconds (used to separate active drops from
+  /// seeks or stream resets).
+  final double? positionSeconds;
+
+  int get totalDroppedFrames =>
+      (frameDropCount ?? 0) + (decoderFrameDropCount ?? 0);
   final String? videoCodec;
   final int? videoBitrate;
   final String? audioCodec;
@@ -111,6 +128,9 @@ class MediaKitMpvStatsReader implements PiliMpvStatsReader {
     'container-fps',
     'estimated-vf-fps',
     'frame-drop-count',
+    'decoder-frame-drop-count',
+    'vo-delayed-frame-count',
+    'time-pos',
     'video-codec',
     'video-bitrate',
     'audio-codec',
@@ -167,6 +187,9 @@ class MediaKitMpvStatsReader implements PiliMpvStatsReader {
       containerFps: _double(byName['container-fps']),
       estimatedFps: _double(byName['estimated-vf-fps']),
       frameDropCount: _int(byName['frame-drop-count']),
+      decoderFrameDropCount: _int(byName['decoder-frame-drop-count']),
+      voDelayedFrameCount: _int(byName['vo-delayed-frame-count']),
+      positionSeconds: _double(byName['time-pos']),
       videoCodec: _codec(byName['video-codec']),
       videoBitrate: _int(byName['video-bitrate']),
       audioCodec: _codec(byName['audio-codec']),
@@ -229,11 +252,13 @@ class PiliStatsOverlay extends StatefulWidget {
     required this.metadata,
     this.reader,
     this.onClose,
+    this.now,
   });
 
   final PiliStatsMetadata Function() metadata;
   final PiliMpvStatsReader? reader;
   final VoidCallback? onClose;
+  final DateTime Function()? now;
 
   @override
   State<PiliStatsOverlay> createState() => _PiliStatsOverlayState();
@@ -244,6 +269,11 @@ class _PiliStatsOverlayState extends State<PiliStatsOverlay> {
   Timer? _timer;
   bool _sampling = false;
   PiliMpvStats _stats = const PiliMpvStats();
+  int? _lastTotalDrops;
+  double? _lastPositionSeconds;
+  DateTime? _lastSampleAt;
+  DateTime? _lastActiveDropAt;
+  double _dropsPerSecond = 0;
   Offset _position = const Offset(14, 14);
 
   @override
@@ -278,9 +308,55 @@ class _PiliStatsOverlayState extends State<PiliStatsOverlay> {
     try {
       final stats = await _reader.read();
       if (!mounted) return;
+      final now = (widget.now ?? DateTime.now)();
+      _updateDropRate(stats, now);
       setState(() => _stats = stats);
     } finally {
       _sampling = false;
+    }
+  }
+
+  void _updateDropRate(PiliMpvStats stats, DateTime now) {
+    final total = stats.totalDroppedFrames;
+    final pos = stats.positionSeconds;
+    final prevTotal = _lastTotalDrops;
+    final prevPos = _lastPositionSeconds;
+    final prevAt = _lastSampleAt;
+    _lastTotalDrops = total;
+    _lastPositionSeconds = pos;
+    _lastSampleAt = now;
+
+    if (prevTotal == null || prevAt == null || total < prevTotal) {
+      // Initial sample or stream reset after reload/switch.
+      _dropsPerSecond = 0;
+      _lastActiveDropAt = null;
+      return;
+    }
+    final isPlayingSample =
+        pos != null &&
+        prevPos != null &&
+        pos > prevPos + 0.05 &&
+        (pos - prevPos) <= 1.5;
+    if (!isPlayingSample) {
+      // Ignore paused, buffering, or seek-jump intervals.
+      if (_lastActiveDropAt != null &&
+          now.difference(_lastActiveDropAt!) >=
+              const Duration(milliseconds: 2500)) {
+        _dropsPerSecond = 0;
+        _lastActiveDropAt = null;
+      }
+      return;
+    }
+    final delta = total - prevTotal;
+    final elapsedSec = now.difference(prevAt).inMilliseconds / 1000.0;
+    if (delta > 0 && elapsedSec > 0.05) {
+      _dropsPerSecond = delta / elapsedSec;
+      _lastActiveDropAt = now;
+    } else if (_lastActiveDropAt == null ||
+        now.difference(_lastActiveDropAt!) >=
+            const Duration(milliseconds: 2500)) {
+      _dropsPerSecond = 0;
+      _lastActiveDropAt = null;
     }
   }
 
@@ -297,7 +373,7 @@ class _PiliStatsOverlayState extends State<PiliStatsOverlay> {
 
   Future<void> _copySnapshot() async {
     final metadata = widget.metadata();
-    final text = _snapshotText(metadata, _stats);
+    final text = _snapshotText(metadata, _stats, dropsPerSecond: _dropsPerSecond);
     await Clipboard.setData(ClipboardData(text: text));
     if (mounted) PiliToast.show(context, '统计信息已复制');
   }
@@ -324,6 +400,7 @@ class _PiliStatsOverlayState extends State<PiliStatsOverlay> {
               child: _StatsCard(
                 metadata: metadata,
                 stats: _stats,
+                dropsPerSecond: _dropsPerSecond,
                 maxHeight: math.max(180.0, constraints.maxHeight - top - 14),
                 onDrag: (delta) => _drag(delta, constraints, width),
                 onCopy: () => unawaited(_copySnapshot()),
@@ -341,6 +418,7 @@ class _StatsCard extends StatelessWidget {
   const _StatsCard({
     required this.metadata,
     required this.stats,
+    required this.dropsPerSecond,
     required this.maxHeight,
     required this.onDrag,
     required this.onCopy,
@@ -349,6 +427,7 @@ class _StatsCard extends StatelessWidget {
 
   final PiliStatsMetadata metadata;
   final PiliMpvStats stats;
+  final double dropsPerSecond;
   final double maxHeight;
   final ValueChanged<Offset> onDrag;
   final VoidCallback onCopy;
@@ -371,8 +450,13 @@ class _StatsCard extends StatelessWidget {
     final speedActive = (stats.cacheSpeed ?? 0) > 0;
     final buffered = _bufferSeconds(stats.cacheDuration);
     final bufferWarning = buffered < 5;
-    final fps = _fps(stats.estimatedFps ?? stats.containerFps);
-    final drops = stats.frameDropCount ?? 0;
+    final effectiveFps =
+        (stats.estimatedFps != null && stats.estimatedFps! > 0)
+        ? stats.estimatedFps
+        : stats.containerFps;
+    final fps = _fps(effectiveFps);
+    final drops = stats.totalDroppedFrames;
+    final decoderDrops = stats.decoderFrameDropCount ?? 0;
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: maxHeight),
       child: Container(
@@ -441,6 +525,8 @@ class _StatsCard extends StatelessWidget {
                 bufferWarning: bufferWarning,
                 fps: fps,
                 drops: drops,
+                decoderDrops: decoderDrops,
+                dropsPerSecond: dropsPerSecond,
               ),
               const SizedBox(height: 10),
               _DetailRow(label: '画面', value: picture),
@@ -450,6 +536,10 @@ class _StatsCard extends StatelessWidget {
               ),
               if (audio != null) _DetailRow(label: '音频', value: audio),
               _DetailRow(label: '解码', value: decode),
+              _DetailRow(
+                label: '丢帧',
+                value: _dropBreakdown(stats, dropsPerSecond: dropsPerSecond),
+              ),
               _DetailRow(label: '节点', value: _cdnNode(metadata.streamUrl)),
               if (danmaku != null) _DetailRow(label: '弹幕', value: danmaku),
             ],
@@ -471,6 +561,8 @@ class _KpiStrip extends StatelessWidget {
     required this.bufferWarning,
     required this.fps,
     required this.drops,
+    required this.decoderDrops,
+    required this.dropsPerSecond,
   });
 
   final Color accent;
@@ -482,6 +574,8 @@ class _KpiStrip extends StatelessWidget {
   final bool bufferWarning;
   final String fps;
   final int drops;
+  final int decoderDrops;
+  final double dropsPerSecond;
 
   @override
   Widget build(BuildContext context) {
@@ -510,10 +604,11 @@ class _KpiStrip extends StatelessWidget {
           child: _KpiCell(
             value: fps,
             sub: '丢帧 $drops',
+            subKey: const Key('pili-stats-drops-sub'),
             valueColor: normal,
-            subColor: drops > 20
+            subColor: dropsPerSecond >= 4 || decoderDrops >= 10 || drops > 30
                 ? danger
-                : drops > 0
+                : dropsPerSecond > 0 || decoderDrops > 0 || drops >= 10
                 ? warning
                 : null,
           ),
@@ -529,12 +624,14 @@ class _KpiCell extends StatelessWidget {
     required this.sub,
     required this.valueColor,
     this.subColor,
+    this.subKey,
   });
 
   final String value;
   final String sub;
   final Color valueColor;
   final Color? subColor;
+  final Key? subKey;
 
   @override
   Widget build(BuildContext context) {
@@ -561,6 +658,7 @@ class _KpiCell extends StatelessWidget {
           const SizedBox(height: 3),
           Text(
             sub,
+            key: subKey,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
@@ -839,7 +937,29 @@ String _danmakuText(PiliStatsMetadata metadata) {
       '${metadata.totalDanmaku} 池$offsetText';
 }
 
-String _snapshotText(PiliStatsMetadata metadata, PiliMpvStats stats) {
+String _dropBreakdown(
+  PiliMpvStats stats, {
+  required double dropsPerSecond,
+}) {
+  final vo = stats.frameDropCount ?? 0;
+  final dec = stats.decoderFrameDropCount ?? 0;
+  final delayed = stats.voDelayedFrameCount ?? 0;
+  final base = 'VO $vo · 解码 $dec · 延迟 $delayed';
+  if (dropsPerSecond > 0) {
+    return '$base · 实时 ${dropsPerSecond.toStringAsFixed(1)}/s';
+  }
+  return base;
+}
+
+String _snapshotText(
+  PiliStatsMetadata metadata,
+  PiliMpvStats stats, {
+  double dropsPerSecond = 0,
+}) {
+  final effectiveFps =
+      (stats.estimatedFps != null && stats.estimatedFps! > 0)
+      ? stats.estimatedFps
+      : stats.containerFps;
   final buffer = StringBuffer()
     ..writeln('Kirami 遥测')
     ..writeln('管线：${metadata.pipelineLabel}')
@@ -849,8 +969,8 @@ String _snapshotText(PiliStatsMetadata metadata, PiliMpvStats stats) {
       '${_bytes(stats.cacheBytes)}',
     )
     ..writeln(
-      '帧率：${_fps(stats.estimatedFps ?? stats.containerFps)} · '
-      '丢帧 ${stats.frameDropCount ?? 0}',
+      '帧率：${_fps(effectiveFps)} · '
+      '丢帧 ${stats.totalDroppedFrames}（${_dropBreakdown(stats, dropsPerSecond: dropsPerSecond)}）',
     )
     ..writeln('画面：${_videoSize(stats)} · 视口 ${_viewport(metadata)}')
     ..writeln(

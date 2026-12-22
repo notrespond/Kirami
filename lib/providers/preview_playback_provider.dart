@@ -26,13 +26,28 @@ class PreviewPlaybackController extends ChangeNotifier {
   static WeakReference<PreviewPlaybackController>? _debugLatest;
   static PreviewPlaybackController? get debugLatest => _debugLatest?.target;
 
+  static const int bufferSizeBytes = 16 * 1024 * 1024;
+  static const Map<String, String> networkOptions = {
+    'cache': 'yes',
+    'demuxer-max-bytes': '16777216',
+    'demuxer-max-back-bytes': '8388608',
+    'demuxer-readahead-secs': '8',
+  };
+
   PreviewPlaybackController({
     Future<void> Function()? ensureMediaKitReady,
     Player Function()? createPlayer,
     VideoController Function(Player player)? createVideoController,
   }) : _ensureMediaKitReady =
            ensureMediaKitReady ?? PlayerEngine.ensureMediaKitReady,
-       _createPlayer = createPlayer ?? (() => Player()),
+       _createPlayer =
+           createPlayer ??
+           (() => Player(
+             configuration: const PlayerConfiguration(
+               bufferSize: bufferSizeBytes,
+               logLevel: MPVLogLevel.error,
+             ),
+           )),
        _createVideoController =
            createVideoController ?? ((player) => VideoController(player)) {
     _debugLatest = WeakReference(this);
@@ -123,6 +138,18 @@ class PreviewPlaybackController extends ChangeNotifier {
       _player = player;
       _videoController = controller;
       _subscriptions.add(errorSub);
+
+      final native = player.platform;
+      if (native is NativePlayer) {
+        for (final entry in networkOptions.entries) {
+          try {
+            await native.command(['set', entry.key, entry.value]);
+          } catch (error) {
+            debugPrint('[preview] mpv option ${entry.key} failed: $error');
+          }
+          if (stale()) return;
+        }
+      }
 
       await player.setVolume(0);
       if (stale()) return;

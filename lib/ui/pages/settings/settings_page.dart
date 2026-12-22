@@ -4,12 +4,23 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/asr/asr_error_messages.dart';
+import '../../../core/asr/asr_manifest.dart';
+import '../../../core/asr/asr_protocol.dart';
+import '../../../core/asr/local_asr_plugin_manager.dart';
+import '../../../core/asr/subtitle_translator.dart';
+import '../../../core/security/dpapi_secret_store.dart';
+import '../../../core/live/live_timeshift.dart';
+import '../../../core/player/audio_loudness_normalizer.dart';
 import '../../../core/player/shader_service.dart';
 import '../../../core/storage/storage_service.dart';
+import '../../../core/widgets/matte_popover.dart';
 import '../../../core/widgets/pili_popover_menu.dart';
+import '../../../models/download_task.dart' show formatDownloadSpeed;
 import '../../../features/settings/widgets/pili_about_hero.dart';
 import '../../../models/app_settings.dart';
 import '../../../providers/app_settings_provider.dart';
+import '../../../providers/local_asr_provider.dart';
 import '../../../providers/storage_provider.dart';
 import '../../../providers/update_provider.dart';
 import '../../widgets/bili_text_field.dart';
@@ -23,14 +34,16 @@ import '../../widgets/update_metrics.dart';
 import '../../widgets/pili_segmented_control.dart';
 import '../../widgets/pili_settings_button.dart';
 import '../../widgets/pili_switch.dart';
+import 'widgets/shortcut_settings_section.dart';
 
-enum _SettingsTab { appearance, playback, anime, advanced, about }
+enum _SettingsTab { appearance, playback, anime, shortcuts, advanced, about }
 
 extension on _SettingsTab {
   String get label => switch (this) {
     _SettingsTab.appearance => '外观',
     _SettingsTab.playback => '播放',
     _SettingsTab.anime => '看番',
+    _SettingsTab.shortcuts => '快捷键',
     _SettingsTab.advanced => '高级',
     _SettingsTab.about => '关于',
   };
@@ -61,6 +74,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   static _SettingsTab _tabFor(String value) => switch (value) {
     'playback' => _SettingsTab.playback,
     'anime' => _SettingsTab.anime,
+    'shortcuts' => _SettingsTab.shortcuts,
     'advanced' => _SettingsTab.advanced,
     'about' => _SettingsTab.about,
     _ => _SettingsTab.appearance,
@@ -71,7 +85,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     super.initState();
     _tab = _tabFor(widget.initialTab);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_refreshStorage());
+      if (!mounted) return;
+      unawaited(ref.read(localAsrPluginManagerProvider).refreshLocalState());
+      unawaited(_refreshStorage());
     });
   }
 
@@ -244,6 +260,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 _SettingsTab.appearance => _appearanceTab(settings),
                 _SettingsTab.playback => _playbackTab(settings),
                 _SettingsTab.anime => _animeTab(settings),
+                _SettingsTab.shortcuts => ShortcutSettingsSection(
+                  onToast: _toast,
+                ),
                 _SettingsTab.advanced => _advancedTab(settings),
                 _SettingsTab.about => _aboutTab(settings),
               },
@@ -328,7 +347,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               children: [
                 _SettingRow(
                   title: '画质增强模式',
-                  subtitle: '仅作为播放器内手动开启时的默认偏好，不会自动开启',
                   control: _ShaderProfileDropdown(
                     value: settings.shaderProfile,
                     onSelected: (value) => unawaited(
@@ -377,21 +395,107 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
         const SizedBox(height: 12),
         _SettingsCard(
-          title: '清晰度',
+          title: '音量均衡',
+          children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _SettingRow(
+                  title: '自动音量均衡',
+                  control: PiliSwitch(
+                    key: const Key('settings-audio-norm'),
+                    value: settings.audioNormalizationEnabled,
+                    semanticLabel: '自动音量均衡',
+                    onChanged: (value) => unawaited(
+                      _apply(
+                        () => ref
+                            .read(appSettingsProvider.notifier)
+                            .setAudioNormalizationEnabled(value),
+                      ),
+                    ),
+                  ),
+                ),
+                _NoDividerBefore(
+                  child: AnimatedSize(
+                    duration: const Duration(milliseconds: 180),
+                    curve: Curves.easeOutCubic,
+                    alignment: Alignment.topCenter,
+                    child: !settings.audioNormalizationEnabled
+                        ? const SizedBox(width: double.infinity)
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Divider(height: 1, thickness: 1, color: divider),
+                              _SettingRow(
+                                title: '目标响度',
+                                control:
+                                    PiliSegmentedControl<
+                                      AudioNormalizationTarget
+                                    >(
+                                      key: const Key(
+                                        'settings-audio-norm-target',
+                                      ),
+                                      values: AudioNormalizationTarget.values,
+                                      selected:
+                                          settings.audioNormalizationTarget,
+                                      label: (value) => value.shortLabel,
+                                      onSelected: (value) => unawaited(
+                                        _apply(
+                                          () => ref
+                                              .read(
+                                                appSettingsProvider.notifier,
+                                              )
+                                              .setAudioNormalizationTarget(
+                                                value,
+                                              ),
+                                        ),
+                                      ),
+                                    ),
+                              ),
+                            ],
+                          ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        _SettingsCard(
+          title: '直播',
           children: [
             _SettingRow(
-              title: '清晰度记忆',
-              subtitle: '首次按账号最高可用；之后记住播放器内手动选择的清晰度',
-              control: _MemoryBadge(
-                remembered:
-                    settings.lastVideoQualityQn != null ||
-                    settings.lastLiveQualityQn != null,
+              title: '时移缓存',
+              subtitle: _timeshiftSubtitle(settings.liveTimeshiftCacheTier),
+              control: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: PiliSegmentedControl<LiveTimeshiftCacheTier>(
+                  key: const Key('settings-live-timeshift-tier'),
+                  values: LiveTimeshiftCacheTier.values,
+                  selected: settings.liveTimeshiftCacheTier,
+                  label: (value) => value.label,
+                  onSelected: (value) => unawaited(
+                    _apply(
+                      () => ref
+                          .read(appSettingsProvider.notifier)
+                          .setLiveTimeshiftCacheTier(value),
+                    ),
+                  ),
+                ),
               ),
             ),
           ],
         ),
+        const SizedBox(height: 6),
+        const _OfflineAsrSettingsCard(),
       ],
     );
+  }
+
+  static String _timeshiftSubtitle(LiveTimeshiftCacheTier tier) {
+    const base = '支持暂停与回看';
+    if (tier == LiveTimeshiftCacheTier.off) return base;
+    return '$base · 约 ${tier.estimatedMinutes} 分钟';
   }
 
   Widget _animeTab(AppSettings settings) {
@@ -418,7 +522,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
         _SettingRow(
           title: '使用 Bangumi 元数据',
-          subtitle: '放送表与番剧索引使用 Bangumi',
+          badge: '建议开启',
           control: PiliSwitch(
             key: const Key('settings-anime-bangumi'),
             value: settings.animeBangumiEnabled,
@@ -446,7 +550,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           children: [
             _SettingRow(
               title: '硬件加速解码',
-              subtitle: '降低 CPU 占用，建议保持开启',
               control: PiliSwitch(
                 key: const Key('settings-hardware-decoding'),
                 value: settings.hardwareDecoding,
@@ -460,21 +563,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 ),
               ),
             ),
-            _SettingRow(
-              title: 'RTX VSR 硬件超分',
-              subtitle: '需 NVIDIA RTX 显卡与新版驱动',
-              control: PiliSwitch(
-                key: const Key('settings-rtx-vsr'),
-                value: settings.rtxVsr,
-                semanticLabel: 'RTX VSR 硬件超分',
-                onChanged: (value) => unawaited(
-                  _apply(
-                    () =>
-                        ref.read(appSettingsProvider.notifier).setRtxVsr(value),
-                  ),
-                ),
-              ),
-            ),
           ],
         ),
         const SizedBox(height: 12),
@@ -483,7 +571,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           children: [
             _SettingRow(
               title: '评论与简介网盘链接识别',
-              subtitle: '自动识别评论和视频简介中的网盘分享链接及提取码，支持一键复制与打开',
               control: PiliSwitch(
                 key: const Key('settings-comment-cloud-link'),
                 value: settings.commentCloudLinkEnabled,
@@ -558,7 +645,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
             _SettingRow(
               title: '启动时自动检查更新',
-              subtitle: '仅 HTTPS 更新源生效',
               control: KeyedSubtree(
                 key: const Key('auto-check-updates-toggle'),
                 child: PiliSwitch(
@@ -617,6 +703,7 @@ class _SettingsTabBarState extends State<_SettingsTabBar> {
   double _indicatorWidth = 0;
   bool _hasPosition = false;
   bool _animate = false;
+  double? _lastBarWidth;
 
   @override
   void initState() {
@@ -669,6 +756,25 @@ class _SettingsTabBarState extends State<_SettingsTabBar> {
         ? Colors.white.withValues(alpha: 0.07)
         : Colors.black.withValues(alpha: 0.08);
     final primary = Theme.of(context).colorScheme.primary;
+    final tabTextStyle = DefaultTextStyle.of(context).style.merge(
+      const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, height: 1),
+    );
+    final textDirection = Directionality.of(context);
+    final textScaler = MediaQuery.textScalerOf(context);
+    final tabItemWidths = [
+      for (final tab in _SettingsTab.values)
+        () {
+          final painter = TextPainter(
+            text: TextSpan(text: tab.label, style: tabTextStyle),
+            textDirection: textDirection,
+            textScaler: textScaler,
+            maxLines: 1,
+          )..layout();
+          final width = painter.width;
+          painter.dispose();
+          return width + 4; // _SettingsTabItem horizontal padding: 2 * 2.
+        }(),
+    ];
     return Container(
       key: _barKey,
       height: 36,
@@ -677,20 +783,37 @@ class _SettingsTabBarState extends State<_SettingsTabBar> {
       ),
       child: Stack(
         children: [
-          Row(
-            children: [
-              const SizedBox(width: 2),
-              for (var i = 0; i < _SettingsTab.values.length; i++)
-                Padding(
-                  padding: const EdgeInsets.only(right: 24),
-                  child: _SettingsTabItem(
-                    key: _tabKeys[i],
-                    label: _SettingsTab.values[i].label,
-                    selected: _SettingsTab.values[i] == widget.selected,
-                    onTap: () => widget.onSelected(_SettingsTab.values[i]),
-                  ),
-                ),
-            ],
+          LayoutBuilder(
+            builder: (context, constraints) {
+              if (_lastBarWidth != constraints.maxWidth) {
+                _lastBarWidth = constraints.maxWidth;
+                WidgetsBinding.instance.addPostFrameCallback(
+                  (_) => _measure(animate: false),
+                );
+              }
+              final contentWidth =
+                  2 + tabItemWidths.fold<double>(0, (sum, w) => sum + w);
+              final available = constraints.maxWidth;
+              final gap = available.isFinite && available > contentWidth
+                  ? ((available - contentWidth) / _SettingsTab.values.length)
+                        .clamp(0.0, 24.0)
+                  : 24.0;
+              return Row(
+                children: [
+                  const SizedBox(width: 2),
+                  for (var i = 0; i < _SettingsTab.values.length; i++)
+                    Padding(
+                      padding: EdgeInsets.only(right: gap),
+                      child: _SettingsTabItem(
+                        key: _tabKeys[i],
+                        label: _SettingsTab.values[i].label,
+                        selected: _SettingsTab.values[i] == widget.selected,
+                        onTap: () => widget.onSelected(_SettingsTab.values[i]),
+                      ),
+                    ),
+                ],
+              );
+            },
           ),
           if (_hasPosition)
             AnimatedPositioned(
@@ -772,6 +895,1053 @@ class _SettingsTabItemState extends State<_SettingsTabItem> {
   }
 }
 
+class _OfflineAsrSettingsCard extends ConsumerStatefulWidget {
+  const _OfflineAsrSettingsCard();
+
+  @override
+  ConsumerState<_OfflineAsrSettingsCard> createState() =>
+      _OfflineAsrSettingsCardState();
+}
+
+class _OfflineAsrSettingsCardState
+    extends ConsumerState<_OfflineAsrSettingsCard> {
+  AsrProfileId? _uninstallingProfile;
+
+  Future<void> _startInstall(AsrProfileId profile) async {
+    try {
+      await ref
+          .read(localAsrPluginManagerProvider)
+          .startInstall(profile: profile);
+    } catch (error) {
+      debugPrint('[asr] settings install action failed (${profile.wireId}): $error');
+      if (!mounted) return;
+      final slot = ref.read(localAsrPluginManagerProvider).stateOf(profile);
+      final message = slot.hasError
+          ? AsrErrorMessages.sanitizeUiMessage(slot.error)
+          : AsrErrorMessages.forError(error);
+      PiliToast.show(context, message);
+    }
+  }
+
+  Future<void> _confirmUninstall(AsrProfileId profile) async {
+    if (_uninstallingProfile != null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.42),
+      builder: (context) => _AsrUninstallConfirmDialog(profile: profile),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _uninstallingProfile = profile);
+    try {
+      await ref
+          .read(localAsrControllerProvider)
+          .stopForUninstall(profile: profile);
+      final freed = await ref
+          .read(localAsrPluginManagerProvider)
+          .uninstall(profile: profile);
+      if (!mounted) return;
+      PiliToast.show(
+        context,
+        freed > 0
+            ? '已卸载${profile.title}，释放 ${_formatWholeMb(freed)}'
+            : '已卸载${profile.title}',
+      );
+    } catch (error) {
+      debugPrint('[asr] settings uninstall failed (${profile.wireId}): $error');
+      if (!mounted) return;
+      PiliToast.show(context, AsrErrorMessages.uninstallFailed);
+    } finally {
+      if (mounted) setState(() => _uninstallingProfile = null);
+    }
+  }
+
+  Future<void> _setThreads(int value) async {
+    try {
+      await ref.read(appSettingsProvider.notifier).setOfflineAsrThreads(value);
+    } catch (error) {
+      debugPrint('[asr] settings save failed: $error');
+      if (!mounted) return;
+      PiliToast.show(context, AsrErrorMessages.settingsSaveFailed);
+    }
+  }
+
+  Future<void> _setDefaultLanguage(String value) async {
+    try {
+      await ref
+          .read(appSettingsProvider.notifier)
+          .setOfflineAsrDefaultLanguage(value);
+    } catch (error) {
+      debugPrint('[asr] settings save failed: $error');
+      if (!mounted) return;
+      PiliToast.show(context, AsrErrorMessages.settingsSaveFailed);
+    }
+  }
+
+  Future<void> _setPreferGpu(bool value) async {
+    try {
+      await ref
+          .read(appSettingsProvider.notifier)
+          .setOfflineAsrPreferGpu(value);
+    } catch (error) {
+      debugPrint('[asr] settings save failed: $error');
+      if (!mounted) return;
+      PiliToast.show(context, AsrErrorMessages.settingsSaveFailed);
+    }
+  }
+
+  Future<void> _setTranslateEnabled(bool value) async {
+    try {
+      await ref
+          .read(appSettingsProvider.notifier)
+          .setOfflineAsrTranslateEnabled(value);
+    } catch (error) {
+      debugPrint('[asr] settings save failed: $error');
+      if (!mounted) return;
+      PiliToast.show(context, AsrErrorMessages.settingsSaveFailed);
+    }
+  }
+
+  Future<void> _setBilingual(bool value) async {
+    try {
+      await ref
+          .read(appSettingsProvider.notifier)
+          .setOfflineAsrBilingual(value);
+    } catch (error) {
+      debugPrint('[asr] settings save failed: $error');
+      if (!mounted) return;
+      PiliToast.show(context, AsrErrorMessages.settingsSaveFailed);
+    }
+  }
+
+  static String _formatWholeMb(int bytes) {
+    if (bytes < 1024 * 1024) return formatStorageBytes(bytes);
+    return '${(bytes / (1024 * 1024)).round()} MB';
+  }
+
+  static String _phaseLabel(LocalAsrInstallPhase phase) => switch (phase) {
+    LocalAsrInstallPhase.hydrating => '正在检查本地组件',
+    LocalAsrInstallPhase.loadingManifest => '正在获取组件清单',
+    LocalAsrInstallPhase.downloading => '正在下载语音包',
+    LocalAsrInstallPhase.verifying => '正在校验下载文件',
+    LocalAsrInstallPhase.extracting => '正在解压语音包',
+    LocalAsrInstallPhase.installing => '正在安装语音包',
+    LocalAsrInstallPhase.installed => '已安装',
+    LocalAsrInstallPhase.corrupted => '文件不完整',
+    LocalAsrInstallPhase.error => '安装失败',
+    LocalAsrInstallPhase.idle => '未安装',
+  };
+
+  Widget _buildSlotRow({
+    required BuildContext context,
+    required LocalAsrPluginManager manager,
+    required AsrProfileId profile,
+    required bool dark,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final slot = manager.stateOf(profile);
+    final blocked = manager.isBlockedByOtherDownload(profile);
+    final uninstalling = _uninstallingProfile == profile;
+    final isGpu = profile.isGpu;
+    final rowKey = isGpu
+        ? const Key('settings-offline-asr-sensevoice-plugin')
+        : const Key('settings-offline-asr-plugin');
+    final downloadKey = isGpu
+        ? const Key('settings-offline-asr-sensevoice-download')
+        : const Key('settings-offline-asr-download');
+    final uninstallKey = isGpu
+        ? const Key('settings-offline-asr-sensevoice-uninstall')
+        : const Key('settings-offline-asr-uninstall');
+    final progressKey = isGpu
+        ? const Key('settings-offline-asr-sensevoice-progress')
+        : const Key('settings-offline-asr-progress');
+    final cancelKey = isGpu
+        ? const Key('settings-offline-asr-sensevoice-cancel')
+        : const Key('settings-offline-asr-cancel');
+    final loadingKey = isGpu
+        ? const Key('settings-offline-asr-sensevoice-loading')
+        : const Key('settings-offline-asr-loading');
+    final badgeKey = isGpu
+        ? const Key('settings-offline-asr-gpu-badge')
+        : const Key('settings-offline-asr-cpu-badge');
+    final badgeColor = isGpu
+        ? (dark ? const Color(0xFF8CC7A1) : const Color(0xFF2E7D5B))
+        : (dark ? const Color(0xFF9EB4CC) : const Color(0xFF4D647A));
+
+    final String subtitle;
+    final Widget control;
+    if (slot.hydrating) {
+      subtitle = '正在检查本地语音包';
+      control = _AsrHydratingDot(key: loadingKey);
+    } else if (slot.busy) {
+      final percent = (slot.progress * 100).round();
+      final speed = slot.phase == LocalAsrInstallPhase.downloading &&
+              slot.bytesPerSecond > 0
+          ? ' · ${formatDownloadSpeed(slot.bytesPerSecond)}'
+          : '';
+      subtitle = '${_phaseLabel(slot.phase)}$speed';
+      control = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '$percent%',
+            key: progressKey,
+            style: TextStyle(
+              fontSize: 12,
+              color: cs.onSurface,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+          const SizedBox(width: 8),
+          PiliSettingsButton(
+            key: cancelKey,
+            label: '取消',
+            variant: PiliSettingsButtonVariant.ghost,
+            onPressed: () => manager.cancelInstall(profile: profile),
+          ),
+        ],
+      );
+    } else if (slot.installed) {
+      final modeDetail = isGpu
+          ? 'Vulkan 加速 · 关闭或离页即释放'
+          : '纯 CPU · 0 显存 · 关闭或离页即释放';
+      subtitle =
+          '已安装 · 约 ${_formatWholeMb(slot.installedBytes)} · $modeDetail';
+      control = PiliSettingsButton(
+        key: uninstallKey,
+        label: uninstalling ? '卸载中…' : '卸载',
+        icon: Icons.delete_outline_rounded,
+        variant: PiliSettingsButtonVariant.secondary,
+        hoverDanger: true,
+        busy: uninstalling,
+        onPressed: _uninstallingProfile != null
+            ? null
+            : () => unawaited(_confirmUninstall(profile)),
+      );
+    } else if (slot.corrupted || slot.hasError) {
+      final baseError = slot.corrupted
+          ? '${AsrErrorMessages.corruptedInstall}${slot.hasFilesOnDisk ? ' · 约 ${_formatWholeMb(slot.installedBytes)}' : ''}'
+          : AsrErrorMessages.sanitizeUiMessage(slot.error);
+      subtitle = blocked ? '等待当前下载完成' : baseError;
+      control = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (slot.hasFilesOnDisk) ...[
+            PiliSettingsButton(
+              key: uninstallKey,
+              label: uninstalling ? '卸载中…' : '卸载',
+              variant: PiliSettingsButtonVariant.secondary,
+              hoverDanger: true,
+              busy: uninstalling,
+              onPressed: _uninstallingProfile != null
+                  ? null
+                  : () => unawaited(_confirmUninstall(profile)),
+            ),
+            const SizedBox(width: 6),
+          ],
+          PiliSettingsButton(
+            key: downloadKey,
+            label: slot.corrupted ? '重新下载' : '重试',
+            icon: Icons.download_rounded,
+            variant: PiliSettingsButtonVariant.primary,
+            onPressed: blocked ? null : () => unawaited(_startInstall(profile)),
+          ),
+        ],
+      );
+    } else {
+      final est = manager.estimatedDownloadBytesFor(profile);
+      final idleDesc = isGpu
+          ? 'Vulkan 加速 · 混说与抗噪更强 · 约 0.5 GB 显存 · 需下载约 ${_formatWholeMb(est)}'
+          : '纯 CPU 运行、不占显存 · 逐字低延迟 · 需下载约 ${_formatWholeMb(est)}';
+      subtitle = blocked ? '等待当前下载完成' : idleDesc;
+      control = PiliSettingsButton(
+        key: downloadKey,
+        label: '下载',
+        icon: Icons.download_rounded,
+        variant: PiliSettingsButtonVariant.primary,
+        onPressed: blocked ? null : () => unawaited(_startInstall(profile)),
+      );
+    }
+
+    return KeyedSubtree(
+      key: rowKey,
+      child: _SettingRow(
+        title: profile.title,
+        badge: profile.badgeLabel,
+        badgeColor: badgeColor,
+        badgeKey: badgeKey,
+        subtitle: subtitle,
+        control: control,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final manager = ref.watch(localAsrPluginManagerProvider);
+    final settings = ref.watch(appSettingsProvider);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final cpuInstalled = manager.isInstalled(AsrProfileId.zipformerZhEnCpu);
+    final gpuInstalled = manager.isInstalled(
+      AsrProfileId.sensevoiceMultiVulkan,
+    );
+    final showThreads =
+        cpuInstalled || (gpuInstalled && !settings.offlineAsrPreferGpu);
+    return _SettingsCard(
+      title: '离线实时字幕',
+      children: [
+        _buildSlotRow(
+          context: context,
+          manager: manager,
+          profile: AsrProfileId.zipformerZhEnCpu,
+          dark: dark,
+        ),
+        _buildSlotRow(
+          context: context,
+          manager: manager,
+          profile: AsrProfileId.sensevoiceMultiVulkan,
+          dark: dark,
+        ),
+        if (cpuInstalled || gpuInstalled) ...[
+          if (showThreads)
+            KeyedSubtree(
+              key: const Key('settings-offline-asr-threads'),
+              child: _SettingRow(
+                title: '推理 CPU 线程上限',
+                subtitle: '推荐 2 线程，调高可加快识别但会增加 CPU 占用',
+                control: PiliSegmentedControl<int>(
+                  values: const [1, 2, 3, 4],
+                  selected: settings.offlineAsrThreads,
+                  label: (value) => '$value',
+                  onSelected: (value) => unawaited(_setThreads(value)),
+                ),
+              ),
+            ),
+          if (gpuInstalled) ...[
+            KeyedSubtree(
+              key: const Key('settings-offline-asr-language'),
+              child: _SettingRow(
+                title: '默认识别语种',
+                control: _AsrLanguageDropdown(
+                  value: settings.offlineAsrDefaultLanguage,
+                  onSelected: (value) =>
+                      unawaited(_setDefaultLanguage(value)),
+                ),
+              ),
+            ),
+            KeyedSubtree(
+              key: const Key('settings-offline-asr-prefer-gpu'),
+              child: _SettingRow(
+                title: 'GPU 硬件加速',
+                subtitle: '优先使用 Vulkan 加速，关闭后以纯 CPU 运行（不占显存）',
+                control: PiliSwitch(
+                  value: settings.offlineAsrPreferGpu,
+                  semanticLabel: 'GPU 硬件加速',
+                  onChanged: (value) => unawaited(_setPreferGpu(value)),
+                ),
+              ),
+            ),
+          ],
+          KeyedSubtree(
+            key: const Key('settings-offline-asr-translate-section'),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                KeyedSubtree(
+                  key: const Key('settings-offline-asr-translate-enabled'),
+                  child: _SettingRow(
+                    title: '显示译文',
+                    subtitle: '实时翻译当前字幕句，通过兼容 API 转为简体中文（不占显存）',
+                    control: PiliSwitch(
+                      value: settings.offlineAsrTranslateEnabled,
+                      semanticLabel: '显示译文',
+                      onChanged: (value) =>
+                          unawaited(_setTranslateEnabled(value)),
+                    ),
+                  ),
+                ),
+                _NoDividerBefore(
+                  child: AnimatedSize(
+                    duration: const Duration(milliseconds: 180),
+                    curve: Curves.easeOutCubic,
+                    alignment: Alignment.topCenter,
+                    child: !settings.offlineAsrTranslateEnabled
+                        ? const SizedBox(width: double.infinity)
+                        : Container(
+                            key: const Key('settings-offline-asr-translate-subpanel'),
+                            margin: const EdgeInsets.only(left: 10, bottom: 12),
+                            clipBehavior: Clip.antiAlias,
+                            decoration: BoxDecoration(
+                              color: dark
+                                  ? Colors.white.withValues(alpha: 0.03)
+                                  : Colors.black.withValues(alpha: 0.025),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                border: Border(
+                                  left: BorderSide(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .primary
+                                        .withValues(alpha: dark ? 0.45 : 0.35),
+                                    width: 2.5,
+                                  ),
+                                ),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 2,
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    KeyedSubtree(
+                                      key: const Key(
+                                        'settings-offline-asr-bilingual',
+                                      ),
+                                      child: _SettingRow(
+                                        title: '双语对照',
+                                        subtitle: '开启同时显示原文与译文，关闭后仅显示译文',
+                                        control: PiliSwitch(
+                                          value: settings.offlineAsrBilingual,
+                                          semanticLabel: '双语对照',
+                                          onChanged: (value) =>
+                                              unawaited(_setBilingual(value)),
+                                        ),
+                                      ),
+                                    ),
+                                    const _TranslatorApiSettingsRows(),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _TranslatorModelDropdown extends StatelessWidget {
+  const _TranslatorModelDropdown({
+    required this.options,
+    required this.value,
+    required this.onSelected,
+  });
+
+  final List<TranslatorModelOption> options;
+  final String value;
+  final ValueChanged<String> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final cs = Theme.of(context).colorScheme;
+    final background = dark ? const Color(0xFF16161A) : cs.surfaceContainerLow;
+    final border = dark
+        ? Colors.white.withValues(alpha: 0.06)
+        : Colors.black.withValues(alpha: 0.08);
+    final selected = options.firstWhere(
+      (opt) => opt.id == value,
+      orElse: () => options.first,
+    );
+    return PiliPopoverMenu<String>(
+      key: const Key('settings-translator-model-menu'),
+      tooltip: '模型名称',
+      width: 248,
+      onSelected: onSelected,
+      items: [
+        for (final option in options)
+          PiliPopoverMenuItem(
+            key: Key('translator-model-${option.id}'),
+            value: option.id,
+            label: option.label,
+            selected: option.id == selected.id,
+          ),
+      ],
+      triggerBuilder: (context, open) => Container(
+        height: 30,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: background,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: border),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              selected.label,
+              style: TextStyle(fontSize: 11.5, color: cs.onSurface),
+            ),
+            const SizedBox(width: 6),
+            AnimatedRotation(
+              turns: open ? 0.5 : 0.0,
+              duration: kMattePopoverEnterDuration,
+              curve: kMattePopoverEnterCurve,
+              child: Icon(
+                Icons.expand_more_rounded,
+                size: 14,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TranslatorPresetDropdown extends StatelessWidget {
+  const _TranslatorPresetDropdown({
+    required this.value,
+    required this.onSelected,
+  });
+
+  final TranslatorProviderPreset value;
+  final ValueChanged<TranslatorProviderPreset> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final cs = Theme.of(context).colorScheme;
+    final background = dark ? const Color(0xFF16161A) : cs.surfaceContainerLow;
+    final border = dark
+        ? Colors.white.withValues(alpha: 0.06)
+        : Colors.black.withValues(alpha: 0.08);
+    return PiliPopoverMenu<TranslatorProviderPreset>(
+      key: const Key('settings-translator-preset-menu'),
+      tooltip: '翻译服务商',
+      width: 172,
+      onSelected: onSelected,
+      items: [
+        for (final preset in TranslatorProviderPreset.values)
+          PiliPopoverMenuItem(
+            key: Key('translator-preset-${preset.id}'),
+            value: preset,
+            label: preset.label,
+            selected: preset == value,
+          ),
+      ],
+      triggerBuilder: (context, open) => Container(
+        height: 30,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: background,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: border),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              value.label,
+              style: TextStyle(fontSize: 11.5, color: cs.onSurface),
+            ),
+            const SizedBox(width: 6),
+            AnimatedRotation(
+              turns: open ? 0.5 : 0.0,
+              duration: kMattePopoverEnterDuration,
+              curve: kMattePopoverEnterCurve,
+              child: Icon(
+                Icons.expand_more_rounded,
+                size: 14,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TranslatorApiSettingsRows extends ConsumerStatefulWidget {
+  const _TranslatorApiSettingsRows();
+
+  @override
+  ConsumerState<_TranslatorApiSettingsRows> createState() =>
+      _TranslatorApiSettingsRowsState();
+}
+
+class _TranslatorApiSettingsRowsState
+    extends ConsumerState<_TranslatorApiSettingsRows> {
+  late final TextEditingController _baseUrlCtrl;
+  late final TextEditingController _modelCtrl;
+  late final TextEditingController _apiKeyCtrl;
+  late final FocusNode _baseUrlFocus;
+  late final FocusNode _modelFocus;
+  late final FocusNode _apiKeyFocus;
+  bool _testing = false;
+  bool _savingKey = false;
+  String? _statusMessage;
+  bool _statusIsError = false;
+  String? _endpointError;
+
+  @override
+  void initState() {
+    super.initState();
+    final settings = ref.read(appSettingsProvider);
+    _baseUrlCtrl = TextEditingController(
+      text: settings.offlineAsrTranslateBaseUrl,
+    );
+    _modelCtrl = TextEditingController(text: settings.offlineAsrTranslateModel);
+    _apiKeyCtrl = TextEditingController();
+    _baseUrlFocus = FocusNode(debugLabel: 'Translator base URL');
+    _modelFocus = FocusNode(debugLabel: 'Translator model');
+    _apiKeyFocus = FocusNode(debugLabel: 'Translator API key');
+    _baseUrlFocus.addListener(() {
+      if (!_baseUrlFocus.hasFocus && mounted) {
+        unawaited(_commitBaseUrl(_baseUrlCtrl.text));
+      }
+    });
+    _modelFocus.addListener(() {
+      if (!_modelFocus.hasFocus && mounted) {
+        unawaited(_commitModel(_modelCtrl.text));
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _baseUrlCtrl.dispose();
+    _modelCtrl.dispose();
+    _apiKeyCtrl.dispose();
+    _baseUrlFocus.dispose();
+    _modelFocus.dispose();
+    _apiKeyFocus.dispose();
+    super.dispose();
+  }
+
+  Future<void> _selectPreset(TranslatorProviderPreset preset) async {
+    setState(() {
+      _endpointError = null;
+      _statusMessage = null;
+    });
+    final nextBase = preset == TranslatorProviderPreset.custom
+        ? ref.read(appSettingsProvider).offlineAsrTranslateBaseUrl
+        : preset.defaultBaseUrl;
+    final nextModel = preset == TranslatorProviderPreset.custom
+        ? ref.read(appSettingsProvider).offlineAsrTranslateModel
+        : preset.defaultModel;
+    if (preset != TranslatorProviderPreset.custom) {
+      _baseUrlCtrl.text = nextBase;
+      _modelCtrl.text = nextModel;
+    }
+    try {
+      await ref
+          .read(appSettingsProvider.notifier)
+          .setOfflineAsrTranslateConfig(
+            provider: preset.id,
+            baseUrl: nextBase,
+            model: nextModel,
+          );
+    } catch (error) {
+      debugPrint('[translator] preset save failed: $error');
+      if (!mounted) return;
+      PiliToast.show(context, AsrErrorMessages.settingsSaveFailed);
+    }
+  }
+
+  Future<void> _commitBaseUrl(String raw) async {
+    final trimmed = raw.trim();
+    if (trimmed.isNotEmpty) {
+      try {
+        resolveChatCompletionsUri(trimmed);
+        if (mounted && _endpointError != null) {
+          setState(() => _endpointError = null);
+        }
+      } on TranslatorEndpointException catch (error) {
+        if (mounted) setState(() => _endpointError = error.message);
+        return;
+      }
+    } else if (mounted && _endpointError != null) {
+      setState(() => _endpointError = null);
+    }
+    try {
+      await ref
+          .read(appSettingsProvider.notifier)
+          .setOfflineAsrTranslateConfig(baseUrl: trimmed);
+    } catch (error) {
+      debugPrint('[translator] baseUrl save failed: $error');
+    }
+  }
+
+  Future<void> _commitModel(String raw) async {
+    try {
+      await ref
+          .read(appSettingsProvider.notifier)
+          .setOfflineAsrTranslateConfig(model: raw.trim());
+    } catch (error) {
+      debugPrint('[translator] model save failed: $error');
+    }
+  }
+
+  Future<void> _saveApiKey() async {
+    final raw = _apiKeyCtrl.text.trim();
+    if (raw.isEmpty || _savingKey) return;
+    setState(() {
+      _savingKey = true;
+      _statusMessage = null;
+    });
+    try {
+      await ref.read(translatorApiKeyProvider).saveKey(raw);
+      _apiKeyCtrl.clear();
+      if (!mounted) return;
+      setState(() {
+        _statusIsError = false;
+        _statusMessage = null;
+      });
+    } on SecretStoreUnavailableException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _statusIsError = true;
+        _statusMessage = error.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _statusIsError = true;
+        _statusMessage = '密钥加密保存失败';
+      });
+    } finally {
+      if (mounted) setState(() => _savingKey = false);
+    }
+  }
+
+  Future<void> _clearApiKey() async {
+    if (_savingKey) return;
+    setState(() {
+      _savingKey = true;
+      _statusMessage = null;
+    });
+    try {
+      await ref.read(translatorApiKeyProvider).clearKey();
+      _apiKeyCtrl.clear();
+      if (!mounted) return;
+      setState(() {
+        _statusIsError = false;
+        _statusMessage = '已清除本地加密密钥';
+      });
+    } finally {
+      if (mounted) setState(() => _savingKey = false);
+    }
+  }
+
+  Future<void> _testConnection() async {
+    if (_testing) return;
+    await _commitBaseUrl(_baseUrlCtrl.text);
+    await _commitModel(_modelCtrl.text);
+    if (_endpointError != null) return;
+    setState(() {
+      _testing = true;
+      _statusMessage = null;
+    });
+    final translator = ref.read(subtitleTranslatorProvider);
+    final typedKey = _apiKeyCtrl.text.trim();
+    final result = await translator.testConnection(
+      apiKeyOverride: typedKey.isNotEmpty ? typedKey : null,
+    );
+    if (!mounted) return;
+    setState(() {
+      _testing = false;
+      _statusIsError = !result.ok;
+      _statusMessage = result.message;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final settings = ref.watch(appSettingsProvider);
+    final keyState = ref.watch(translatorApiKeyProvider);
+    final preset = TranslatorProviderPreset.fromId(
+      settings.offlineAsrTranslateProvider,
+    );
+    ref.listen(appSettingsProvider, (previous, next) {
+      if (!_baseUrlFocus.hasFocus &&
+          _baseUrlCtrl.text != next.offlineAsrTranslateBaseUrl) {
+        _baseUrlCtrl.text = next.offlineAsrTranslateBaseUrl;
+      }
+      if (!_modelFocus.hasFocus &&
+          _modelCtrl.text != next.offlineAsrTranslateModel) {
+        _modelCtrl.text = next.offlineAsrTranslateModel;
+      }
+    });
+
+    final keySubtitle = !keyState.isSupported
+        ? '当前平台不支持系统 DPAPI 加密，拒绝明文保存'
+        : keyState.hasKey
+        ? '已使用系统 DPAPI 加密保存（${keyState.maskedKey}），仅当前 Windows 账户可解密'
+        : (preset.requiresApiKey
+              ? '未配置 · 输入后点击保存（仅系统 DPAPI 密文落盘，不写入 settings.json）'
+              : '本地 Ollama 可留空；如需鉴权可加密保存');
+
+    final divider = _dividerColor(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(height: 1, color: divider),
+        _SettingRow(
+          title: '翻译服务商',
+          control: _TranslatorPresetDropdown(
+            value: preset,
+            onSelected: (value) => unawaited(_selectPreset(value)),
+          ),
+        ),
+        Container(height: 1, color: divider),
+        _SettingRow(
+          title: '接口地址',
+          subtitle: _endpointError ?? '非本机地址须使用 HTTPS，自动拼接 /chat/completions',
+          control: SizedBox(
+            width: 240,
+            child: BiliTextField(
+              fieldKey: const Key('settings-translator-base-url'),
+              controller: _baseUrlCtrl,
+              focusNode: _baseUrlFocus,
+              hintText: 'https://api.deepseek.com',
+              height: 32,
+              fontSize: 11.5,
+              showBorder: true,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (value) => unawaited(_commitBaseUrl(value)),
+            ),
+          ),
+        ),
+        Container(height: 1, color: divider),
+        _SettingRow(
+          title: '模型名称',
+          control: preset.modelOptions.isNotEmpty
+              ? _TranslatorModelDropdown(
+                  options: preset.modelOptions,
+                  value: settings.offlineAsrTranslateModel,
+                  onSelected: (value) {
+                    _modelCtrl.text = value;
+                    unawaited(_commitModel(value));
+                  },
+                )
+              : SizedBox(
+                  width: 200,
+                  child: BiliTextField(
+                    fieldKey: const Key('settings-translator-model'),
+                    controller: _modelCtrl,
+                    focusNode: _modelFocus,
+                    hintText: preset.defaultModel.isEmpty
+                        ? '输入模型名称'
+                        : preset.defaultModel,
+                    height: 32,
+                    fontSize: 11.5,
+                    showBorder: true,
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (value) => unawaited(_commitModel(value)),
+                  ),
+                ),
+        ),
+        Container(height: 1, color: divider),
+        _SettingRow(
+          title: 'API Key',
+          subtitle: _statusMessage ?? keySubtitle,
+          control: Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            alignment: WrapAlignment.end,
+            children: [
+              SizedBox(
+                width: 170,
+                child: BiliTextField(
+                  fieldKey: const Key('settings-translator-api-key'),
+                  controller: _apiKeyCtrl,
+                  focusNode: _apiKeyFocus,
+                  obscureText: true,
+                  hintText: keyState.hasKey ? '输入新密钥覆盖' : 'sk-...',
+                  height: 32,
+                  fontSize: 11.5,
+                  showBorder: true,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => unawaited(_saveApiKey()),
+                ),
+              ),
+              PiliSettingsButton(
+                key: const Key('settings-translator-key-save'),
+                label: '保存',
+                variant: PiliSettingsButtonVariant.primary,
+                busy: _savingKey,
+                onPressed: (!keyState.isSupported || _savingKey)
+                    ? null
+                    : () => unawaited(_saveApiKey()),
+              ),
+              if (keyState.hasKey)
+                PiliSettingsButton(
+                  key: const Key('settings-translator-key-clear'),
+                  label: '清除',
+                  variant: PiliSettingsButtonVariant.secondary,
+                  hoverDanger: true,
+                  onPressed: _savingKey ? null : () => unawaited(_clearApiKey()),
+                ),
+              PiliSettingsButton(
+                key: const Key('settings-translator-test'),
+                label: _testing ? '测试中…' : '测试连接',
+                variant: PiliSettingsButtonVariant.secondary,
+                busy: _testing,
+                onPressed: _testing ? null : () => unawaited(_testConnection()),
+              ),
+              if (_statusMessage != null && _statusIsError)
+                Icon(
+                  Icons.error_outline_rounded,
+                  size: 14,
+                  color: cs.error,
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Static three-dot matte indicator for the brief local-disk hydration window.
+/// Uses opacity only (no scale transition or BackdropFilter) so it stays calm
+/// and does not block `pumpAndSettle` in widget tests.
+class _AsrHydratingDot extends StatelessWidget {
+  const _AsrHydratingDot({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final color = Theme.of(context).colorScheme.onSurfaceVariant;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < 3; i++) ...[
+          if (i > 0) const SizedBox(width: 4),
+          Container(
+            width: 5,
+            height: 5,
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.35 + i * 0.2),
+              shape: BoxShape.circle,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _AsrUninstallConfirmDialog extends StatelessWidget {
+  const _AsrUninstallConfirmDialog({required this.profile});
+
+  final AsrProfileId profile;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final cs = Theme.of(context).colorScheme;
+    final card = dark ? const Color(0xFF202026) : cs.surfaceContainerLow;
+    final border = dark
+        ? Colors.white.withValues(alpha: 0.06)
+        : Colors.black.withValues(alpha: 0.08);
+    return AlertDialog(
+      backgroundColor: card,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: border),
+      ),
+      title: Text(
+        '卸载${profile.title}？',
+        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
+      ),
+      content: Text(
+        '将彻底删除该语音包并释放磁盘空间；另一档位插件与参数偏好会保留。',
+        style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('settings-offline-asr-uninstall-cancel'),
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('取消'),
+        ),
+        TextButton(
+          key: const Key('settings-offline-asr-uninstall-confirm'),
+          onPressed: () => Navigator.of(context).pop(true),
+          child: const Text('卸载'),
+        ),
+      ],
+    );
+  }
+}
+
+class _AsrLanguageDropdown extends StatelessWidget {
+  const _AsrLanguageDropdown({
+    required this.value,
+    required this.onSelected,
+  });
+
+  final String value;
+  final ValueChanged<String> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final cs = Theme.of(context).colorScheme;
+    final background = dark ? const Color(0xFF16161A) : cs.surfaceContainerLow;
+    final border = dark
+        ? Colors.white.withValues(alpha: 0.06)
+        : Colors.black.withValues(alpha: 0.08);
+    final current = normalizeAsrLanguage(value);
+    return PiliPopoverMenu<String>(
+      key: const Key('settings-offline-asr-language-menu'),
+      tooltip: '默认识别语种',
+      width: 148,
+      onSelected: onSelected,
+      items: [
+        for (final lang in kAsrSenseVoiceLanguages)
+          PiliPopoverMenuItem(
+            key: Key('asr-lang-$lang'),
+            value: lang,
+            label: asrLanguageLabel(lang),
+            selected: lang == current,
+          ),
+      ],
+      triggerBuilder: (context, open) => Container(
+        height: 30,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: background,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: border),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              asrLanguageLabel(current),
+              style: TextStyle(fontSize: 11.5, color: cs.onSurface),
+            ),
+            const SizedBox(width: 6),
+            AnimatedRotation(
+              turns: open ? 0.5 : 0.0,
+              duration: kMattePopoverEnterDuration,
+              curve: kMattePopoverEnterCurve,
+              child: Icon(
+                Icons.expand_more_rounded,
+                size: 14,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _SettingsCard extends StatelessWidget {
   const _SettingsCard({required this.title, required this.children});
 
@@ -828,31 +1998,109 @@ class _NoDividerBefore extends StatelessWidget {
   Widget build(BuildContext context) => child;
 }
 
+const double _kSettingRowDesktopGap = 20.0;
+
+/// Quiet low-saturation green capsule matching the existing soft-tinted badge
+/// language (no heavy border, compact height, w500 label).
+class _SettingTitleBadge extends StatelessWidget {
+  const _SettingTitleBadge({
+    required this.label,
+    this.color,
+    this.badgeKey,
+  });
+
+  final String label;
+  final Color? color;
+  final Key? badgeKey;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final tint = color ?? (dark ? const Color(0xFF8CC7A1) : const Color(0xFF2E7D5B));
+    return Container(
+      key: badgeKey ?? const Key('settings-row-badge'),
+      height: 18,
+      padding: const EdgeInsets.symmetric(horizontal: 7),
+      decoration: BoxDecoration(
+        color: tint.withValues(alpha: dark ? 0.16 : 0.10),
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(
+          color: tint.withValues(alpha: dark ? 0.24 : 0.18),
+        ),
+      ),
+      child: Center(
+        widthFactor: 1,
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: tint,
+            fontSize: 10,
+            height: 1,
+            fontWeight: FontWeight.w500,
+            letterSpacing: 0.1,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _SettingRow extends StatelessWidget {
   const _SettingRow({
     required this.title,
     this.subtitle,
+    this.badge,
+    this.badgeColor,
+    this.badgeKey,
     required this.control,
   });
 
   final String title;
   final String? subtitle;
+
+  /// Optional compact status badge shown immediately after [title].
+  final String? badge;
+  final Color? badgeColor;
+  final Key? badgeKey;
   final Widget control;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final titleStyle = TextStyle(
+      color: cs.onSurface,
+      fontSize: 12.5,
+      fontWeight: FontWeight.w500,
+    );
+    final titleWidget = badge == null
+        ? Text(title, style: titleStyle)
+        : Row(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Flexible(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: titleStyle,
+                ),
+              ),
+              const SizedBox(width: 6),
+              _SettingTitleBadge(
+                label: badge!,
+                color: badgeColor,
+                badgeKey: badgeKey,
+              ),
+            ],
+          );
     final label = Column(
+      mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          title,
-          style: TextStyle(
-            color: cs.onSurface,
-            fontSize: 12.5,
-            fontWeight: FontWeight.w500,
-          ),
-        ),
+        titleWidget,
         if (subtitle != null) ...[
           const SizedBox(height: 3),
           Text(
@@ -868,6 +2116,7 @@ class _SettingRow extends StatelessWidget {
       ],
     );
     return ConstrainedBox(
+      key: const Key('settings-row'),
       constraints: const BoxConstraints(minHeight: 52),
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 14),
@@ -876,19 +2125,32 @@ class _SettingRow extends StatelessWidget {
             if (constraints.maxWidth < 520) {
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
-                children: [label, const SizedBox(height: 8), control],
+                children: [
+                  KeyedSubtree(
+                    key: const Key('settings-row-label'),
+                    child: label,
+                  ),
+                  const SizedBox(height: 8),
+                  KeyedSubtree(
+                    key: const Key('settings-row-control'),
+                    child: control,
+                  ),
+                ],
               );
             }
             return Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Expanded(child: label),
-                const SizedBox(width: 16),
-                Flexible(
-                  child: Align(
-                    alignment: Alignment.centerRight,
-                    child: control,
+                Expanded(
+                  child: KeyedSubtree(
+                    key: const Key('settings-row-label'),
+                    child: label,
                   ),
+                ),
+                const SizedBox(width: _kSettingRowDesktopGap),
+                KeyedSubtree(
+                  key: const Key('settings-row-control'),
+                  child: control,
                 ),
               ],
             );
@@ -927,7 +2189,7 @@ class _ShaderProfileDropdown extends StatelessWidget {
             selected: profile == value,
           ),
       ],
-      trigger: Container(
+      triggerBuilder: (context, open) => Container(
         height: 30,
         padding: const EdgeInsets.symmetric(horizontal: 10),
         decoration: BoxDecoration(
@@ -943,37 +2205,18 @@ class _ShaderProfileDropdown extends StatelessWidget {
               style: TextStyle(fontSize: 11.5, color: cs.onSurface),
             ),
             const SizedBox(width: 6),
-            Icon(
-              Icons.expand_more_rounded,
-              size: 14,
-              color: cs.onSurfaceVariant,
+            AnimatedRotation(
+              turns: open ? 0.5 : 0.0,
+              duration: kMattePopoverEnterDuration,
+              curve: kMattePopoverEnterCurve,
+              child: Icon(
+                Icons.expand_more_rounded,
+                size: 14,
+                color: cs.onSurfaceVariant,
+              ),
             ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _MemoryBadge extends StatelessWidget {
-  const _MemoryBadge({required this.remembered});
-
-  final bool remembered;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Container(
-      key: const Key('settings-quality-memory'),
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: cs.outlineVariant),
-      ),
-      child: Text(
-        remembered ? '已记忆' : '自动',
-        style: TextStyle(fontSize: 10.5, color: cs.onSurfaceVariant),
       ),
     );
   }

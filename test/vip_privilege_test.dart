@@ -379,4 +379,56 @@ class _FakeDesktopWindow implements DesktopWindow {
   void unmaximize() {
     _isMaximized = false;
   }
+
+  bool _isAlwaysOnTop = false;
+  bool _isFrameless = false;
+  bool _isResizable = true;
+  Size _minimumSize = const Size(360, 560);
+  double _aspectRatio = 0;
+
+  @override
+  bool get isAlwaysOnTop => _isAlwaysOnTop;
+
+  @override
+  void setAlwaysOnTop(bool value) {
+    _isAlwaysOnTop = value;
+  }
+
+  @override
+  bool get isFrameless => _isFrameless;
+
+  @override
+  void setFrameless(bool value) {
+    _isFrameless = value;
+  }
+
+  @override
+  bool get isResizable => _isResizable;
+
+  @override
+  void setResizable(bool value) {
+    _isResizable = value;
+  }
+
+  @override
+  Size get minimumSize => _minimumSize;
+
+  @override
+  void setMinimumSize(Size size) {
+    _minimumSize = size;
+  }
+
+  @override
+  double get aspectRatio => _aspectRatio;
+
+  @override
+  void setAspectRatio(double value) {
+    _aspectRatio = value;
+  }
+
+  @override
+  TitleBarStyle? get titleBarStyle => null;
+
+  @override
+  void setTitleBarStyle(TitleBarStyle style) {}
 }

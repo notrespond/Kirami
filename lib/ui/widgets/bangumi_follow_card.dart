@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../models/bangumi_channel.dart';
 import '../../providers/ambient_glow_provider.dart';
 import 'bili_network_image.dart';
+import 'media_card_hover.dart';
 
 class BangumiFollowCard extends ConsumerStatefulWidget {
   const BangumiFollowCard({super.key, required this.item, required this.onTap});
@@ -45,9 +46,7 @@ class _BangumiFollowCardState extends ConsumerState<BangumiFollowCard> {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          curve: Curves.easeOutCubic,
+        child: MediaCardSurface(
           padding: const EdgeInsets.all(8),
           decoration: BoxDecoration(
             color: _hovered ? cs.surfaceContainer : cs.surfaceContainerLow,

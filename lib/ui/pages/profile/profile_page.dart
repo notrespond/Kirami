@@ -38,6 +38,7 @@ import '../../widgets/bili_video_card.dart';
 import '../../widgets/bili_video_sliver_grid.dart';
 import '../../widgets/content_state.dart';
 import '../../widgets/favorite_folder_dialogs.dart';
+import '../../widgets/media_card_hover.dart';
 import '../../widgets/skeleton/bili_shimmer_skeleton.dart';
 import '../../widgets/skeleton/delayed_skeleton_switcher.dart';
 import 'profile_preferences_sheet.dart';
@@ -2325,15 +2326,11 @@ class _FavoriteFolderCardState extends State<_FavoriteFolderCard> {
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
+      child: MediaCardSurface(
+        surfaceKey: Key('favorite-folder-hover-frame-${widget.folder.id}'),
         transform: Matrix4.translationValues(0, _hover ? -2 : 0, 0),
         decoration: BoxDecoration(
           color: cs.surfaceContainer,
-          borderRadius: BorderRadius.circular(12),
-        ),
-        foregroundDecoration: BoxDecoration(
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
             color: borderColor,
@@ -2358,7 +2355,7 @@ class _FavoriteFolderCardState extends State<_FavoriteFolderCard> {
                     else
                       BiliNetworkImage(
                         url: folder.coverUrl,
-                        memCacheWidth: 640,
+                        memCacheWidth: 320,
                         fallback: _coverFallback(cs),
                       ),
                     Positioned(
@@ -2580,17 +2577,17 @@ class _ProfileBangumiCardState extends State<_ProfileBangumiCard> {
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
+      child: MediaCardSurface(
+        surfaceKey: Key('profile-bangumi-hover-frame-${widget.item.seasonId}'),
         transform: Matrix4.translationValues(0, _hover ? -2 : 0, 0),
         decoration: BoxDecoration(
           color: cs.surfaceContainer,
           borderRadius: BorderRadius.circular(12),
-        ),
-        foregroundDecoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: borderColor, width: 1),
+          border: Border.all(
+            color: borderColor,
+            width: 1,
+            strokeAlign: BorderSide.strokeAlignInside,
+          ),
         ),
         clipBehavior: Clip.antiAlias,
         child: GestureDetector(

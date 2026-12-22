@@ -81,6 +81,23 @@ class VipCookieBridge {
   }
 
   void Handle(const flutter::MethodCall<Value>& call, std::unique_ptr<Result> result) {
+    if (call.method_name() == "releaseIdle") {
+      if (browser_->busy) {
+        result->Success(Value(false));
+        return;
+      }
+      const bool had_browser =
+          browser_->controller || browser_->cookies || browser_->environment;
+      if (browser_->controller) {
+        browser_->controller->Close();
+        browser_->controller.Reset();
+      }
+      browser_->cookies.Reset();
+      browser_->environment.Reset();
+      browser_->profile.clear();
+      result->Success(Value(had_browser));
+      return;
+    }
     if (call.method_name() != "replaceCookies" && call.method_name() != "cookieMetadata") {
       result->NotImplemented(); return;
     }

@@ -18,6 +18,7 @@ class KiramiRefreshButton extends StatefulWidget {
     this.buttonSize,
     this.borderRadius,
     this.hoverBorderRadius,
+    this.backgroundColor,
     this.tooltip,
   });
 
@@ -33,6 +34,7 @@ class KiramiRefreshButton extends StatefulWidget {
   final double? buttonSize;
   final BorderRadius? borderRadius;
   final BorderRadius? hoverBorderRadius;
+  final Color? backgroundColor;
   final String? tooltip;
 
   @override
@@ -88,11 +90,24 @@ class _KiramiRefreshButtonState extends State<KiramiRefreshButton>
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final iconOnly = widget.label == null;
-    final background = widget.loading
-        ? cs.primary.withValues(alpha: 0.12)
-        : _hover
+    final restBg = widget.backgroundColor ?? cs.onSurface.withValues(alpha: 0.06);
+    final hoverBg = widget.backgroundColor == null
         ? cs.onSurface.withValues(alpha: 0.11)
-        : cs.onSurface.withValues(alpha: 0.06);
+        : Color.alphaBlend(
+            cs.onSurface.withValues(
+              alpha: Theme.of(context).brightness == Brightness.dark
+                  ? 0.08
+                  : 0.06,
+            ),
+            restBg,
+          );
+    final background = widget.loading
+        ? (widget.backgroundColor == null
+              ? cs.primary.withValues(alpha: 0.12)
+              : Color.alphaBlend(cs.primary.withValues(alpha: 0.12), restBg))
+        : _hover
+        ? hoverBg
+        : restBg;
     final iconColor = widget.loading ? cs.primary : cs.onSurfaceVariant;
     final textColor = widget.loading
         ? cs.onSurface.withValues(alpha: 0.85)

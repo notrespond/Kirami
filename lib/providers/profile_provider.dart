@@ -2,9 +2,11 @@ import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/content/profile_service.dart';
+import '../features/anime/state/anime_providers.dart';
 import '../models/bangumi_channel.dart';
 import '../models/profile_info.dart';
 import 'app_providers.dart';
+import 'home_channel_providers.dart';
 import 'player_providers.dart';
 
 final profileServiceProvider = FutureProvider<ProfileService>((ref) async {
@@ -360,6 +362,10 @@ class ProfileBangumiController
       ),
     );
     ref.invalidate(profileBangumiCountProvider(query.mid));
+    ref.invalidate(bangumiFollowProvider);
+    ref
+        .read(animeProgressProvider.notifier)
+        .remove('catalog:pgc:${item.seasonId}');
   }
 }
 

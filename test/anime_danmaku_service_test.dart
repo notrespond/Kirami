@@ -20,9 +20,12 @@ class _StubSeasons implements BiliSeasonService {
 
 class _StubPlayback implements BiliPlaybackService {
   final Map<int, int> countsByCid;
+  final Map<int, Object> errorsByCid;
   int fetchCalls = 0;
+  int? lastAid;
+  String? lastBvid;
 
-  _StubPlayback(this.countsByCid);
+  _StubPlayback(this.countsByCid, {this.errorsByCid = const {}});
 
   @override
   Future<List<DanmakuComment>> fetchDanmaku(
@@ -33,6 +36,10 @@ class _StubPlayback implements BiliPlaybackService {
     CancelToken? cancelToken,
   }) async {
     fetchCalls++;
+    lastAid = aid;
+    lastBvid = bvid;
+    final error = errorsByCid[cid];
+    if (error != null) throw error;
     final n = countsByCid[cid] ?? 0;
     return List.generate(
       n,
@@ -110,5 +117,76 @@ void main() {
     service.clearCache();
     expect(service.cachedEpisodeCount, 0);
     expect(service.cachedCommentCount, 0);
+  });
+
+  test('official query forwards aid/bvid, ignores small duration jitter, and refetches more segments', () async {
+    final playback = _StubPlayback({42: 100});
+    final service = AnimeDanmakuService(
+      catalog: _StubCatalog(),
+      seasons: _StubSeasons(),
+      playback: playback,
+    );
+
+    final first = await service.load(
+      const AnimeDanmakuQuery(
+        title: 'PGC Show',
+        episodeTitle: '第1话',
+        episodeIndex: 0,
+        routeEpisodeCount: 12,
+        officialCid: 42,
+        officialAid: 10086,
+        officialBvid: 'BV1xx411c7Xg',
+        duration: Duration(minutes: 5, seconds: 10),
+      ),
+    );
+    expect(first?.comments.length, 100);
+    expect(playback.lastAid, 10086);
+    expect(playback.lastBvid, 'BV1xx411c7Xg');
+    expect(playback.fetchCalls, 1);
+
+    // 1-second duration jitter inside the same 6-min segment bucket hits cache.
+    await service.load(
+      const AnimeDanmakuQuery(
+        title: 'PGC Show (Alt)',
+        episodeTitle: 'EP1',
+        episodeIndex: 0,
+        routeEpisodeCount: 12,
+        officialCid: 42,
+        officialAid: 10086,
+        officialBvid: 'BV1xx411c7Xg',
+        duration: Duration(minutes: 5, seconds: 12),
+      ),
+    );
+    expect(playback.fetchCalls, 1);
+
+    // Growing duration into 4 segments triggers a refetch so later comments load.
+    await service.load(
+      const AnimeDanmakuQuery(
+        title: 'PGC Show',
+        episodeTitle: '第1话',
+        episodeIndex: 0,
+        routeEpisodeCount: 12,
+        officialCid: 42,
+        officialAid: 10086,
+        officialBvid: 'BV1xx411c7Xg',
+        duration: Duration(minutes: 24),
+      ),
+    );
+    expect(playback.fetchCalls, 2);
+  });
+
+  test('load rethrows network failures instead of masking them as empty miss', () async {
+    final playback = _StubPlayback(
+      {99: 0},
+      errorsByCid: {77: StateError('timeout')},
+    );
+    final service = AnimeDanmakuService(
+      catalog: _StubCatalog(),
+      seasons: _StubSeasons(),
+      playback: playback,
+    );
+
+    expect(await service.load(_query(99)), isNull);
+    await expectLater(() => service.load(_query(77)), throwsA(isA<StateError>()));
   });
 }

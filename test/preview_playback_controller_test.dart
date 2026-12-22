@@ -22,15 +22,34 @@ class _FakePlayerStream implements PlayerStream {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _FakeNativePlayer implements NativePlayer {
+  final List<List<String>> commands = [];
+
+  @override
+  Future<void> command(
+    List<String> args, {
+    bool waitForInitialization = true,
+  }) async {
+    commands.add(args);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _FakePlayer implements Player {
-  _FakePlayer(this.id, {this.disposeGate});
+  _FakePlayer(this.id, {this.disposeGate, this.fakePlatform});
 
   final int id;
   final Completer<void>? disposeGate;
+  final PlatformPlayer? fakePlatform;
   final _FakePlayerStream _stream = _FakePlayerStream();
   bool disposed = false;
   bool played = false;
   double? volume;
+
+  @override
+  PlatformPlayer? get platform => fakePlatform;
 
   @override
   PlayerStream get stream => _stream;
@@ -245,6 +264,39 @@ void main() {
     await controller.waitForPendingDisposals();
     expect(controller.bvid, isNull);
     expect(created.single.disposed, isTrue);
+    expect(PreviewPlaybackController.activePlayerCount, 0);
+  });
+
+  test('applies bounded preview buffer and demuxer network options', () async {
+    expect(PreviewPlaybackController.bufferSizeBytes, 16 * 1024 * 1024);
+    expect(PreviewPlaybackController.networkOptions, const {
+      'cache': 'yes',
+      'demuxer-max-bytes': '16777216',
+      'demuxer-max-back-bytes': '8388608',
+      'demuxer-readahead-secs': '8',
+    });
+
+    final native = _FakeNativePlayer();
+    final service = _FakePlaybackService();
+    final controller = PreviewPlaybackController(
+      ensureMediaKitReady: () async {},
+      createPlayer: () => _FakePlayer(1, fakePlatform: native),
+      createVideoController: _FakeVideoController.new,
+    );
+    addTearDown(controller.dispose);
+
+    await controller.open(service, 'BV1BUF');
+    expect(
+      native.commands,
+      [
+        ['set', 'cache', 'yes'],
+        ['set', 'demuxer-max-bytes', '16777216'],
+        ['set', 'demuxer-max-back-bytes', '8388608'],
+        ['set', 'demuxer-readahead-secs', '8'],
+      ],
+    );
+    controller.stop('BV1BUF', force: true);
+    await controller.waitForPendingDisposals();
     expect(PreviewPlaybackController.activePlayerCount, 0);
   });
 }

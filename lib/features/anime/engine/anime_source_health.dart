@@ -1,6 +1,6 @@
 import '../models/anime_source.dart';
 
-/// Runtime health of a Kirami source. This is deliberately **not** persisted:
+/// Runtime health of a PiliPala source. This is deliberately **not** persisted:
 /// it describes the current app session only and must not overwrite the cloud
 /// source cache.
 class AnimeSourceHealth {

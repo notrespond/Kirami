@@ -1,5 +1,169 @@
 import '../core/content/content_text.dart';
 
+/// Whether [value] is a real HTTP(S) image URL rather than a literal kaomoji
+/// string (Bilibili type-4 emote packages put the kaomoji itself in `url`).
+bool isCommentEmoteImageUrl(String value) {
+  final trimmed = value.trim();
+  if (trimmed.isEmpty) return false;
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null) return false;
+  final scheme = uri.scheme.toLowerCase();
+  return (scheme == 'http' || scheme == 'https') && uri.host.isNotEmpty;
+}
+
+final RegExp _biliJumpTokenPattern = RegExp(
+  r'^(?:BV[0-9A-Za-z]{10}|av\d+|ss\d+|ep\d+|cv\d+)$',
+  caseSensitive: false,
+);
+
+bool _looksLikeBiliUrl(String value) {
+  final lower = value.trim().toLowerCase();
+  if (lower.isEmpty) return false;
+  if (lower.startsWith('http://') ||
+      lower.startsWith('https://') ||
+      lower.startsWith('//')) {
+    return true;
+  }
+  return lower.contains('bilibili.com') ||
+      lower.contains('b23.tv') ||
+      lower.contains('biligame.com');
+}
+
+bool isBiliJumpToken(String rawKey) =>
+    _biliJumpTokenPattern.hasMatch(rawKey.trim());
+
+bool isBiliIndexableJumpKey(String rawKey) {
+  final key = rawKey.trim();
+  if (key.isEmpty) return false;
+  if (_looksLikeBiliUrl(key)) return true;
+  return isBiliJumpToken(key);
+}
+
+bool _looksLikeBiliSearchUrl(String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null) return false;
+  if (uri.host.toLowerCase() != 'search.bilibili.com') return false;
+  return (uri.queryParameters['keyword'] ??
+          uri.queryParameters['q'] ??
+          '')
+      .trim()
+      .isNotEmpty;
+}
+
+String normalizeBiliJumpUrl(String raw) {
+  final value = raw.trim();
+  if (value.isEmpty) return '';
+  if (value.startsWith('//')) return 'https:$value';
+  final lower = value.toLowerCase();
+  if (lower.startsWith('http://') || lower.startsWith('https://')) {
+    return value;
+  }
+  if (_looksLikeBiliUrl(value)) return 'https://$value';
+  return value;
+}
+
+/// Structured Bilibili `content.jump_url` entry.
+class BiliJumpUrlItem {
+  const BiliJumpUrlItem({
+    required this.rawKey,
+    required this.title,
+    required this.url,
+    required this.prefixIconUrl,
+    required this.isWordSearch,
+  });
+
+  final String rawKey;
+  final String title;
+  final String url;
+  final String prefixIconUrl;
+  final bool isWordSearch;
+
+  /// Word-search entries are clickable whenever their target URL carries a
+  /// usable search keyword (e.g. `search.bilibili.com/all?keyword=...`).
+  bool get isUsable =>
+      rawKey.trim().isNotEmpty &&
+      url.trim().isNotEmpty &&
+      (!isWordSearch ||
+          isBiliIndexableJumpKey(rawKey) ||
+          _looksLikeBiliSearchUrl(url));
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BiliJumpUrlItem &&
+          rawKey == other.rawKey &&
+          title == other.title &&
+          url == other.url &&
+          prefixIconUrl == other.prefixIconUrl &&
+          isWordSearch == other.isWordSearch;
+
+  @override
+  int get hashCode =>
+      Object.hash(rawKey, title, url, prefixIconUrl, isWordSearch);
+
+  @override
+  String toString() =>
+      'BiliJumpUrlItem(rawKey: $rawKey, title: $title, url: $url, '
+      'prefixIconUrl: $prefixIconUrl, isWordSearch: $isWordSearch)';
+}
+
+List<BiliJumpUrlItem> parseBiliJumpUrls(Object? rawJump) {
+  if (rawJump is! Map) return const <BiliJumpUrlItem>[];
+  final items = <BiliJumpUrlItem>[];
+  final seen = <String>{};
+  for (final entry in rawJump.entries) {
+    final rawKey = entry.key.toString().trim();
+    if (rawKey.isEmpty) continue;
+    final value = entry.value;
+    if (value is! Map) continue;
+    final title = stripHtml(value['title']?.toString() ?? '');
+    var url = '';
+    for (final field in const ['pc_url', 'url', 'web_url', 'jump_url']) {
+      final candidate = normalizeBiliJumpUrl(value[field]?.toString() ?? '');
+      final lower = candidate.toLowerCase();
+      if (lower.startsWith('http://') || lower.startsWith('https://')) {
+        url = candidate;
+        break;
+      }
+    }
+    if (url.isEmpty && _looksLikeBiliUrl(rawKey)) {
+      url = normalizeBiliJumpUrl(rawKey);
+    }
+    if (url.isEmpty) continue;
+    final prefixIconUrl = normalizeMediaUrl(
+      (value['prefix_icon'] ?? value['prefix_icon_url'] ?? '').toString(),
+    );
+    final extra = value['extra'];
+    final extraMap = extra is Map ? extra : null;
+    final rawWordSearch =
+        value['is_word_search'] ??
+        value['isWordSearch'] ??
+        extraMap?['is_word_search'] ??
+        extraMap?['isWordSearch'];
+    final bool isWordSearch;
+    if (rawWordSearch is bool) {
+      isWordSearch = rawWordSearch;
+    } else if (rawWordSearch is num) {
+      isWordSearch = rawWordSearch != 0;
+    } else {
+      final text = rawWordSearch?.toString().trim().toLowerCase() ?? '';
+      isWordSearch = text == 'true' || text == '1';
+    }
+    final item = BiliJumpUrlItem(
+      rawKey: rawKey,
+      title: title,
+      url: url,
+      prefixIconUrl: prefixIconUrl,
+      isWordSearch: isWordSearch,
+    );
+    if (!item.isUsable) continue;
+    if (!seen.add('$rawKey\u0000$url')) continue;
+    items.add(item);
+  }
+  items.sort((a, b) => b.rawKey.length.compareTo(a.rawKey.length));
+  return List.unmodifiable(items);
+}
+
 class CommentEmote {
   const CommentEmote({
     required this.key,
@@ -12,6 +176,8 @@ class CommentEmote {
   final String url;
   final int width;
   final int height;
+
+  bool get isImage => isCommentEmoteImageUrl(url);
 
   factory CommentEmote.fromJson(String key, Map<String, dynamic> json) {
     final meta = json['meta'];
@@ -51,6 +217,8 @@ class CommentEmotePackage {
   final String url;
   final int type;
   final List<CommentEmote> emotes;
+
+  bool get hasImageLogo => isCommentEmoteImageUrl(url);
 
   static List<CommentEmotePackage> listFromPanelData(Map<String, dynamic> data) {
     final rawPackages = data['packages'];
@@ -133,6 +301,7 @@ class CommentItem {
     this.timeLabel,
     this.location,
     this.jumpUrls = const [],
+    this.biliJumpUrls = const [],
   });
 
   final int rpid;
@@ -167,6 +336,9 @@ class CommentItem {
   /// raw links into rich metadata.
   final List<String> jumpUrls;
 
+  /// Structured `content.jump_url` entries rendered as inline titled links.
+  final List<BiliJumpUrlItem> biliJumpUrls;
+
   CommentItem copyWith({
     int? likeCount,
     int? replyCount,
@@ -174,6 +346,8 @@ class CommentItem {
     bool? disliked,
     bool? upReplied,
     List<CommentItem>? previewReplies,
+    List<CommentEmote>? emotes,
+    List<BiliJumpUrlItem>? biliJumpUrls,
   }) => CommentItem(
     rpid: rpid,
     root: root,
@@ -182,7 +356,7 @@ class CommentItem {
     uname: uname,
     avatarUrl: avatarUrl,
     message: message,
-    emotes: emotes,
+    emotes: emotes ?? this.emotes,
     pictures: pictures,
     likeCount: likeCount ?? this.likeCount,
     replyCount: replyCount ?? this.replyCount,
@@ -201,6 +375,7 @@ class CommentItem {
     timeLabel: timeLabel,
     location: location,
     jumpUrls: jumpUrls,
+    biliJumpUrls: biliJumpUrls ?? this.biliJumpUrls,
   );
 
   factory CommentItem.fromJson(Map<String, dynamic> json) {
@@ -209,6 +384,7 @@ class CommentItem {
     final emotes = <CommentEmote>[];
     final pictures = <CommentPicture>[];
     final jumpUrls = <String>[];
+    final biliJumpUrls = <BiliJumpUrlItem>[];
     var message = '';
     if (content is Map) {
       message = (content['message'] ?? content['members']?.toString() ?? '')
@@ -235,6 +411,7 @@ class CommentItem {
         }
       }
       final rawJump = content['jump_url'];
+      biliJumpUrls.addAll(parseBiliJumpUrls(rawJump));
       if (rawJump is Map) {
         final seenJump = <String>{};
         void addJump(Object? candidate) {
@@ -317,6 +494,7 @@ class CommentItem {
       timeLabel: control is Map ? control['time_desc']?.toString() : null,
       location: control is Map ? control['location']?.toString() : null,
       jumpUrls: List.unmodifiable(jumpUrls),
+      biliJumpUrls: List.unmodifiable(biliJumpUrls),
     );
   }
 }

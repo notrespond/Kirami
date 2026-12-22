@@ -21,9 +21,16 @@ abstract base class BaseDanmakuPainter extends CustomPainter {
   final StrokeJoin strokeJoin;
   final StrokeCap strokeCap;
 
+  /// Absolute subtitle-safe lower bound in stage coordinates. When finite,
+  /// items whose bottom edge exceeds it are skipped and every item is drawn
+  /// inside a clip limited to `[0, safeBottomY]`. Does not alter smart-mask
+  /// coordinates (the stage size is untouched).
+  final double safeBottomY;
+
   static final Paint _paint = Paint()..filterQuality = FilterQuality.low;
 
   const BaseDanmakuPainter({
+    super.repaint,
     required this.length,
     required this.danmakuItems,
     required this.fontSize,
@@ -39,8 +46,25 @@ abstract base class BaseDanmakuPainter extends CustomPainter {
     this.strokeColor = Colors.black,
     this.strokeJoin = StrokeJoin.round,
     this.strokeCap = StrokeCap.round,
+    this.safeBottomY = double.infinity,
     this.batchThreshold = 10, // 默认值为10，可以自行调整
   });
+
+  /// Visual bottom y of [item] in stage coordinates (bottom-fixed items use
+  /// the flipped y axis in [StaticDanmakuPainter]).
+  double itemVisualBottomY(DanmakuItem item, Size size) {
+    if (item.content.type == DanmakuItemType.bottom) {
+      return size.height - item.yPosition;
+    }
+    return item.yPosition + item.height;
+  }
+
+  /// Returns true when [item] may be painted without crossing the subtitle
+  /// safe line. Non-finite or non-positive [safeBottomY] disables the guard.
+  bool isWithinSafeBottom(DanmakuItem item, Size size) {
+    if (!safeBottomY.isFinite || safeBottomY <= 0) return true;
+    return itemVisualBottomY(item, size) <= safeBottomY + 0.5;
+  }
 
   static void paintImg(
     Canvas canvas,
@@ -61,7 +85,15 @@ abstract base class BaseDanmakuPainter extends CustomPainter {
     } else {
       final src =
           Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble());
-      final dst = Rect.fromLTWH(dx, alignedY, item.width, item.height);
+      // Map cached texels 1:1 to physical pixels so fractional DPR scaling
+      // (e.g. 125%/150% on Windows) never introduces horizontal/vertical
+      // resampling shimmer on moving thin-stroked glyphs.
+      final dst = Rect.fromLTWH(
+        dx,
+        alignedY,
+        img.width / devicePixelRatio,
+        img.height / devicePixelRatio,
+      );
       canvas.drawImageRect(img, src, dst, _paint);
     }
   }
@@ -69,6 +101,9 @@ abstract base class BaseDanmakuPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     DanmakuItem? suspend;
+    final safeClip = safeBottomY.isFinite && safeBottomY > 0
+        ? Rect.fromLTWH(0, 0, size.width, safeBottomY)
+        : null;
     for (var i in danmakuItems) {
       if (i.expired) continue;
 
@@ -77,11 +112,30 @@ abstract base class BaseDanmakuPainter extends CustomPainter {
         continue;
       }
 
-      paintDanmaku(canvas, size, i);
+      if (!isWithinSafeBottom(i, size)) continue;
+      if (safeClip != null) {
+        canvas
+          ..save()
+          ..clipRect(safeClip);
+        paintDanmaku(canvas, size, i);
+        canvas.restore();
+      } else {
+        paintDanmaku(canvas, size, i);
+      }
     }
 
     if (suspend case final suspend?) {
-      paintDanmaku(canvas, size, suspend);
+      if (isWithinSafeBottom(suspend, size)) {
+        if (safeClip != null) {
+          canvas
+            ..save()
+            ..clipRect(safeClip);
+          paintDanmaku(canvas, size, suspend);
+          canvas.restore();
+        } else {
+          paintDanmaku(canvas, size, suspend);
+        }
+      }
     }
   }
 
@@ -99,6 +153,7 @@ abstract base class BaseDanmakuPainter extends CustomPainter {
         oldDelegate.strokeColor != strokeColor ||
         oldDelegate.strokeJoin != strokeJoin ||
         oldDelegate.strokeCap != strokeCap ||
-        oldDelegate.opacity != opacity;
+        oldDelegate.opacity != opacity ||
+        oldDelegate.safeBottomY != safeBottomY;
   }
 }

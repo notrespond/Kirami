@@ -89,6 +89,17 @@ if(PLUGIN_BUNDLED_LIBRARIES)
     COMPONENT Runtime)
 endif()
 
+# Optional override libmpv-2.dll (e.g. shinchiro full build with libavfilter
+# for hybrid dynamic loudness normalization). Drop it into
+# windows/third_party/libmpv/ before building to replace the stripped DLL
+# shipped by media_kit_libs_windows_video.
+set(BUNDLED_LIBMPV "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libmpv/libmpv-2.dll")
+if(EXISTS "${BUNDLED_LIBMPV}")
+  install(FILES "${BUNDLED_LIBMPV}"
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    COMPONENT Runtime)
+endif()
+
 # Optional bundled ffmpeg used to merge downloaded DASH video/audio tracks.
 # Drop ffmpeg.exe into windows/third_party/ffmpeg/ before building to ship it.
 set(BUNDLED_FFMPEG "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg/ffmpeg.exe")

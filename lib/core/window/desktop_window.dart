@@ -65,6 +65,30 @@ class DesktopWindow {
 
   void unmaximize() => _window?.unmaximize();
 
+  bool get isAlwaysOnTop => _window?.isAlwaysOnTop ?? false;
+
+  void setAlwaysOnTop(bool value) => _window?.isAlwaysOnTop = value;
+
+  bool get isFrameless => _window?.isFrameless ?? false;
+
+  void setFrameless(bool value) => _window?.setFrameless(value);
+
+  bool get isResizable => _window?.isResizable ?? true;
+
+  void setResizable(bool value) => _window?.isResizable = value;
+
+  Size get minimumSize => _window?.minimumSize.toSize() ?? Size.zero;
+
+  void setMinimumSize(Size size) => _window?.minimumSize = size.toNative();
+
+  double get aspectRatio => _window?.aspectRatio ?? 0;
+
+  void setAspectRatio(double value) => _window?.aspectRatio = value;
+
+  TitleBarStyle? get titleBarStyle => _window?.titleBarStyle;
+
+  void setTitleBarStyle(TitleBarStyle style) => _window?.titleBarStyle = style;
+
   ListenerId? addWindowListener(
     FutureOr<void> Function(WindowEvent event) listener,
   ) => _window?.addListener(listener);

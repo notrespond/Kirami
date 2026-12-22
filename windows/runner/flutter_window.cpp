@@ -3,6 +3,7 @@
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "secret_store_bridge.h"
 #include "vip_cookie_bridge.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -26,6 +27,10 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  file_dialog_bridge_ = CreateFileDialogBridge(
+      flutter_controller_->engine()->messenger(), GetHandle());
+  secret_store_bridge_ =
+      CreateSecretStoreBridge(flutter_controller_->engine()->messenger());
   vip_cookie_bridge_ = CreateVipCookieBridge(
       flutter_controller_->engine()->messenger(), GetHandle());
   window_lifecycle_channel_ =
@@ -75,6 +80,10 @@ void FlutterWindow::OnDestroy() {
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
+  DestroyFileDialogBridge(file_dialog_bridge_);
+  file_dialog_bridge_ = nullptr;
+  DestroySecretStoreBridge(secret_store_bridge_);
+  secret_store_bridge_ = nullptr;
   DestroyVipCookieBridge(vip_cookie_bridge_);
   vip_cookie_bridge_ = nullptr;
 
@@ -105,6 +114,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         window_lifecycle_channel_->InvokeMethod("onWindowResizeEnd", nullptr);
       }
     }
+  } else if (message == kWmFileDialogBridgeDone) {
+    HandleFileDialogBridgeMessage(file_dialog_bridge_);
+    return 0;
   } else if (message == WM_ERASEBKGND) {
     // Fill with the current theme surface instead of the default white erase.
     HDC dc = reinterpret_cast<HDC>(wparam);

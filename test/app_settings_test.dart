@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:bilipure/core/live/live_timeshift.dart';
 import 'package:bilipure/core/player/shader_service.dart';
 import 'package:bilipure/core/storage/settings_store.dart';
 import 'package:bilipure/models/app_settings.dart';
@@ -31,6 +32,7 @@ void main() {
       playerMuted: true,
       lastVideoQualityQn: 116,
       lastLiveQualityQn: 10000,
+      liveTimeshiftCacheTier: LiveTimeshiftCacheTier.mb512,
       ignoredUpdateVersion: '0.3.0',
       filterTextRules: ['剧透'],
       filterRegexRules: ['^广告'],
@@ -40,7 +42,8 @@ void main() {
       danmakuSafeArea: false,
       danmakuMergeDuplicates: false,
       danmakuPerformanceMode: true,
-      danmakuFontSize: 22,
+      danmakuSmartMaskFeather: true,
+      danmakuFontSize: 31,
       danmakuSendMode: DanmakuCommentMode.top,
       danmakuSendColor: 0xFE0302,
       animeSkipAds: false,
@@ -60,13 +63,15 @@ void main() {
     expect(restored.shaderProfile, UpscaleProfile.videoCnn);
     expect(restored.shaderTier, ShaderTier.ultra);
     expect(restored.forceUpscale, isTrue);
-    expect(restored.rtxVsr, isTrue);
+    // Legacy persisted rtxVsr=true is ignored while the option is hidden.
+    expect(restored.rtxVsr, isFalse);
     expect(restored.outputDriver, VideoOutputDriver.gpu);
     expect(restored.hardwareDecoding, isFalse);
     expect(restored.playerVolume, closeTo(37.5, 0.001));
     expect(restored.playerMuted, isTrue);
     expect(restored.lastVideoQualityQn, 116);
     expect(restored.lastLiveQualityQn, 10000);
+    expect(restored.liveTimeshiftCacheTier, LiveTimeshiftCacheTier.mb512);
     expect(restored.ignoredUpdateVersion, '0.3.0');
     expect(restored.filter.textRules, ['剧透']);
     expect(restored.filter.regexRules, ['^广告']);
@@ -76,7 +81,8 @@ void main() {
     expect(restored.danmakuSafeArea, isFalse);
     expect(restored.danmakuMergeDuplicates, isFalse);
     expect(restored.danmakuPerformanceMode, isTrue);
-    expect(restored.danmakuFontSize, 22);
+    expect(restored.danmakuSmartMaskFeather, isTrue);
+    expect(restored.danmakuFontSize, 31);
     expect(restored.danmakuSendMode, DanmakuCommentMode.top);
     expect(restored.danmakuSendColor, 0xFE0302);
     expect(restored.animeSkipAds, isFalse);
@@ -104,6 +110,36 @@ void main() {
     expect(settings.playerMuted, isFalse);
     expect(settings.danmakuMergeDuplicates, isTrue);
     expect(settings.danmakuPerformanceMode, isFalse);
+    expect(settings.danmakuSmartMaskFeather, isFalse);
+  });
+
+  test('live timeshift cache tiers round-trip and fall back to 128 MB', () {
+    for (final tier in LiveTimeshiftCacheTier.values) {
+      final settings = AppSettings(liveTimeshiftCacheTier: tier);
+      final json = settings.toJson();
+      expect(json[LiveTimeshiftCacheTier.settingsKey], tier.megabytes);
+      expect(
+        AppSettings.fromJson(json).liveTimeshiftCacheTier,
+        tier,
+        reason: 'tier $tier',
+      );
+    }
+    expect(
+      AppSettings.fromJson({'themeMode': 'dark'}).liveTimeshiftCacheTier,
+      LiveTimeshiftCacheTier.mb128,
+    );
+    for (final invalid in <Object?>[-1, 96, 1024, '128', 64.5, null, true]) {
+      final settings = AppSettings.fromJson({
+        LiveTimeshiftCacheTier.settingsKey: invalid,
+        'themeMode': 'light',
+      });
+      expect(
+        settings.liveTimeshiftCacheTier,
+        LiveTimeshiftCacheTier.mb128,
+        reason: 'invalid=$invalid',
+      );
+      expect(settings.themeMode, ThemeMode.light);
+    }
   });
 
   test('player volume is clamped and malformed values fall back', () {
@@ -133,6 +169,7 @@ void main() {
       'danmakuSafeArea': 'yes',
       'danmakuMergeDuplicates': 'yes',
       'danmakuPerformanceMode': 'yes',
+      'danmakuSmartMaskFeather': 'yes',
       'danmakuFontSize': 99,
       'danmakuSendMode': 'unknown',
       'danmakuSendColor': -1,
@@ -142,7 +179,8 @@ void main() {
     expect(settings.danmakuSafeArea, isTrue);
     expect(settings.danmakuMergeDuplicates, isTrue);
     expect(settings.danmakuPerformanceMode, isFalse);
-    expect(settings.danmakuFontSize, 18);
+    expect(settings.danmakuSmartMaskFeather, isFalse);
+    expect(settings.danmakuFontSize, 25);
     expect(settings.danmakuSendMode, DanmakuCommentMode.scroll);
     expect(settings.danmakuSendColor, 0xFFFFFFFF);
   });
@@ -150,6 +188,18 @@ void main() {
   test('legacy gpu-next setting migrates to the supported gpu driver', () {
     final settings = AppSettings.fromJson({'outputDriver': 'gpuNext'});
     expect(settings.outputDriver, VideoOutputDriver.gpu);
+  });
+
+  test('legacy danmaku font tiers migrate one step up', () {
+    expect(const AppSettings().danmakuFontSize, 25);
+    expect(AppSettings.fromJson({'danmakuFontSize': 14}).danmakuFontSize, 20);
+    expect(AppSettings.fromJson({'danmakuFontSize': 18}).danmakuFontSize, 20);
+    expect(AppSettings.fromJson({'danmakuFontSize': 22}).danmakuFontSize, 25);
+    expect(AppSettings.fromJson({'danmakuFontSize': 20}).danmakuFontSize, 20);
+    expect(AppSettings.fromJson({'danmakuFontSize': 25}).danmakuFontSize, 25);
+    expect(AppSettings.fromJson({'danmakuFontSize': 31}).danmakuFontSize, 31);
+    // Subtitles keep their own 14/18/22 tiers.
+    expect(AppSettings.fromJson({'biliSubtitleFontSize': 22}).biliSubtitleFontSize, 22);
   });
 
   test('invalid settings values fall back without losing valid fields', () {
@@ -211,10 +261,11 @@ void main() {
         opacity: 0.35,
         area: 0.25,
         safeArea: false,
-        fontSize: 14,
+        fontSize: 31,
       );
       await controller.setDanmakuSendMode(DanmakuCommentMode.bottom);
       await controller.setDanmakuSendColor(const Color(0xFF00CD00));
+      await controller.setLiveTimeshiftCacheTier(LiveTimeshiftCacheTier.mb256);
       await controller.setAnimeBangumiEnabled(true);
       await controller.setAnimeBangumiApiBaseUrl(' https://bgm.example/api ');
       await controller.setAnimeBangumiImageBaseUrl('https://bgm.example/img');
@@ -227,9 +278,10 @@ void main() {
       expect(saved.danmakuOpacity, closeTo(0.35, 0.001));
       expect(saved.danmakuArea, 0.25);
       expect(saved.danmakuSafeArea, isFalse);
-      expect(saved.danmakuFontSize, 14);
+      expect(saved.danmakuFontSize, 31);
       expect(saved.danmakuSendMode, DanmakuCommentMode.bottom);
       expect(saved.danmakuSendColor, 0x00CD00);
+      expect(saved.liveTimeshiftCacheTier, LiveTimeshiftCacheTier.mb256);
       expect(saved.animeBangumiEnabled, isTrue);
       expect(saved.animeBangumiApiBaseUrl, 'https://bgm.example/api');
       expect(saved.animeBangumiImageBaseUrl, 'https://bgm.example/img');
@@ -238,6 +290,10 @@ void main() {
 
       await controller.reset();
       expect(container.read(appSettingsProvider).palette, AppPalette.deepSea);
+      expect(
+        container.read(appSettingsProvider).liveTimeshiftCacheTier,
+        LiveTimeshiftCacheTier.mb128,
+      );
       expect(container.read(appSettingsProvider).animeBangumiEnabled, isFalse);
       expect(
         container.read(appSettingsProvider).animeWebViewSniffEnabled,

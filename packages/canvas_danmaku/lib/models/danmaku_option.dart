@@ -33,8 +33,13 @@ class DanmakuOption {
   /// 显示区域，0.1-1.0
   final double area;
 
-  /// 滚动弹幕运行时间，秒
+  /// 滚动弹幕运行时间，秒（1.0x 基准速度）
   final double duration;
+
+  /// 在屏弹幕的播放倍速倍率。基准 [duration] / [staticDuration] 保持
+  /// 1.0x 语义，每帧按增量时间 `dt * rate` 推进，切倍速不会重算或重排
+  /// 当前在屏弹幕。
+  final double rate;
 
   /// 弹幕透明度
   final double opacity;
@@ -83,6 +88,7 @@ class DanmakuOption {
     this.area = 1.0,
     this.duration = 10,
     this.staticDuration = 5,
+    this.rate = 1.0,
     this.opacity = 1.0,
     this.hideBottom = false,
     this.hideScroll = false,
@@ -109,6 +115,7 @@ class DanmakuOption {
     double? area,
     double? duration,
     double? staticDuration,
+    double? rate,
     double? opacity,
     bool? hideTop,
     bool? hideBottom,
@@ -133,6 +140,7 @@ class DanmakuOption {
       shadowBlurRadius: shadowBlurRadius ?? this.shadowBlurRadius,
       duration: duration ?? this.duration,
       staticDuration: staticDuration ?? this.staticDuration,
+      rate: rate ?? this.rate,
       opacity: opacity ?? this.opacity,
       hideTop: hideTop ?? this.hideTop,
       hideBottom: hideBottom ?? this.hideBottom,

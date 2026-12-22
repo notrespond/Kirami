@@ -10,10 +10,17 @@ import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _RelationAdapter implements HttpClientAdapter {
-  _RelationAdapter({this.overrideTagPayload = false, this.tagPayload});
+  _RelationAdapter({
+    this.overrideTagPayload = false,
+    this.tagPayload,
+    this.followAddCode = 0,
+    this.followAddMessage = 'OK',
+  });
 
   final bool overrideTagPayload;
   final Object? tagPayload;
+  final int followAddCode;
+  final String followAddMessage;
   final requests = <RequestOptions>[];
 
   @override
@@ -41,6 +48,23 @@ class _RelationAdapter implements HttpClientAdapter {
             },
           ],
         };
+      case ApiConstants.relationFollowingsSearch:
+        data = {
+          'total': 12,
+          'list': [
+            {
+              'mid': 9,
+              'uname': 'Search UP',
+              'face': 'https://i0.hdslb.com/face-search.jpg',
+              'sign': '搜索签名',
+              'attribute': 2,
+              'special': 1,
+              'tag': [123],
+              'official_verify': {'type': 0, 'desc': '个人认证'},
+              'vip': {'vipStatus': 1, 'vipType': 2},
+            },
+          ],
+        };
       case ApiConstants.relationFans:
         data = {
           'total': 25,
@@ -54,6 +78,8 @@ class _RelationAdapter implements HttpClientAdapter {
           {'tagid': -10, 'name': '特别关注', 'count': 20},
           {'tagid': 0, 'name': '默认分组', 'count': 524},
         ];
+      case ApiConstants.relationTagAddUsers:
+        data = null;
       case ApiConstants.relationTag:
         // The live endpoint returns the array directly, not a Map envelope.
         data = overrideTagPayload
@@ -88,6 +114,18 @@ class _RelationAdapter implements HttpClientAdapter {
             },
           ],
         };
+      case ApiConstants.bangumiFollowAdd:
+        return ResponseBody.fromString(
+          jsonEncode({
+            'code': followAddCode,
+            'message': followAddMessage,
+            'data': null,
+          }),
+          200,
+          headers: {
+            Headers.contentTypeHeader: ['application/json'],
+          },
+        );
       case ApiConstants.bangumiFollowStatusUpdate:
         data = null;
       case ApiConstants.bangumiFollowDel:
@@ -109,14 +147,21 @@ class _RelationAdapter implements HttpClientAdapter {
 Future<(BiliProfileService, _RelationAdapter)> _service({
   bool overrideTagPayload = false,
   Object? tagPayload,
+  int followAddCode = 0,
+  String followAddMessage = 'OK',
 }) async {
   final adapter = _RelationAdapter(
     overrideTagPayload: overrideTagPayload,
     tagPayload: tagPayload,
+    followAddCode: followAddCode,
+    followAddMessage: followAddMessage,
   );
   final jar = CookieJar();
   await jar.saveFromResponse(Uri.https('api.bilibili.com'), [
     Cookie('bili_jct', 'csrf-token')
+      ..domain = '.bilibili.com'
+      ..path = '/',
+    Cookie('SESSDATA', 'sess-cookie')
       ..domain = '.bilibili.com'
       ..path = '/',
   ]);
@@ -145,6 +190,76 @@ void main() {
     expect(request.uri.queryParameters['ps'], '30');
     expect(request.uri.queryParameters['order'], 'desc');
     expect(request.uri.queryParameters['order_type'], 'attention');
+  });
+
+  test('followings search trims keyword, sends headers and parses fields', () async {
+    final (service, adapter) = await _service();
+    final page = await service.followingsSearch(
+      vmid: 2,
+      name: '  UP  ',
+      page: 2,
+      pageSize: 50,
+      orderType: 'attention',
+    );
+    expect(page.total, 12);
+    expect(page.hasMore, isFalse);
+    final user = page.items.single;
+    expect(user.mid, 9);
+    expect(user.name, 'Search UP');
+    expect(user.sign, '搜索签名');
+    expect(user.special, isTrue);
+    expect(user.tag, '123');
+    expect(user.hasTag(123), isTrue);
+    expect(user.isVerified, isTrue);
+    expect(user.officialDesc, '个人认证');
+    expect(user.isVip, isTrue);
+
+    final request = adapter.requests.singleWhere(
+      (item) => item.path == ApiConstants.relationFollowingsSearch,
+    );
+    expect(request.method, 'GET');
+    expect(request.uri.queryParameters['vmid'], '2');
+    expect(request.uri.queryParameters['name'], 'UP');
+    expect(request.uri.queryParameters['pn'], '2');
+    expect(request.uri.queryParameters['ps'], '50');
+    expect(request.uri.queryParameters['order'], 'desc');
+    expect(request.uri.queryParameters['order_type'], 'attention');
+    expect(
+      request.headers['Referer'],
+      'https://space.bilibili.com/2/fans/follow',
+    );
+    expect(request.headers['Origin'], 'https://space.bilibili.com');
+    expect(request.headers['User-Agent'], contains('Mozilla/5.0'));
+    final cookie = request.headers['cookie'] ?? request.headers['Cookie'];
+    expect(cookie, contains('SESSDATA=sess-cookie'));
+  });
+
+  test('followings search skips request for empty keyword', () async {
+    final (service, adapter) = await _service();
+    final page = await service.followingsSearch(vmid: 2, name: '   ');
+    expect(page.items, isEmpty);
+    expect(page.total, 0);
+    expect(
+      adapter.requests.where(
+        (item) => item.path == ApiConstants.relationFollowingsSearch,
+      ),
+      isEmpty,
+    );
+  });
+
+  test('updateRelationTags posts fids, tagids and csrf', () async {
+    final (service, adapter) = await _service();
+    await service.updateRelationTags(mid: 7, tagIds: const [-10, 123, 123]);
+    final request = adapter.requests.singleWhere(
+      (item) => item.path == ApiConstants.relationTagAddUsers,
+    );
+    expect(request.method, 'POST');
+    expect(request.data['fids'], '7');
+    expect(request.data['tagids'], '-10,123');
+    expect(request.data['csrf'], 'csrf-token');
+
+    await service.updateRelationTags(mid: 8, tagIds: const [0]);
+    expect(adapter.requests.last.data['tagids'], '0');
   });
 
   test('fans parse mutual state and total', () async {
@@ -213,6 +328,7 @@ void main() {
   test('relation and bangumi writes carry CSRF and expected actions', () async {
     final (service, adapter) = await _service();
     await service.modifyRelation(mid: 7, act: 1);
+    await service.followBangumi(112827);
     await service.setBangumiStatus(seasonId: 112827, status: 3);
     await service.unfollowBangumi(112827);
 
@@ -223,6 +339,12 @@ void main() {
     expect(relation.data['act'], 1);
     expect(relation.data['re_src'], 11);
     expect(relation.data['csrf'], 'csrf-token');
+
+    final followAdd = adapter.requests.singleWhere(
+      (item) => item.path == ApiConstants.bangumiFollowAdd,
+    );
+    expect(followAdd.data['season_id'], 112827);
+    expect(followAdd.data['csrf'], 'csrf-token');
 
     final status = adapter.requests.singleWhere(
       (item) => item.path == ApiConstants.bangumiFollowStatusUpdate,
@@ -236,5 +358,17 @@ void main() {
     );
     expect(del.data['season_id'], 112827);
     expect(del.data['csrf'], 'csrf-token');
+  });
+
+  test('followBangumi treats -304 as idempotent success', () async {
+    final (service, adapter) = await _service(
+      followAddCode: -304,
+      followAddMessage: '木有改动',
+    );
+    await service.followBangumi(112827);
+    expect(
+      adapter.requests.where((item) => item.path == ApiConstants.bangumiFollowAdd),
+      hasLength(1),
+    );
   });
 }

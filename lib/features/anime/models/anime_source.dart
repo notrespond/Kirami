@@ -1,6 +1,6 @@
 import '../../../core/content/content_text.dart';
 
-/// Wire protocol used by the Kirami source list (`dist/sources.json`).
+/// Wire protocol used by the PiliPala source list (`dist/sources.json`).
 enum AnimeSourceType {
   maccmsJson('maccms_json'),
   htmlCss('html_css');
@@ -18,7 +18,7 @@ enum AnimeSourceType {
   }
 }
 
-/// A Kirami-native source. Cloud sources come from `sources.json`; local
+/// A PiliPala-native source. Cloud sources come from `sources.json`; local
 /// custom sources are imported by the user and stored separately.
 ///
 /// Unknown JSON fields are deliberately ignored so the server can extend the

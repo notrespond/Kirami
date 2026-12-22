@@ -13,6 +13,10 @@ abstract final class ApiConstants {
         'AppleWebKit/537.36 (KHTML, like Gecko) '
         'Chrome/126.0.0.0 Safari/537.36',
   };
+  static const liveImageHeaders = {
+    'Referer': 'https://live.bilibili.com/',
+    'User-Agent': userAgent,
+  };
   static const fingerprint = '/x/frontend/finger/spi';
   static const navigation = '/x/web-interface/nav';
   static const navStat = '/x/web-interface/nav/stat';
@@ -46,9 +50,11 @@ abstract final class ApiConstants {
   static const relation = '/x/relation';
   static const relationModify = '/x/relation/modify';
   static const relationFollowings = '/x/relation/followings';
+  static const relationFollowingsSearch = '/x/relation/followings/search';
   static const relationFans = '/x/relation/fans';
   static const relationTags = '/x/relation/tags';
   static const relationTag = '/x/relation/tag';
+  static const relationTagAddUsers = '/x/relation/tags/addUsers';
   static const spacePrivacy = '/x/space/privacy';
   static const spacePrivacyModify = '/x/space/privacy/modify';
   static const historyShadow = '/x/v2/history/shadow';
@@ -56,6 +62,7 @@ abstract final class ApiConstants {
   static const historyCursor = '/x/web-interface/history/cursor';
   static const historyHeartbeat = '/x/click-interface/web/heartbeat';
   static const signUpdate = '/x/member/web/sign/update';
+  static const bangumiFollowAdd = '/pgc/web/follow/add';
   static const bangumiFollowStatusUpdate = '/pgc/web/follow/status/update';
   static const bangumiFollowDel = '/pgc/web/follow/del';
   static const dynamicCreate = '/x/dynamic/feed/create/dyn';
@@ -114,6 +121,10 @@ abstract final class ApiConstants {
   static const liveRoomList = '/xlive/web-interface/v1/second/getListByArea';
   static const livePlayInfo = '/xlive/web-room/v2/index/getRoomPlayInfo';
   static const liveDanmakuInfo = '/xlive/web-room/v1/index/getDanmuInfo';
+  static const liveRoomInfo = '/xlive/web-room/v1/index/getInfoByRoom';
+  static const liveRoomBaseInfo = '/xlive/web-room/v1/index/getRoomBaseInfo';
+  static const liveEmoticons =
+      '/xlive/web-ucenter/v2/emoticon/GetEmoticons';
   static const liveMsgSend = '/msg/send';
   static const followedLive = '/xlive/web-ucenter/v1/xfetter/GetWebList';
   static const dynamicFeed = '/x/polymer/web-dynamic/v1/feed/all';

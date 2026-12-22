@@ -1,5 +1,33 @@
 import 'package:flutter/material.dart';
 
+import 'crisp_danmaku_icon.dart';
+
+const Color _statForeground = Colors.white;
+const double _statFontSize = 10.5;
+const List<FontFeature> _tabularFigures = [FontFeature.tabularFigures()];
+const Offset _statOpticalOffset = Offset(0, 0.5);
+
+const TextStyle _statTextStyle = TextStyle(
+  color: _statForeground,
+  fontSize: _statFontSize,
+  height: 1.0,
+  leadingDistribution: TextLeadingDistribution.even,
+  fontFeatures: _tabularFigures,
+);
+
+const StrutStyle _statStrutStyle = StrutStyle(
+  fontSize: _statFontSize,
+  height: 1.0,
+  leadingDistribution: TextLeadingDistribution.even,
+  forceStrutHeight: true,
+);
+
+const TextHeightBehavior _statHeightBehavior = TextHeightBehavior(
+  applyHeightToFirstAscent: false,
+  applyHeightToLastDescent: false,
+  leadingDistribution: TextLeadingDistribution.even,
+);
+
 class CoverStatsScrim extends StatelessWidget {
   const CoverStatsScrim({
     super.key,
@@ -12,11 +40,10 @@ class CoverStatsScrim extends StatelessWidget {
   final String danmakuText;
   final String duration;
 
-  static const _tabular = [FontFeature.tabularFigures()];
-
   @override
   Widget build(BuildContext context) {
     return SizedBox(
+      width: double.infinity,
       height: 36,
       child: DecoratedBox(
         decoration: const BoxDecoration(
@@ -41,51 +68,33 @@ class CoverStatsScrim extends StatelessWidget {
                       return const SizedBox.shrink();
                     }
                     return Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
-                        if (viewsText.isNotEmpty) ...[
-                          const Icon(
-                            Icons.play_arrow_rounded,
-                            size: 14,
-                            color: Colors.white,
-                          ),
-                          const SizedBox(width: 3),
+                        if (viewsText.isNotEmpty)
                           Flexible(
-                            child: Text(
-                              viewsText,
-                              maxLines: 1,
-                              overflow: TextOverflow.clip,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 10.5,
-                                height: 1,
-                                fontFeatures: _tabular,
+                            fit: FlexFit.loose,
+                            child: _StatMetricItem(
+                              icon: const Icon(
+                                Icons.play_arrow_rounded,
+                                size: 14,
+                                color: _statForeground,
                               ),
+                              label: viewsText,
                             ),
                           ),
+                        if (viewsText.isNotEmpty && danmakuText.isNotEmpty)
                           const SizedBox(width: 12),
-                        ],
-                        if (danmakuText.isNotEmpty) ...[
-                          const Icon(
-                            Icons.subtitles_outlined,
-                            size: 13,
-                            color: Colors.white70,
-                          ),
-                          const SizedBox(width: 3),
+                        if (danmakuText.isNotEmpty)
                           Flexible(
-                            child: Text(
-                              danmakuText,
-                              maxLines: 1,
-                              overflow: TextOverflow.clip,
-                              style: const TextStyle(
-                                color: Colors.white70,
-                                fontSize: 10.5,
-                                height: 1,
-                                fontFeatures: _tabular,
+                            fit: FlexFit.loose,
+                            child: _StatMetricItem(
+                              icon: const CrispDanmakuIcon(
+                                size: 12,
+                                color: _statForeground,
                               ),
+                              label: danmakuText,
                             ),
                           ),
-                        ],
                       ],
                     );
                   },
@@ -104,12 +113,9 @@ class CoverStatsScrim extends StatelessWidget {
                   ),
                   child: Text(
                     duration,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 10.5,
-                      height: 1,
-                      fontFeatures: _tabular,
-                    ),
+                    textHeightBehavior: _statHeightBehavior,
+                    strutStyle: _statStrutStyle,
+                    style: _statTextStyle,
                   ),
                 ),
               ],
@@ -117,6 +123,39 @@ class CoverStatsScrim extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _StatMetricItem extends StatelessWidget {
+  const _StatMetricItem({required this.icon, required this.label});
+
+  final Widget icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        icon,
+        const SizedBox(width: 3),
+        Flexible(
+          fit: FlexFit.loose,
+          child: Transform.translate(
+            offset: _statOpticalOffset,
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.clip,
+              textHeightBehavior: _statHeightBehavior,
+              strutStyle: _statStrutStyle,
+              style: _statTextStyle,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

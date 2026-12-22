@@ -4,7 +4,8 @@ import 'package:flutter/material.dart';
 /// `SegmentedButton`.
 ///
 /// The selected indicator is a single sliding thumb, so every segment shares
-/// the same width and the whole control stays 28px tall.
+/// the same width. The default control stays 28px tall; [borderless] switches
+/// to the compact 26px matte track used inside popover panels.
 class BiliSegmentedControl<T> extends StatelessWidget {
   const BiliSegmentedControl({
     super.key,
@@ -13,6 +14,7 @@ class BiliSegmentedControl<T> extends StatelessWidget {
     required this.label,
     required this.onSelected,
     this.scrollable = true,
+    this.borderless = false,
   });
 
   final List<T> values;
@@ -21,7 +23,10 @@ class BiliSegmentedControl<T> extends StatelessWidget {
   final ValueChanged<T> onSelected;
   final bool scrollable;
 
-  static const _curve = Cubic(0.2, 0, 0, 1);
+  /// Uses the borderless M3E matte track instead of the outlined default.
+  final bool borderless;
+
+  static const _curve = Curves.easeOutCubic;
   static const _duration = Duration(milliseconds: 180);
 
   @override
@@ -67,13 +72,14 @@ class BiliSegmentedControl<T> extends StatelessWidget {
         ],
       ),
     );
+    final cs = Theme.of(context).colorScheme;
     return Container(
-      height: 28,
-      padding: const EdgeInsets.all(3),
+      height: borderless ? 26 : 28,
+      padding: EdgeInsets.all(borderless ? 2 : 3),
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surfaceContainerLow,
+        color: borderless ? cs.surfaceContainerHigh : cs.surfaceContainerLow,
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Theme.of(context).colorScheme.outline),
+        border: borderless ? null : Border.all(color: cs.outline),
       ),
       child: scrollable
           ? SingleChildScrollView(
@@ -144,14 +150,20 @@ class _SegmentItemState extends State<_SegmentItem> {
                 : Colors.transparent,
             borderRadius: BorderRadius.circular(6),
           ),
-          child: Text(
-            widget.label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
+          child: AnimatedDefaultTextStyle(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            style: DefaultTextStyle.of(context).style.copyWith(
               color: widget.selected ? cs.onSurface : cs.onSurfaceVariant,
-              fontSize: 11.5,
-              fontWeight: widget.selected ? FontWeight.w500 : FontWeight.w500,
+            ),
+            child: Text(
+              widget.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
+              ),
             ),
           ),
         ),

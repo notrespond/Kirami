@@ -5,6 +5,25 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
 void main() {
+  test('resolveMessageLink routes Bilibili search pages to native search', () {
+    final search = resolveMessageLink(
+      'https://search.bilibili.com/all?keyword=%E7%89%B9%E6%9C%97%E6%99%AE'
+      '&from_comid=327261806048&search_half_screen=0&half_screen_page_type=0'
+      '&scroll_to_fullscreen=0',
+    );
+    expect(search, isNotNull);
+    expect(search!.kind, MessageLinkTargetKind.route);
+    expect(search.location, '/search?q=%E7%89%B9%E6%9C%97%E6%99%AE');
+
+    final keywordless = resolveMessageLink('https://search.bilibili.com/all');
+    expect(keywordless!.location, '/search');
+
+    final searchWithQ = resolveMessageLink(
+      'https://search.bilibili.com/video?q=hololive',
+    );
+    expect(searchWithQ!.location, '/search?q=hololive');
+  });
+
   test('resolveMessageLink routes Bilibili pages to built-in WebView and native pages', () {
     final judgement = resolveMessageLink(
       'https://www.bilibili.com/judgement/index',
@@ -63,6 +82,58 @@ void main() {
       isFalse,
     );
   });
+
+  testWidgets(
+    'openMessageLink pushes native /search route for Bilibili search links',
+    (tester) async {
+      String? pushedKeyword;
+      var webviewOpened = false;
+      final router = GoRouter(
+        initialLocation: '/',
+        routes: [
+          GoRoute(
+            path: '/',
+            builder: (context, _) => Scaffold(
+              body: Center(
+                child: FilledButton(
+                  onPressed: () => openMessageLink(
+                    context,
+                    'https://search.bilibili.com/all?keyword=%E7%89%B9%E6%9C%97%E6%99%AE'
+                    '&from_comid=327261806048&search_half_screen=0'
+                    '&half_page_type=0&scroll_to_fullscreen=0',
+                  ),
+                  child: const Text('搜索关键词'),
+                ),
+              ),
+            ),
+          ),
+          GoRoute(
+            path: '/search',
+            builder: (_, state) {
+              pushedKeyword = state.uri.queryParameters['q'];
+              return Scaffold(body: Text('SEARCH:$pushedKeyword'));
+            },
+          ),
+          GoRoute(
+            path: '/webview',
+            builder: (_, state) {
+              webviewOpened = true;
+              return const Scaffold(body: Text('INAPP'));
+            },
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+
+      await tester.pumpWidget(MaterialApp.router(routerConfig: router));
+      await tester.tap(find.text('搜索关键词'));
+      await tester.pumpAndSettle();
+
+      expect(pushedKeyword, '特朗普');
+      expect(webviewOpened, isFalse);
+      expect(find.text('SEARCH:特朗普'), findsOneWidget);
+    },
+  );
 
   testWidgets('openMessageLink pushes built-in /webview route via GoRouter', (
     tester,

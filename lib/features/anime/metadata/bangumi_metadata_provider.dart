@@ -16,7 +16,7 @@ const bangumiDefaultApiBaseUrl = 'https://api.bgm.tv';
 const bangumiDefaultImageBaseUrl = 'https://lain.bgm.tv';
 
 const _pageSize = 20;
-const _userAgent = 'Kirami/0.1.6 (Flutter; Windows)';
+const _userAgent = 'PiliPala/0.1.0 (Flutter; Windows)';
 
 /// Rewrites a `lain.bgm.tv` cover prefix to the configured image host and
 /// normalizes the low-resolution cover variants to `/pic/cover/l/`.

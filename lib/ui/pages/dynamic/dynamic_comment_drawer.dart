@@ -152,15 +152,25 @@ class _DynamicCommentDrawerState extends ConsumerState<DynamicCommentDrawer> {
 
   void _loadMore() => unawaited(_load());
 
-  Future<void> _sendTopLevel(String message) async {
+  Future<void> _sendTopLevel(
+    String message,
+    List<CommentEmote> emotes,
+  ) async {
     final service = await ref.read(dynamicServiceProvider.future);
-    final comment = await service.addComment(
+    var comment = await service.addComment(
       type: widget.item.commentType,
       oid: _oid,
       message: message,
       root: 0,
       parent: 0,
     );
+    final usedEmotes = [
+      for (final emote in emotes)
+        if (message.contains(emote.key)) emote,
+    ];
+    if (comment.emotes.isEmpty && usedEmotes.isNotEmpty) {
+      comment = comment.copyWith(emotes: usedEmotes);
+    }
     if (!mounted) return;
     setState(() {
       _comments = [comment, ..._comments];
@@ -173,16 +183,24 @@ class _DynamicCommentDrawerState extends ConsumerState<DynamicCommentDrawer> {
   Future<CommentItem?> _submitDynamicReply(
     CommentItem target,
     String message,
+    List<CommentEmote> emotes,
   ) async {
     final service = await ref.read(dynamicServiceProvider.future);
     final rootRpid = target.root > 0 ? target.root : target.rpid;
-    final reply = await service.addComment(
+    var reply = await service.addComment(
       type: widget.item.commentType,
       oid: _oid,
       message: message,
       root: rootRpid,
       parent: target.rpid,
     );
+    final usedEmotes = [
+      for (final emote in emotes)
+        if (message.contains(emote.key)) emote,
+    ];
+    if (reply.emotes.isEmpty && usedEmotes.isNotEmpty) {
+      reply = reply.copyWith(emotes: usedEmotes);
+    }
     if (!mounted) return reply;
     setState(() {
       _allCount += 1;
@@ -472,7 +490,7 @@ class _DynamicCommentDrawerState extends ConsumerState<DynamicCommentDrawer> {
                 fieldKey: const Key('dynamic-comment-input'),
                 avatarUrl: account?.avatarUrl ?? '',
                 avatarFallback: account?.name ?? '我',
-                onSubmit: _sendTopLevel,
+                onSubmitWithEmotes: _sendTopLevel,
               ),
             ),
             Expanded(

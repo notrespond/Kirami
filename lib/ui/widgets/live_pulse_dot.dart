@@ -40,17 +40,12 @@ class _LivePulseDotState extends State<LivePulseDot>
         begin: 1,
         end: 0.45,
       ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeInOut)),
-      child: ScaleTransition(
-        scale: Tween<double>(begin: 1, end: 0.86).animate(
-          CurvedAnimation(parent: _controller, curve: Curves.easeInOut),
-        ),
-        child: Container(
-          width: widget.size,
-          height: widget.size,
-          decoration: BoxDecoration(
-            color: widget.color,
-            shape: BoxShape.circle,
-          ),
+      child: Container(
+        width: widget.size,
+        height: widget.size,
+        decoration: BoxDecoration(
+          color: widget.color,
+          shape: BoxShape.circle,
         ),
       ),
     );

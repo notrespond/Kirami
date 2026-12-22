@@ -61,8 +61,8 @@ void main() {
 
   test('keeps plain HTTP for non-Bilibili hosts', () {
     expect(
-      biliImageUrl('http://proxy.example/bgm-img/a.jpg'),
-      'http://proxy.example/bgm-img/a.jpg',
+      biliImageUrl('http://198.51.100.10/pilipala/bgm-img/a.jpg'),
+      'http://198.51.100.10/pilipala/bgm-img/a.jpg',
     );
     expect(
       biliImageUrl('http://example.com/a.jpg'),
@@ -84,7 +84,7 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(
         home: BiliNetworkImage(
-          url: 'http://proxy.example/bgm-img/pic/cover/l/a.jpg',
+          url: 'http://198.51.100.10/pilipala/bgm-img/pic/cover/l/a.jpg',
           memCacheWidth: 100,
         ),
       ),
@@ -120,7 +120,7 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(
         home: BiliNetworkImage(
-          url: 'http://proxy.example/bgm-img/pic/cover/l/a.jpg',
+          url: 'http://198.51.100.10/pilipala/bgm-img/pic/cover/l/a.jpg',
           memCacheWidth: 100,
           decodeWidth: 400,
         ),
@@ -136,7 +136,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: BiliNetworkImage(
-          url: 'http://proxy.example/bgm-img/pic/cover/l/a.jpg',
+          url: 'http://198.51.100.10/pilipala/bgm-img/pic/cover/l/a.jpg',
           memCacheWidth: 100,
           decodeWidth: 400,
           cacheManager: bangumiCoverCacheManager,
@@ -147,6 +147,59 @@ void main() {
     final resized = image.image as ResizeImage;
     final network = resized.imageProvider as CachedNetworkImageProvider;
     expect(identical(network.cacheManager, bangumiCoverCacheManager), isTrue);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('derives decode width from finite width and defaults to 360', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1.25;
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: BiliNetworkImage(
+          url: 'https://i0.hdslb.com/bfs/face/avatar.jpg',
+          width: 36,
+          preset: BiliImagePreset.avatar,
+        ),
+      ),
+    );
+    var resized = tester.widget<Image>(find.byType(Image)).image as ResizeImage;
+    expect(resized.width, (36 * 1.25).round());
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: BiliNetworkImage(
+          url: 'https://i0.hdslb.com/bfs/archive/tiny.jpg',
+          width: 16,
+        ),
+      ),
+    );
+    resized = tester.widget<Image>(find.byType(Image)).image as ResizeImage;
+    expect(resized.width, (32 * 1.25).round());
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: BiliNetworkImage(
+          url: 'https://i0.hdslb.com/bfs/archive/wide.jpg',
+          width: 600,
+        ),
+      ),
+    );
+    resized = tester.widget<Image>(find.byType(Image)).image as ResizeImage;
+    expect(resized.width, (480 * 1.25).round());
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: BiliNetworkImage(
+          url: 'https://i0.hdslb.com/bfs/archive/auto.jpg',
+        ),
+      ),
+    );
+    resized = tester.widget<Image>(find.byType(Image)).image as ResizeImage;
+    expect(resized.width, (360 * 1.25).round());
+
     await tester.pumpWidget(const SizedBox());
   });
 }

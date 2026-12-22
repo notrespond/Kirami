@@ -4,6 +4,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../models/live_room.dart';
 import '../../providers/ambient_glow_provider.dart';
 import 'bili_network_image.dart';
+import 'media_card_hover.dart';
+
+const Color kLiveIndicatorCoral = Color(0xFFFF6B6B);
 
 String liveRoomParentName(LiveRoom room) {
   if (room.parentAreaName.isNotEmpty) return room.parentAreaName;
@@ -17,17 +20,98 @@ String liveRoomParentName(LiveRoom room) {
     10 => '生活',
     11 => '知识',
     13 => '赛事',
-    14 => '聊天',
-    15 => '交友',
-    16 => '其他',
+    14 => '聊天室',
+    15 => '互动玩法',
+    16 => '购物',
     _ => '',
   };
 }
 
-String liveRoomAreaText(LiveRoom room) => [
-  if (liveRoomParentName(room).isNotEmpty) liveRoomParentName(room),
-  if (room.areaName.isNotEmpty) room.areaName,
-].join(' · ');
+String liveRoomAreaText(LiveRoom room) {
+  final parent = liveRoomParentName(room);
+  final area = room.areaName;
+  if (parent.isEmpty) return area;
+  if (area.isEmpty || area == parent) return parent;
+  return '$parent · $area';
+}
+
+/// Compact matte dark pill used across live previews. Shows cumulative watched
+/// (`watched_show`, e.g. `7.1万 人看过`) or, when only popularity is available,
+/// `人气`. Never labels popularity as real-time online viewers.
+class LiveViewerPill extends StatelessWidget {
+  const LiveViewerPill({
+    super.key,
+    required this.text,
+    this.suffix = '人看过',
+  });
+
+  final String text;
+  final String suffix;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 20,
+      padding: const EdgeInsets.symmetric(horizontal: 7),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.62),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Text(
+        '$text $suffix',
+        maxLines: 1,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 11,
+          height: 1.0,
+          fontWeight: FontWeight.w500,
+          fontFeatures: [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+  }
+}
+
+/// Restrained top-left LIVE pill (matte dark fill + coral dot, no neon pink).
+class LiveBadgePill extends StatelessWidget {
+  const LiveBadgePill({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 20,
+      padding: const EdgeInsets.symmetric(horizontal: 7),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.62),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: const Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: kLiveIndicatorCoral,
+              shape: BoxShape.circle,
+            ),
+            child: SizedBox(width: 5, height: 5),
+          ),
+          SizedBox(width: 5),
+          Text(
+            'LIVE',
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 10,
+              height: 1.0,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.5,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 class LiveRoomCard extends ConsumerStatefulWidget {
   const LiveRoomCard({super.key, required this.room, required this.onTap});
@@ -35,32 +119,45 @@ class LiveRoomCard extends ConsumerStatefulWidget {
   final LiveRoom room;
   final VoidCallback onTap;
 
+  static const double _cardPadding = kMediaCardHoverPadding;
+  static const double _surfaceInset = kMediaCardSurfaceInset;
+
+  /// Estimated total height for a card slot of [cardWidth] so grids avoid
+  /// clipping 2-line titles across narrow and wide viewports.
+  static double estimatedHeight(double cardWidth) {
+    final innerWidth = (cardWidth - _surfaceInset * 2).clamp(
+      0.0,
+      double.infinity,
+    );
+    final coverHeight = innerWidth * 9 / 16;
+    // 18px padding + 1px inside border + cover + 10px gap + fixed 2-line
+    // title block + meta row (56px) + one pixel of metric slack.
+    return _surfaceInset * 2 + coverHeight + 10 + 57;
+  }
+
   @override
   ConsumerState<LiveRoomCard> createState() => _LiveRoomCardState();
 }
 
 class _LiveRoomCardState extends ConsumerState<LiveRoomCard>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _livePulse;
+    with CoverHoverAccentMixin<LiveRoomCard> {
   bool _isHovered = false;
 
   @override
-  void initState() {
-    super.initState();
-    _livePulse = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1100),
-    )..repeat(reverse: true);
+  void didUpdateWidget(covariant LiveRoomCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.room.coverUrl != widget.room.coverUrl) {
+      syncCardHoverCover(widget.room.coverUrl);
+    }
   }
 
-  @override
-  void dispose() {
-    _livePulse.dispose();
-    super.dispose();
-  }
-
-  void _onEnter(PointerEvent _) {
-    setState(() => _isHovered = true);
+  void _onEnter(PointerEvent event) {
+    if (!acceptsCardHoverPointer(event)) return;
+    prepareCardHoverAccent(
+      widget.room.coverUrl,
+      fallbackColor: Theme.of(context).colorScheme.primary,
+    );
+    if (!_isHovered) setState(() => _isHovered = true);
     ref
         .read(ambientGlowProvider.notifier)
         .hover(
@@ -69,8 +166,8 @@ class _LiveRoomCardState extends ConsumerState<LiveRoomCard>
         );
   }
 
-  void _onExit(PointerEvent _) {
-    setState(() => _isHovered = false);
+  void _onExit(PointerEvent event) {
+    if (_isHovered) setState(() => _isHovered = false);
     ref.read(ambientGlowProvider.notifier).leave();
   }
 
@@ -78,7 +175,15 @@ class _LiveRoomCardState extends ConsumerState<LiveRoomCard>
   Widget build(BuildContext context) {
     final room = widget.room;
     final cs = Theme.of(context).colorScheme;
-    final dark = Theme.of(context).brightness == Brightness.dark;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final areaTag = room.areaName.isNotEmpty
+        ? room.areaName
+        : liveRoomParentName(room);
+    final hoverTokens = MediaCardHoverTokens.resolve(
+      cs: cs,
+      isDark: isDark,
+      accentColor: cardHoverAccent,
+    );
     return RepaintBoundary(
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
@@ -87,200 +192,48 @@ class _LiveRoomCardState extends ConsumerState<LiveRoomCard>
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOutCubic,
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              color: _isHovered
-                  ? cs.surfaceContainer
-                  : cs.surfaceContainer.withValues(alpha: 0),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                width: 1,
-                color: _isHovered
-                    ? cs.primary.withValues(alpha: 0.45)
-                    : dark
-                    ? Colors.white.withValues(alpha: 0.06)
-                    : cs.outlineVariant,
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: _isHovered ? 0.18 : 0),
-                  blurRadius: 24,
-                  offset: const Offset(0, 10),
-                  blurStyle: BlurStyle.outer,
-                ),
-              ],
-            ),
+          child: MediaCardSurface(
+            surfaceKey: const Key('live-card-hover-frame'),
+            padding: const EdgeInsets.all(LiveRoomCard._cardPadding),
+            decoration: hoverTokens.decoration(hovered: _isHovered),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 AspectRatio(
                   aspectRatio: 16 / 9,
                   child: ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(kMediaCardCoverRadius),
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        AnimatedScale(
-                          scale: _isHovered ? 1.03 : 1.0,
-                          duration: const Duration(milliseconds: 180),
-                          curve: Curves.easeOutCubic,
-                          alignment: Alignment.center,
-                          child: BiliNetworkImage(
-                            url: room.coverUrl,
-                            memCacheWidth: 420,
-                            fallback: ColoredBox(
-                              color: cs.surfaceContainerHigh,
-                            ),
-                          ),
+                        BiliNetworkImage(
+                          url: room.coverUrl,
+                          memCacheWidth: 320,
+                          fallback: ColoredBox(color: cs.surfaceContainerHigh),
                         ),
-                        IgnorePointer(
-                          child: Center(
-                            child: AnimatedOpacity(
-                              opacity: _isHovered ? 1 : 0,
-                              duration: const Duration(milliseconds: 180),
-                              curve: Curves.easeOutCubic,
-                              child: Container(
-                                key: const Key('live-play-badge'),
-                                width: 44,
-                                height: 44,
-                                decoration: BoxDecoration(
-                                  color: Colors.black.withValues(alpha: 0.62),
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: Colors.white.withValues(alpha: 0.22),
-                                  ),
-                                ),
-                                child: const Icon(
-                                  Icons.play_arrow_rounded,
-                                  color: Colors.white,
-                                  size: 26,
-                                ),
-                              ),
-                            ),
-                          ),
+                        CardCoverHoverOverlay(
+                          hovered: _isHovered,
+                          tokens: hoverTokens,
+                          scrimKey: const Key('live-card-hover-scrim'),
+                          opacityKey: const Key('live-card-play-opacity'),
+                          badgeKey: const Key('live-card-play-badge'),
                         ),
-                        Positioned(
+                        const Positioned(
                           left: 8,
                           top: 8,
-                          child: IgnorePointer(
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(5),
-                              child: Container(
-                                height: 22,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 7,
-                                ),
-                                color: Colors.black.withValues(alpha: 0.68),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    AnimatedBuilder(
-                                      animation: _livePulse,
-                                      builder: (context, _) {
-                                        final pulse = Curves.easeInOut
-                                            .transform(_livePulse.value);
-                                        return Transform.scale(
-                                          scale: 0.9 + pulse * 0.35,
-                                          child: Container(
-                                            width: 6,
-                                            height: 6,
-                                            decoration: BoxDecoration(
-                                              color: const Color(0xFFFF5C8A)
-                                                  .withValues(
-                                                    alpha: 0.65 + pulse * 0.35,
-                                                  ),
-                                              shape: BoxShape.circle,
-                                              boxShadow: [
-                                                BoxShadow(
-                                                  color: const Color(0xFFFF5C8A)
-                                                      .withValues(
-                                                        alpha: 0.55 * pulse,
-                                                      ),
-                                                  blurRadius: 6,
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        );
-                                      },
-                                    ),
-                                    const SizedBox(width: 5),
-                                    const Text(
-                                      'LIVE',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 9,
-                                        height: 1,
-                                        fontWeight: FontWeight.w500,
-                                        letterSpacing: 0.6,
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                          child: IgnorePointer(child: LiveBadgePill()),
+                        ),
+                        if (room.hasCardMetric)
+                          Positioned(
+                            right: 8,
+                            bottom: 8,
+                            child: IgnorePointer(
+                              child: LiveViewerPill(
+                                text: room.cardMetricText,
+                                suffix: room.cardMetricSuffix,
                               ),
                             ),
                           ),
-                        ),
-                        IgnorePointer(
-                          child: Align(
-                            alignment: Alignment.bottomCenter,
-                            child: Container(
-                              height: 32,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                              ),
-                              decoration: const BoxDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment.bottomCenter,
-                                  end: Alignment.topCenter,
-                                  colors: [
-                                    Color(0xE6000000),
-                                    Color(0x00000000),
-                                  ],
-                                ),
-                              ),
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.end,
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      liveRoomAreaText(room),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: Colors.white70,
-                                        fontSize: 10,
-                                        height: 1.5,
-                                      ),
-                                    ),
-                                  ),
-                                  if (room.hasOnline) ...[
-                                    const Icon(
-                                      Icons.visibility_outlined,
-                                      color: Colors.white70,
-                                      size: 12,
-                                    ),
-                                    const SizedBox(width: 3),
-                                    Text(
-                                      room.onlineText,
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 10.5,
-                                        height: 1.5,
-                                        fontFeatures: [
-                                          FontFeature.tabularFigures(),
-                                        ],
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
                       ],
                     ),
                   ),
@@ -290,8 +243,8 @@ class _LiveRoomCardState extends ConsumerState<LiveRoomCard>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Container(
-                      width: 32,
-                      height: 32,
+                      width: 34,
+                      height: 34,
                       decoration: BoxDecoration(
                         color: cs.surfaceContainerHigh,
                         shape: BoxShape.circle,
@@ -304,7 +257,7 @@ class _LiveRoomCardState extends ConsumerState<LiveRoomCard>
                                     ? '?'
                                     : room.ownerName.substring(0, 1),
                                 style: TextStyle(
-                                  fontSize: 11,
+                                  fontSize: 12,
                                   fontWeight: FontWeight.w500,
                                   color: cs.onSurfaceVariant,
                                 ),
@@ -312,9 +265,9 @@ class _LiveRoomCardState extends ConsumerState<LiveRoomCard>
                             )
                           : BiliNetworkImage(
                               url: room.ownerFace,
-                              width: 32,
-                              height: 32,
-                              memCacheWidth: 120,
+                              width: 34,
+                              height: 34,
+                              memCacheWidth: 48,
                               preset: BiliImagePreset.avatar,
                               fallbackText: room.ownerName,
                             ),
@@ -324,30 +277,82 @@ class _LiveRoomCardState extends ConsumerState<LiveRoomCard>
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          AnimatedDefaultTextStyle(
-                            duration: const Duration(milliseconds: 180),
-                            curve: Curves.easeOutCubic,
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              height: 1.45,
-                              fontWeight: FontWeight.w400,
-                              color: _isHovered ? cs.primary : cs.onSurface,
-                            ),
-                            child: Text(
-                              room.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                          SizedBox(
+                            height: 37,
+                            child: AnimatedDefaultTextStyle(
+                              key: const Key('live-card-title'),
+                              duration: kMediaCardTitleDuration,
+                              curve: kMediaCardHoverCurve,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                height: 1.35,
+                                fontWeight: FontWeight.w500,
+                                color: _isHovered
+                                    ? hoverTokens.titleHoverColor
+                                    : cs.onSurface,
+                              ),
+                              child: Text(
+                                room.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                           ),
                           const SizedBox(height: 3),
-                          Text(
-                            room.ownerName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: cs.onSurfaceVariant,
-                            ),
+                          Row(
+                            children: [
+                              Flexible(
+                                child: AnimatedDefaultTextStyle(
+                                  key: const Key('live-card-owner'),
+                                  duration: kMediaCardTitleDuration,
+                                  curve: kMediaCardHoverCurve,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    height: 1.25,
+                                    color: _isHovered
+                                        ? cs.onSurface
+                                        : cs.onSurfaceVariant,
+                                  ),
+                                  child: Text(
+                                    room.ownerName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
+                              if (areaTag.isNotEmpty) ...[
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  flex: 0,
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 76,
+                                    ),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: cs.surfaceContainerHighest,
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        areaTag,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          height: 1.15,
+                                          fontWeight: FontWeight.w500,
+                                          color: cs.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                         ],
                       ),

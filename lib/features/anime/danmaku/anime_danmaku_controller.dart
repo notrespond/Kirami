@@ -6,6 +6,7 @@ import '../../../core/player/danmaku_merger.dart';
 import '../../../models/app_settings.dart';
 import '../../../models/danmaku_comment.dart';
 import '../../../models/danmaku_filter.dart';
+import '../../../models/danmaku_style.dart';
 
 /// Drives the shared [DanmakuScreen] for third-party anime playback.
 ///
@@ -14,9 +15,9 @@ import '../../../models/danmaku_filter.dart';
 /// the index, and blocked comments are filtered before launch.
 class AnimeDanmakuController extends ChangeNotifier {
   static const _baseOption = DanmakuOption(
-    fontSize: 18,
+    fontSize: kDanmakuFontStandard,
     area: 1.0,
-    strokeWidth: 1.8,
+    strokeWidth: 2.0,
     fontWeight: 5,
     fontFamily: 'HarmonyOSSansSC',
     fontFamilyFallback: [
@@ -40,6 +41,7 @@ class AnimeDanmakuController extends ChangeNotifier {
   bool visible = true;
   bool playing = false;
   bool mergeDuplicates = true;
+  double rate = 1.0;
   String? providerLabel;
   Duration offset = Duration.zero;
   int _index = 0;
@@ -65,7 +67,9 @@ class AnimeDanmakuController extends ChangeNotifier {
       area: settings.danmakuArea,
       safeArea: settings.danmakuSafeArea,
       fontSize: settings.danmakuFontSize,
+      strokeWidth: danmakuStrokeWidthForFontSize(settings.danmakuFontSize),
       shadowBlurRadius: settings.danmakuPerformanceMode ? 0 : 2.2,
+      rate: rate,
     );
     if (previousMerge != mergeDuplicates ||
         _filterDiffers(previousFilter, filter)) {
@@ -90,7 +94,7 @@ class AnimeDanmakuController extends ChangeNotifier {
       _index = 0;
       return;
     }
-    _index = _lowerBound(_lastPosition - offset);
+    _index = _lowerBound(_lastPosition + offset);
   }
 
   bool _filterDiffers(DanmakuFilter a, DanmakuFilter b) {
@@ -191,6 +195,14 @@ class AnimeDanmakuController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setRate(double value) {
+    final next = value.clamp(0.5, 3.0).toDouble();
+    if ((rate - next).abs() < 0.001) return;
+    rate = next;
+    option = option.copyWith(rate: next);
+    _controller?.updateOption(option);
+  }
+
   void setPlaying(bool value) {
     if (playing == value) return;
     playing = value;
@@ -235,6 +247,7 @@ class AnimeDanmakuController extends ChangeNotifier {
     return DanmakuContentItem<DanmakuComment>(
       comment.text,
       color: comment.color,
+      protocolFontSize: comment.fontSize,
       count: entry.repeatCount > 1 ? entry.repeatCount : null,
       type: switch (comment.mode) {
         DanmakuCommentMode.top => DanmakuItemType.top,

@@ -546,12 +546,8 @@ class MessageService {
       for (final row in _asMapList(data['messages']))
         WhisperMessage.fromJson(row),
     ];
-    // Fetch returns newest-first; sort ascending by seqno/timestamp for chat UI.
-    messages.sort((a, b) {
-      final bySeq = a.msgSeqno.compareTo(b.msgSeqno);
-      if (bySeq != 0) return bySeq;
-      return a.timestamp.compareTo(b.timestamp);
-    });
+    // Fetch returns newest-first; sort ascending with the shared chat order.
+    messages.sort(compareWhisperMessages);
     final hasMore = _asInt(data['has_more']) == 1 || data['has_more'] == true;
     final minSeqno = _asInt(
       data['min_seqno'],
@@ -688,9 +684,13 @@ class MessageService {
 
     final data = body['data'];
     final dataMap = data is Map ? Map<String, dynamic>.from(data) : const {};
+    final msgKey = _asInt(dataMap['msg_key']);
+    final msgSeqno = _asInt(dataMap['msg_seqno']);
     return WhisperMessage(
-      msgKey: _asInt(dataMap['msg_key'], fallback: timestamp),
-      msgSeqno: _asInt(dataMap['msg_seqno'], fallback: timestamp),
+      msgKey: msgKey > 0 ? msgKey : timestamp,
+      // send_msg may omit msg_seqno or return 0; keep it unset so the message
+      // is ordered by timestamp until fetch_session_msgs supplies the sequence.
+      msgSeqno: msgSeqno > 0 ? msgSeqno : 0,
       senderUid: selfMid,
       receiverId: talkerId,
       msgType: 1,

@@ -8,8 +8,8 @@ import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
-const _primaryUrl = 'https://primary.example.com/kirami/sources.json';
-const _fallbackUrl = 'https://fallback.example.com/kirami/sources.json';
+const _primaryUrl = 'https://primary.example.com/pilipala/sources.json';
+const _fallbackUrl = 'https://fallback.example.com/pilipala/sources.json';
 const _etag = '"sources-v1"';
 
 String _payload(String id, String name) => jsonEncode({

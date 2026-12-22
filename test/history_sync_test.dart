@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,6 +9,7 @@ import 'package:bilipure/core/history/history_store.dart';
 import 'package:bilipure/core/network/cookie_service.dart';
 import 'package:bilipure/core/network/dio_client.dart';
 import 'package:bilipure/core/theme/app_theme.dart';
+import 'package:bilipure/core/widgets/pili_loader.dart';
 import 'package:bilipure/features/anime/metadata/pili_bili_pgc_adapter.dart';
 import 'package:bilipure/models/account.dart';
 import 'package:bilipure/models/history_entry.dart';
@@ -85,6 +87,7 @@ class _FakeHistorySyncService implements HistorySyncService {
   final List<Map<String, Object?>> cursorCalls = [];
   final List<Map<String, Object?>> heartbeats = [];
   CloudVideoProgress? videoProgress;
+  Completer<void>? fetchGate;
 
   @override
   Future<CloudHistoryPage> fetchCursor({
@@ -94,6 +97,10 @@ class _FakeHistorySyncService implements HistorySyncService {
     int ps = 30,
     CancelToken? cancelToken,
   }) async {
+    final gate = fetchGate;
+    if (gate != null && !gate.isCompleted) {
+      await gate.future;
+    }
     cursorCalls.add({
       'max': max,
       'viewAt': viewAt,
@@ -550,6 +557,85 @@ void main() {
       await tester.tap(find.byKey(const Key('history-clear')));
       await tester.pumpAndSettle();
       expect(find.textContaining('不会删除 B 站账号云端记录'), findsOneWidget);
+    });
+
+    testWidgets('HistoryPage sync button rotates Icons.sync_rounded counter-clockwise while syncing', (
+      tester,
+    ) async {
+      final gate = Completer<void>();
+      final syncService = _FakeHistorySyncService()
+        ..fetchGate = gate
+        ..pages = [
+          const CloudHistoryPage(
+            items: [],
+            cursor: CloudHistoryCursor(max: 0, viewAt: 0, business: '', ps: 0),
+            hasMore: false,
+          ),
+        ];
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            historyStoreProvider.overrideWithValue(_InMemoryHistoryStore()),
+            accountProvider.overrideWith(_SignedInAccount.new),
+            historySyncServiceProvider.overrideWith((_) async => syncService),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.build(Brightness.dark),
+            home: const Scaffold(body: HistoryPage()),
+          ),
+        ),
+      );
+
+      // Wait for HistoryPage's 120ms ready delay, cloud sync start, then advance ticker.
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pump(const Duration(milliseconds: 225));
+
+      final syncButton = find.byKey(const Key('history-sync'));
+      expect(syncButton, findsOneWidget);
+      final buttonWidget = tester.widget<IconButton>(syncButton);
+      expect(buttonWidget.onPressed, isNull);
+      expect(buttonWidget.tooltip, '正在同步云端历史');
+      expect(
+        find.descendant(
+          of: syncButton,
+          matching: find.byIcon(Icons.refresh_rounded),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: syncButton,
+          matching: find.byIcon(Icons.sync_rounded),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: syncButton, matching: find.byType(PiliLoader)),
+        findsNothing,
+      );
+
+      final rotation = tester.widget<RotationTransition>(
+        find.descendant(
+          of: syncButton,
+          matching: find.byType(RotationTransition),
+        ),
+      );
+      expect(rotation.turns.value, lessThan(0));
+
+      gate.complete();
+      await tester.pumpAndSettle();
+
+      final finishedWidget = tester.widget<IconButton>(syncButton);
+      expect(finishedWidget.onPressed, isNotNull);
+      expect(finishedWidget.tooltip, '同步云端历史');
+      final settledRotation = tester.widget<RotationTransition>(
+        find.descendant(
+          of: syncButton,
+          matching: find.byType(RotationTransition),
+        ),
+      );
+      expect(settledRotation.turns.value, 0);
     });
   });
 }

@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/player/active_player_registry.dart';
+import '../../core/player/playback_session_controller.dart';
 import '../../core/player/shader_service.dart';
 import '../../core/player/video_link.dart';
 import '../../core/router/kirami_page_transitions.dart';
@@ -14,7 +15,6 @@ import '../../models/app_settings.dart';
 import '../../providers/account_provider.dart';
 import '../../providers/app_providers.dart';
 import '../../providers/app_settings_provider.dart';
-import '../../providers/mini_pip_provider.dart';
 import '../../providers/player_providers.dart';
 import '../../providers/preview_playback_provider.dart';
 import '../../providers/profile_provider.dart';
@@ -122,6 +122,7 @@ class _CommandPaletteModalState extends ConsumerState<CommandPaletteModal> {
   }
 
   String? get _targetBvid =>
+      ref.read(playbackSessionProvider).videoSession?.video?.bvid ??
       ActivePlayerRegistry.session?.video?.bvid ??
       ActivePlayerRegistry.lastBvid ??
       ref.read(previewPlaybackProvider).bvid ??
@@ -133,7 +134,9 @@ class _CommandPaletteModalState extends ConsumerState<CommandPaletteModal> {
 
   Future<void> _setShader(UpscaleProfile profile) async {
     ref.read(appSettingsProvider.notifier).setShaderProfile(profile);
-    final session = ActivePlayerRegistry.session;
+    final session =
+        ref.read(playbackSessionProvider).videoSession ??
+        ActivePlayerRegistry.session;
     if (session != null) await session.setShaderProfile(profile);
     _close();
   }
@@ -160,18 +163,34 @@ class _CommandPaletteModalState extends ConsumerState<CommandPaletteModal> {
   }
 
   Future<void> _startPip() async {
-    final bvid = _targetBvid;
-    if (bvid == null) {
-      _showError('请先打开一个视频，再开启小窗画中画');
-      return;
-    }
-    final session = ActivePlayerRegistry.session;
-    final title = session?.video?.title ?? '小窗播放';
+    final playback = ref.read(playbackSessionProvider);
     try {
-      final service = await ref.read(playbackServiceProvider.future);
-      await ref.read(previewPlaybackProvider).open(service, bvid, pin: true);
+      if (await playback.triggerActivePagePip()) {
+        if (mounted) _close();
+        return;
+      }
+      if (playback.pipActive && playback.hasSession) {
+        if (mounted) _close();
+        return;
+      }
+      final bvid = _targetBvid;
+      if (bvid == null) {
+        _showError('请先打开一个视频，再开启小窗画中画');
+        return;
+      }
+      final session = ActivePlayerRegistry.session;
+      final title = session?.video?.title ?? '小窗播放';
+      final cover = session?.video?.pic ?? '';
+      final started = await playback.startStandaloneVideoPip(
+        bvid,
+        title: title,
+        coverUrl: cover,
+      );
       if (!mounted) return;
-      ref.read(miniPipProvider.notifier).open(bvid: bvid, title: title);
+      if (!started) {
+        _showError('无法开启小窗');
+        return;
+      }
       final router = GoRouter.of(context);
       _close();
       router.go('/');

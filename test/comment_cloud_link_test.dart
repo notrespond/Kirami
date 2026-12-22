@@ -814,21 +814,9 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final commentRich = tester.widget<RichText>(
-          find.descendant(
-            of: find.byType(CommentMessage),
-            matching: find.byType(RichText),
-          ),
-        );
-        TapGestureRecognizer? commentRecognizer;
-        commentRich.text.visitChildren((inlineSpan) {
-          if (inlineSpan is TextSpan && inlineSpan.recognizer != null) {
-            commentRecognizer = inlineSpan.recognizer as TapGestureRecognizer?;
-          }
-          return true;
-        });
-        expect(commentRecognizer, isNotNull);
-        commentRecognizer!.onTap?.call();
+        expect(find.byType(BiliJumpUrlSpanBox), findsOneWidget);
+        await tester.tap(find.byType(BiliJumpUrlSpanBox));
+        await tester.pump();
         expect(commentOpened, ['https://www.bilibili.com/video/BV1GJ411x7h7']);
 
         final store = _MemorySettingsStore();
@@ -944,7 +932,7 @@ void main() {
                     ),
                     child: CommentMessage(
                       message: index == 0
-                          ? '请看 https://www.bilibili.com/video/BV1GJ411x7h7'
+                          ? '请看 https://example.com/article'
                           : '普通占位评论 #$index',
                       emotes: const [],
                     ),
@@ -1053,9 +1041,7 @@ void main() {
           find.byKey(const Key('external-link-popconfirm')),
           findsNothing,
         );
-        expect(openedUris, [
-          Uri.parse('https://www.bilibili.com/video/BV1GJ411x7h7'),
-        ]);
+        expect(openedUris, [Uri.parse('https://example.com/article')]);
         expect(tester.takeException(), isNull);
       },
     );

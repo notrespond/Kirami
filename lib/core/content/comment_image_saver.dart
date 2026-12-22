@@ -1,11 +1,11 @@
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:file_selector/file_selector.dart';
 import 'package:path/path.dart' as p;
 
 import '../../ui/widgets/bili_network_image.dart';
 import '../constants/api_constants.dart';
+import '../platform/native_file_dialogs.dart';
 import '../storage/image_cache.dart';
 
 typedef ImageBytesLoader = Future<Uint8List> Function(String normalizedUrl);
@@ -48,29 +48,26 @@ Future<String?> saveCommentImage(
 }
 
 Future<Uint8List> _defaultLoadBytes(String url) async {
-  final file = await biliImageCacheManager.getSingleFile(
-    url,
-    headers: ApiConstants.imageHeaders,
-  );
+  final file = await biliImageCacheManager
+      .getSingleFile(url, headers: ApiConstants.imageHeaders)
+      .timeout(const Duration(seconds: 15));
   return file.readAsBytes();
 }
 
-Future<String?> _defaultPickSavePath(String suggestedName, String ext) async {
-  final location = await getSaveLocation(
+Future<String?> _defaultPickSavePath(String suggestedName, String ext) {
+  final extensions = <String>[
+    ext,
+    for (final candidate in const ['jpg', 'jpeg', 'png', 'webp', 'gif'])
+      if (candidate != ext) candidate,
+  ];
+  return pickSaveFilePath(
+    title: '保存图片',
     suggestedName: suggestedName,
-    confirmButtonText: '保存图片',
-    acceptedTypeGroups: [
-      XTypeGroup(
-        label: '图片文件',
-        extensions: [
-          ext,
-          for (final candidate in const ['jpg', 'jpeg', 'png', 'webp', 'gif'])
-            if (candidate != ext) candidate,
-        ],
-      ),
-    ],
+    confirmButtonText: '保存',
+    defaultExtension: ext,
+    filterLabel: '图片文件',
+    extensions: extensions,
   );
-  return location?.path;
 }
 
 Future<void> _defaultWriteFile(String path, Uint8List bytes) async {

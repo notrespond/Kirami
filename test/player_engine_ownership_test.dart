@@ -1,9 +1,13 @@
+import 'dart:async';
 import 'dart:ui' show Color;
 
 import 'package:bilipure/core/content/bili_content_service.dart';
+import 'package:bilipure/core/network/cookie_service.dart';
+import 'package:bilipure/core/network/dio_client.dart';
 import 'package:bilipure/core/player/bili_playback_service.dart';
 import 'package:bilipure/core/player/player_engine.dart';
 import 'package:bilipure/core/player/player_session.dart';
+import 'package:cookie_jar/cookie_jar.dart';
 import 'package:bilipure/features/anime/danmaku/anime_danmaku_controller.dart';
 import 'package:bilipure/features/anime/engine/anime_http_client.dart';
 import 'package:bilipure/features/anime/state/anime_playback_session.dart';
@@ -15,6 +19,7 @@ import 'package:bilipure/models/video_summary.dart';
 import 'package:bilipure/providers/content_providers.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_kit/media_kit.dart';
 
 class _StubContentService implements ContentService {
   int relatedCalls = 0;
@@ -31,11 +36,95 @@ class _StubContentService implements ContentService {
 
 class _StubPlaybackService implements BiliPlaybackService {
   @override
+  final BiliDioClient client = BiliDioClient(
+    cookies: CookieService(CookieJar()),
+  );
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeEnginePlayer implements Player {
+  _FakeEnginePlayer({this.disposeGate});
+
+  final Completer<void>? disposeGate;
+  int setVolumeCalls = 0;
+  int stopCalls = 0;
+  int disposeCalls = 0;
+
+  @override
+  PlatformPlayer? get platform => null;
+
+  @override
+  Future<void> setVolume(double volume) async {
+    setVolumeCalls++;
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCalls++;
+  }
+
+  @override
+  Future<void> dispose() async {
+    disposeCalls++;
+    if (disposeGate != null) {
+      await disposeGate!.future;
+    }
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _RecordingNativePlayer implements NativePlayer {
+  final List<List<String>> commands = [];
+
+  @override
+  Future<void> command(
+    List<String> args, {
+    bool waitForInitialization = true,
+  }) async {
+    commands.add(List<String>.of(args));
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _RecordingEnginePlayer implements Player {
+  final _RecordingNativePlayer native = _RecordingNativePlayer();
+  int setVolumeCalls = 0;
+  int stopCalls = 0;
+  int disposeCalls = 0;
+
+  @override
+  PlatformPlayer? get platform => native;
+
+  @override
+  Future<void> setVolume(double volume) async {
+    setVolumeCalls++;
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCalls++;
+  }
+
+  @override
+  Future<void> dispose() async {
+    disposeCalls++;
+  }
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 void main() {
   tearDown(() async {
+    PlayerEngine.shaderIdleReleaseDelayOverrideForTesting = null;
+    PlayerEngine.defaultIdleReleaseDelayOverrideForTesting = null;
+    PlayerEngine.onDisposeForTesting = null;
     await PlayerEngine.release();
   });
 
@@ -236,6 +325,132 @@ void main() {
       );
       expect(session.position, const Duration(seconds: 10));
       session.dispose();
+    });
+
+    test(
+      'stopAndRelease issues mute, stop and clearShader exactly once',
+      () async {
+        final owner = Object();
+        final player = _RecordingEnginePlayer();
+        PlayerEngine.setPlayerForTesting(player);
+        PlayerEngine.setOwnerForTesting(owner, hasLoadedStream: true);
+        PlayerEngine.shaderChainActive = true;
+
+        await PlayerEngine.stopAndRelease(owner);
+
+        expect(player.setVolumeCalls, 1);
+        expect(player.stopCalls, 1);
+        expect(player.disposeCalls, 1);
+        final clearGlsl = player.native.commands
+            .where(
+              (command) =>
+                  command.length == 4 &&
+                  command[0] == 'change-list' &&
+                  command[1] == 'glsl-shaders' &&
+                  command[2] == 'clr',
+            )
+            .length;
+        final clearVf = player.native.commands
+            .where(
+              (command) =>
+                  command.length == 3 &&
+                  command[0] == 'set' &&
+                  command[1] == 'vf',
+            )
+            .length;
+        expect(clearGlsl, 1);
+        expect(clearVf, 1);
+        expect(PlayerEngine.hasPlayer, isFalse);
+        expect(PlayerEngine.hasOwner, isFalse);
+        expect(PlayerEngine.hasPendingIdleRelease, isFalse);
+      },
+    );
+
+    test('suspend uses short idle delay after shaders and releases player', () async {
+      final owner = Object();
+      final player = _FakeEnginePlayer();
+      PlayerEngine.shaderIdleReleaseDelayOverrideForTesting =
+          const Duration(milliseconds: 25);
+      PlayerEngine.defaultIdleReleaseDelayOverrideForTesting =
+          const Duration(milliseconds: 250);
+      PlayerEngine.setPlayerForTesting(player);
+      PlayerEngine.setOwnerForTesting(owner, hasLoadedStream: true);
+      PlayerEngine.shaderChainActive = true;
+
+      await PlayerEngine.suspend(owner);
+      expect(player.setVolumeCalls, 1);
+      expect(player.stopCalls, 1);
+      expect(PlayerEngine.shaderChainActive, isFalse);
+      expect(PlayerEngine.hasPendingIdleRelease, isTrue);
+      expect(PlayerEngine.hasPlayer, isTrue);
+
+      await Future<void>.delayed(const Duration(milliseconds: 70));
+      expect(PlayerEngine.hasPendingIdleRelease, isFalse);
+      expect(PlayerEngine.hasPlayer, isFalse);
+      expect(player.disposeCalls, 1);
+    });
+
+    test('suspend uses default idle delay without shaders and release resets latch', () async {
+      final owner = Object();
+      final firstPlayer = _FakeEnginePlayer();
+      PlayerEngine.shaderIdleReleaseDelayOverrideForTesting =
+          const Duration(milliseconds: 25);
+      PlayerEngine.defaultIdleReleaseDelayOverrideForTesting =
+          const Duration(milliseconds: 120);
+      PlayerEngine.setPlayerForTesting(firstPlayer);
+      PlayerEngine.shaderChainActive = true;
+      await PlayerEngine.release();
+
+      final secondPlayer = _FakeEnginePlayer();
+      PlayerEngine.setPlayerForTesting(secondPlayer);
+      PlayerEngine.setOwnerForTesting(owner, hasLoadedStream: true);
+      await PlayerEngine.suspend(owner);
+      expect(PlayerEngine.hasPendingIdleRelease, isTrue);
+
+      await Future<void>.delayed(const Duration(milliseconds: 55));
+      expect(PlayerEngine.hasPlayer, isTrue);
+      expect(secondPlayer.disposeCalls, 0);
+
+      await Future<void>.delayed(const Duration(milliseconds: 110));
+      expect(PlayerEngine.hasPlayer, isFalse);
+      expect(secondPlayer.disposeCalls, 1);
+    });
+
+    test('releaseIfIdle respects active owner, cancels timer, and serializes pending dispose', () async {
+      final owner = Object();
+      final gate = Completer<void>();
+      final player = _FakeEnginePlayer(disposeGate: gate);
+      PlayerEngine.defaultIdleReleaseDelayOverrideForTesting =
+          const Duration(milliseconds: 80);
+      PlayerEngine.setPlayerForTesting(player);
+      PlayerEngine.setOwnerForTesting(owner, hasLoadedStream: true);
+
+      // Active owner blocks idle release.
+      expect(await PlayerEngine.releaseIfIdle(), isFalse);
+      expect(PlayerEngine.hasPlayer, isTrue);
+
+      await PlayerEngine.suspend(owner);
+      expect(PlayerEngine.hasPendingIdleRelease, isTrue);
+
+      // Start an idle release that stays blocked inside player.dispose().
+      final firstRelease = PlayerEngine.releaseIfIdle();
+      expect(PlayerEngine.hasPendingIdleRelease, isFalse);
+      expect(PlayerEngine.hasPlayer, isFalse);
+      expect(player.disposeCalls, 1);
+
+      // Concurrent releaseIfIdle waits for the in-flight dispose and returns false.
+      var secondDone = false;
+      final secondRelease = PlayerEngine.releaseIfIdle().then((result) {
+        secondDone = true;
+        return result;
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(secondDone, isFalse);
+
+      gate.complete();
+      expect(await firstRelease, isTrue);
+      expect(await secondRelease, isFalse);
+      expect(player.disposeCalls, 1);
     });
   });
 }

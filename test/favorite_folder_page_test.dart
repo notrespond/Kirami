@@ -192,6 +192,16 @@ class _FakeService implements ProfileService {
   }) => throw UnimplementedError();
 
   @override
+  Future<ProfileRelationPage> followingsSearch({
+    required int vmid,
+    required String name,
+    int page = 1,
+    int pageSize = 30,
+    String orderType = '',
+    CancelToken? cancelToken,
+  }) => throw UnimplementedError();
+
+  @override
   Future<ProfileRelationPage> fans({
     required int vmid,
     int page = 1,
@@ -205,9 +215,22 @@ class _FakeService implements ProfileService {
   }) => throw UnimplementedError();
 
   @override
+  Future<void> updateRelationTags({
+    required int mid,
+    required List<int> tagIds,
+    CancelToken? cancelToken,
+  }) => throw UnimplementedError();
+
+  @override
   Future<void> modifyRelation({
     required int mid,
     required int act,
+    CancelToken? cancelToken,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<void> followBangumi(
+    int seasonId, {
     CancelToken? cancelToken,
   }) => throw UnimplementedError();
 

@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:bilipure/core/platform/native_file_dialogs.dart';
 import 'package:bilipure/core/widgets/pili_loader.dart';
 import 'package:bilipure/core/widgets/pili_text_context_menu.dart';
 import 'package:bilipure/core/widgets/pili_toast.dart';
-import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -27,7 +27,8 @@ class _DownloadManagerDialog extends ConsumerWidget {
     WidgetRef ref,
     String currentDirectory,
   ) async {
-    final selected = await getDirectoryPath(
+    final selected = await pickDirectoryPath(
+      title: '选择下载目录',
       initialDirectory: currentDirectory.isEmpty ? null : currentDirectory,
       confirmButtonText: '选择下载目录',
     );

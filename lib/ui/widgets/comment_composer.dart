@@ -28,8 +28,9 @@ class YouTubeCommentComposer extends ConsumerStatefulWidget {
     this.fieldKey,
     this.onInsertTimecode,
     this.onCancel,
-    required this.onSubmit,
-  });
+    this.onSubmit,
+    this.onSubmitWithEmotes,
+  }) : assert(onSubmit != null || onSubmitWithEmotes != null);
 
   final String avatarUrl;
   final String avatarFallback;
@@ -41,7 +42,9 @@ class YouTubeCommentComposer extends ConsumerStatefulWidget {
   final Key? fieldKey;
   final String Function()? onInsertTimecode;
   final VoidCallback? onCancel;
-  final Future<void> Function(String text) onSubmit;
+  final Future<void> Function(String text)? onSubmit;
+  final Future<void> Function(String text, List<CommentEmote> emotes)?
+  onSubmitWithEmotes;
 
   @override
   ConsumerState<YouTubeCommentComposer> createState() =>
@@ -64,13 +67,15 @@ class CommentEmoteTextEditingController extends TextEditingController {
 
   bool get hasEmotes => _activeEmotes.isNotEmpty;
 
+  List<CommentEmote> get activeEmotes => List.unmodifiable(_activeEmotes);
+
   String get rawCommentText => encodeRange(0, value.text.length);
 
   void updateEmoteCatalog(List<CommentEmotePackage> packages) {
     final next = <String, CommentEmote>{};
     for (final pkg in packages) {
       for (final emote in pkg.emotes) {
-        if (emote.key.isNotEmpty && emote.url.isNotEmpty) {
+        if (emote.key.isNotEmpty && emote.isImage) {
           next.putIfAbsent(emote.key, () => emote);
         }
       }
@@ -96,7 +101,7 @@ class CommentEmoteTextEditingController extends TextEditingController {
 
   void insertEmote(CommentEmote emote) {
     if (emote.key.isEmpty) return;
-    if (emote.url.isEmpty) {
+    if (!emote.isImage) {
       insertPlainText(emote.key);
       return;
     }
@@ -587,7 +592,12 @@ class YouTubeCommentComposerState
     _closeEmotePicker();
     setState(() => _sending = true);
     try {
-      await widget.onSubmit(text);
+      final richSubmit = widget.onSubmitWithEmotes;
+      if (richSubmit != null) {
+        await richSubmit(text, List<CommentEmote>.of(_controller.activeEmotes));
+      } else {
+        await widget.onSubmit!(text);
+      }
       if (!mounted) return;
       _controller.clear();
       _focusNode.unfocus();
@@ -920,8 +930,11 @@ Future<void> showMobileReplySheet(
   required String avatarUrl,
   required String replyToName,
   String Function()? onInsertTimecode,
-  required Future<void> Function(String text) onSubmit,
+  Future<void> Function(String text)? onSubmit,
+  Future<void> Function(String text, List<CommentEmote> emotes)?
+  onSubmitWithEmotes,
 }) async {
+  assert(onSubmit != null || onSubmitWithEmotes != null);
   await showModalBottomSheet<void>(
     context: context,
     useRootNavigator: true,
@@ -945,12 +958,22 @@ Future<void> showMobileReplySheet(
             alwaysShowActions: true,
             onInsertTimecode: onInsertTimecode,
             onCancel: () => Navigator.of(sheetContext).pop(),
-            onSubmit: (text) async {
-              await onSubmit(text);
-              if (sheetContext.mounted) {
-                Navigator.of(sheetContext).pop();
-              }
-            },
+            onSubmit: onSubmit == null
+                ? null
+                : (text) async {
+                    await onSubmit(text);
+                    if (sheetContext.mounted) {
+                      Navigator.of(sheetContext).pop();
+                    }
+                  },
+            onSubmitWithEmotes: onSubmitWithEmotes == null
+                ? null
+                : (text, emotes) async {
+                    await onSubmitWithEmotes(text, emotes);
+                    if (sheetContext.mounted) {
+                      Navigator.of(sheetContext).pop();
+                    }
+                  },
           ),
         ),
       );
@@ -1295,7 +1318,7 @@ class _EmotePickerOverlayState extends ConsumerState<_EmotePickerOverlay> {
                                       : Colors.transparent,
                                   borderRadius: BorderRadius.circular(14),
                                 ),
-                                child: pkg.url.isNotEmpty
+                                child: pkg.hasImageLogo
                                     ? BiliNetworkImage(
                                         url: pkg.url,
                                         width: 20,
@@ -1348,12 +1371,28 @@ class _EmotePickerOverlayState extends ConsumerState<_EmotePickerOverlay> {
                                         .withValues(alpha: 0.45),
                                     borderRadius: BorderRadius.circular(8),
                                   ),
-                                  child: BiliNetworkImage(
-                                    url: emote.url,
-                                    memCacheWidth: 96,
-                                    preset: BiliImagePreset.original,
-                                    fit: BoxFit.contain,
-                                  ),
+                                  child: emote.isImage
+                                      ? BiliNetworkImage(
+                                          url: emote.url,
+                                          width: double.infinity,
+                                          height: double.infinity,
+                                          memCacheWidth: 96,
+                                          preset: BiliImagePreset.original,
+                                          fit: BoxFit.contain,
+                                        )
+                                      : Center(
+                                          child: FittedBox(
+                                            fit: BoxFit.scaleDown,
+                                            child: Text(
+                                              emote.key,
+                                              maxLines: 1,
+                                              style: TextStyle(
+                                                fontSize: 12,
+                                                color: cs.onSurface,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
                                 ),
                               ),
                             ),

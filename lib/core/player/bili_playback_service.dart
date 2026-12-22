@@ -4,12 +4,15 @@ import 'dart:typed_data';
 import 'dart:ui' show Color;
 
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show debugPrint, debugPrintStack;
+import 'package:flutter/foundation.dart'
+    show debugPrint, debugPrintStack, kReleaseMode;
 
+import '../../models/bili_subtitle.dart';
 import '../../models/danmaku_comment.dart';
 import '../../models/danmaku_shot.dart';
 import '../../models/interactive_video.dart';
 import '../../models/playback_stream.dart';
+import '../../models/player_v2_meta.dart';
 import '../../models/video_detail.dart';
 import '../constants/api_constants.dart';
 import '../../utils/first_frame_profiler.dart';
@@ -74,6 +77,7 @@ class BiliPlaybackService {
         'fnval': 4048,
         'fnver': 0,
         'fourk': 1,
+        'voice_balance': 1,
       },
       wbi: true,
       cancelToken: cancelToken,
@@ -90,7 +94,9 @@ class BiliPlaybackService {
     return info;
   }
 
-  Future<InteractivePlayerMeta> fetchPlayerInteractionMeta(
+  /// Fetches `/x/player/wbi/v2` once to obtain interaction metadata, CC/AI
+  /// subtitles, and smart anti-blocking danmaku mask metadata together.
+  Future<PlayerV2Meta> fetchPlayerV2Meta(
     String bvid, {
     required int cid,
     int aid = 0,
@@ -106,7 +112,47 @@ class BiliPlaybackService {
       wbi: true,
       cancelToken: cancelToken,
     );
-    return InteractivePlayerMeta.fromJson(data);
+    return PlayerV2Meta.fromJson(data);
+  }
+
+  Future<InteractivePlayerMeta> fetchPlayerInteractionMeta(
+    String bvid, {
+    required int cid,
+    int aid = 0,
+    CancelToken? cancelToken,
+  }) async {
+    final meta = await fetchPlayerV2Meta(
+      bvid,
+      cid: cid,
+      aid: aid,
+      cancelToken: cancelToken,
+    );
+    return meta.interaction ?? const InteractivePlayerMeta(graphVersion: 0);
+  }
+
+  /// Downloads and parses a Bilibili BCC subtitle JSON payload off the UI thread.
+  Future<List<BiliSubtitleCue>> fetchSubtitleCues(
+    String rawUrl, {
+    CancelToken? cancelToken,
+  }) async {
+    final url = normalizeBiliHttpsUrl(rawUrl);
+    if (url.isEmpty) return const [];
+    final response = await client.dio.get<String>(
+      url,
+      options: Options(
+        responseType: ResponseType.plain,
+        headers: ApiConstants.headers,
+        validateStatus: (status) => status == 200,
+      ),
+      cancelToken: cancelToken,
+    );
+    final body = response.data;
+    if (body == null || body.trim().isEmpty) return const [];
+    return Isolate.run(() {
+      final decoded = jsonDecode(body);
+      if (decoded is! Map<String, dynamic>) return const <BiliSubtitleCue>[];
+      return BiliSubtitleCue.parseBccJson(decoded);
+    });
   }
 
   Future<InteractiveEdgeInfo> fetchSteinEdgeInfo({
@@ -152,10 +198,12 @@ class BiliPlaybackService {
       if (comments.isEmpty) {
         throw const FormatException('分段弹幕返回空数据');
       }
-      debugPrint(
-        '[danmaku] protobuf ok cid=$cid aid=$aid '
-        'segments=${_segmentCount(duration)} count=${comments.length}',
-      );
+      if (!kReleaseMode) {
+        debugPrint(
+          '[danmaku] protobuf ok cid=$cid aid=$aid '
+          'segments=${_segmentCount(duration)} count=${comments.length}',
+        );
+      }
       return comments;
     } catch (error, stack) {
       if (cancelToken?.isCancelled ?? false) {
@@ -171,7 +219,11 @@ class BiliPlaybackService {
         bvid: bvid,
         cancelToken: cancelToken,
       );
-      debugPrint('[danmaku] xml fallback ok cid=$cid count=${comments.length}');
+      if (!kReleaseMode) {
+        debugPrint(
+          '[danmaku] xml fallback ok cid=$cid count=${comments.length}',
+        );
+      }
       return comments;
     } catch (error, stack) {
       if (cancelToken?.isCancelled ?? false) {
@@ -287,10 +339,12 @@ class BiliPlaybackService {
       throw const FormatException('分段弹幕返回了非预期的 JSON');
     }
     final comments = await Isolate.run(() => parseDanmakuSegments(bytes));
-    debugPrint(
-      '[danmaku] segment=$segmentIndex cid=$cid bytes=${bytes.length} '
-      'count=${comments.length}',
-    );
+    if (!kReleaseMode) {
+      debugPrint(
+        '[danmaku] segment=$segmentIndex cid=$cid bytes=${bytes.length} '
+        'count=${comments.length}',
+      );
+    }
     return comments;
   }
 

@@ -1,10 +1,11 @@
 /// Bangumi cover URL normalizer and lossless `/r/<width>/` resizer.
 ///
 /// The raw URLs returned by Bangumi use `lain.bgm.tv` and may point at the
-/// small `c/m/s/g` cover variants. When served through a configurable reverse
-/// proxy, the source scheme is normalized to HTTPS *before* the host is replaced;
-/// the final request keeps the proxy base's own scheme so plain-HTTP proxies do
-/// not fail TLS verification.
+/// small `c/m/s/g` cover variants. The app serves them through a configurable
+/// reverse proxy (currently an IP + HTTP mirror), so the source scheme is
+/// normalized to HTTPS *before* the host is replaced; the final request keeps
+/// the proxy base's own scheme. Forcing HTTPS on the IP mirror would fail the
+/// certificate check.
 abstract final class BangumiImageHelper {
   static const defaultImageBaseUrl = 'https://lain.bgm.tv';
 
@@ -48,7 +49,7 @@ abstract final class BangumiImageHelper {
     }
 
     // Upgrade the original lain.bgm.tv source before replacing it. The
-    // configured proxy base keeps its own scheme.
+    // configured proxy base keeps its own scheme (IP + HTTP on this build).
     var normalized = uri;
     if (isLain && uri.scheme == 'http') {
       normalized = uri.replace(scheme: 'https');

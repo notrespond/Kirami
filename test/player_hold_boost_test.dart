@@ -62,6 +62,49 @@ void main() {
     );
   });
 
+  testWidgets('custom keyMatcher supports rebound hold-boost keys', (
+    tester,
+  ) async {
+    var rate = 1.0;
+    var shortSeeks = 0;
+    final controller = PlayerHoldBoostController(
+      readRate: () => rate,
+      applyRate: (next) => rate = next,
+      onShortSeek: () => shortSeeks++,
+      canBoost: () => true,
+      keyMatcher: (key) => key == LogicalKeyboardKey.keyL,
+    );
+    addTearDown(controller.dispose);
+
+    expect(
+      controller.handleKeyEvent(
+        _keyDown(LogicalKeyboardKey.arrowRight, PhysicalKeyboardKey.arrowRight),
+        inputFocused: false,
+      ),
+      isFalse,
+    );
+    expect(
+      controller.handleKeyEvent(
+        _keyDown(LogicalKeyboardKey.keyL, PhysicalKeyboardKey.keyL),
+        inputFocused: false,
+      ),
+      isTrue,
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(controller.isBoosting, isTrue);
+    expect(rate, 2.0);
+    expect(
+      controller.handleKeyEvent(
+        _keyUp(LogicalKeyboardKey.keyL, PhysicalKeyboardKey.keyL),
+        inputFocused: false,
+      ),
+      isTrue,
+    );
+    expect(controller.isBoosting, isFalse);
+    expect(rate, 1.0);
+    expect(shortSeeks, 0);
+  });
+
   testWidgets('short press seeks +5s once for arrowRight and numpad6', (
     tester,
   ) async {

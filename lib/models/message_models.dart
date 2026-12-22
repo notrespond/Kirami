@@ -411,6 +411,10 @@ class WhisperMessage {
     this.bvid,
     this.isRecalled = false,
     this.isPending = false,
+    this.isLocalPending = false,
+    this.clientMsgId = '',
+    this.localCreatedAt,
+    this.localOrder = 0,
   });
 
   final int msgKey;
@@ -429,6 +433,54 @@ class WhisperMessage {
   final String? bvid;
   final bool isRecalled;
   final bool isPending;
+  final bool isLocalPending;
+  final String clientMsgId;
+  final DateTime? localCreatedAt;
+  final int localOrder;
+
+  WhisperMessage copyWith({
+    int? msgKey,
+    int? msgSeqno,
+    int? senderUid,
+    int? receiverId,
+    int? msgType,
+    DateTime? timestamp,
+    String? displayText,
+    int? msgStatus,
+    String? imageUrl,
+    String? shareTitle,
+    String? shareBody,
+    String? shareAuthor,
+    String? shareUri,
+    String? bvid,
+    bool? isRecalled,
+    bool? isPending,
+    bool? isLocalPending,
+    String? clientMsgId,
+    DateTime? localCreatedAt,
+    int? localOrder,
+  }) => WhisperMessage(
+    msgKey: msgKey ?? this.msgKey,
+    msgSeqno: msgSeqno ?? this.msgSeqno,
+    senderUid: senderUid ?? this.senderUid,
+    receiverId: receiverId ?? this.receiverId,
+    msgType: msgType ?? this.msgType,
+    timestamp: timestamp ?? this.timestamp,
+    displayText: displayText ?? this.displayText,
+    msgStatus: msgStatus ?? this.msgStatus,
+    imageUrl: imageUrl ?? this.imageUrl,
+    shareTitle: shareTitle ?? this.shareTitle,
+    shareBody: shareBody ?? this.shareBody,
+    shareAuthor: shareAuthor ?? this.shareAuthor,
+    shareUri: shareUri ?? this.shareUri,
+    bvid: bvid ?? this.bvid,
+    isRecalled: isRecalled ?? this.isRecalled,
+    isPending: isPending ?? this.isPending,
+    isLocalPending: isLocalPending ?? this.isLocalPending,
+    clientMsgId: clientMsgId ?? this.clientMsgId,
+    localCreatedAt: localCreatedAt ?? this.localCreatedAt,
+    localOrder: localOrder ?? this.localOrder,
+  );
 
   WhisperMessage asRecalled() => WhisperMessage(
     msgKey: msgKey,
@@ -440,6 +492,11 @@ class WhisperMessage {
     displayText: '[该消息已撤回]',
     msgStatus: 1,
     isRecalled: true,
+    isPending: isPending,
+    isLocalPending: isLocalPending,
+    clientMsgId: clientMsgId,
+    localCreatedAt: localCreatedAt,
+    localOrder: localOrder,
   );
 
   factory WhisperMessage.fromJson(Map<String, dynamic> json) {
@@ -466,6 +523,49 @@ class WhisperMessage {
       isRecalled: msgType == 5 || status == 1,
     );
   }
+}
+
+bool isLocalPendingWhisper(WhisperMessage message) =>
+    message.isLocalPending || message.isPending;
+
+/// Canonical old -> new order shared by the API layer, chat merges and the
+/// reversed ListView (which maps the tail of the list to the bottom).
+int compareWhisperMessages(WhisperMessage a, WhisperMessage b) {
+  final aPending = isLocalPendingWhisper(a);
+  final bPending = isLocalPendingWhisper(b);
+  if (aPending != bPending) return aPending ? 1 : -1;
+
+  if (aPending && bPending) {
+    if (a.localOrder > 0 && b.localOrder > 0) {
+      final byOrder = a.localOrder.compareTo(b.localOrder);
+      if (byOrder != 0) return byOrder;
+    }
+    final aCreated = a.localCreatedAt;
+    final bCreated = b.localCreatedAt;
+    if (aCreated != null && bCreated != null) {
+      final byCreated = aCreated.compareTo(bCreated);
+      if (byCreated != 0) return byCreated;
+    }
+    final byTimestamp = a.timestamp.compareTo(b.timestamp);
+    if (byTimestamp != 0) return byTimestamp;
+    final byClient = a.clientMsgId.compareTo(b.clientMsgId);
+    if (byClient != 0) return byClient;
+    return 0;
+  }
+
+  if (a.msgSeqno > 0 && b.msgSeqno > 0) {
+    final bySeq = a.msgSeqno.compareTo(b.msgSeqno);
+    if (bySeq != 0) return bySeq;
+  }
+  final byTimestamp = a.timestamp.compareTo(b.timestamp);
+  if (byTimestamp != 0) return byTimestamp;
+  final byKey = a.msgKey.compareTo(b.msgKey);
+  if (byKey != 0) return byKey;
+  final byClient = a.clientMsgId.compareTo(b.clientMsgId);
+  if (byClient != 0) return byClient;
+  final bySender = a.senderUid.compareTo(b.senderUid);
+  if (bySender != 0) return bySender;
+  return a.displayText.compareTo(b.displayText);
 }
 
 class WhisperSession {

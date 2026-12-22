@@ -4,6 +4,7 @@ import 'package:bilipure/models/video_detail.dart';
 import 'package:bilipure/providers/account_provider.dart';
 import 'package:bilipure/providers/content_providers.dart';
 import 'package:bilipure/providers/player_providers.dart';
+import 'package:bilipure/ui/widgets/bili_video_card.dart';
 import 'package:bilipure/ui/widgets/video_detail_actions.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -139,7 +140,7 @@ class _FakeVideoActionService implements VideoActionService {
   }
 }
 
-VideoDetail _video({int ownerMid = 55}) => VideoDetail(
+VideoDetail _video({int ownerMid = 55, String ownerName = 'UP 主'}) => VideoDetail(
   aid: 123,
   bvid: 'BV1GJ411x7h7',
   title: '互动测试视频',
@@ -147,7 +148,7 @@ VideoDetail _video({int ownerMid = 55}) => VideoDetail(
   cid: 100,
   duration: const Duration(minutes: 10),
   pic: '',
-  ownerName: 'UP 主',
+  ownerName: ownerName,
   ownerFace: '',
   description: '测试简介',
   viewCount: 10000,
@@ -165,6 +166,7 @@ Future<void> _pump(
   _FakeVideoActionService service, {
   required bool loggedIn,
   double width = 1000,
+  String ownerName = 'UP 主',
 }) async {
   await tester.pumpWidget(
     ProviderScope(
@@ -183,7 +185,7 @@ Future<void> _pump(
             width: width,
             child: SingleChildScrollView(
               child: VideoDetailActions(
-                video: _video(),
+                video: _video(ownerName: ownerName),
                 position: const Duration(minutes: 2, seconds: 18),
               ),
             ),
@@ -378,5 +380,53 @@ void main() {
     await tester.pumpAndSettle();
     expect(ownerDeco().color, Colors.transparent);
     expect(followDeco().color, isNot(idleFollowColor));
+  });
+
+  testWidgets('redundant profile, follow and labeled cache tooltips are omitted', (
+    tester,
+  ) async {
+    final service = _FakeVideoActionService();
+    await _pump(tester, service, loggedIn: true, ownerName: '测试UP');
+
+    expect(find.byTooltip('进入 测试UP 主页'), findsNothing);
+    expect(find.byTooltip('关注'), findsNothing);
+    expect(find.byTooltip('取消关注'), findsNothing);
+    expect(find.byTooltip('缓存'), findsNothing);
+    expect(find.byTooltip('点赞 · 双击或长按三连'), findsOneWidget);
+    expect(find.byTooltip('投币'), findsOneWidget);
+    expect(find.byTooltip('收藏'), findsOneWidget);
+    expect(find.byTooltip('分享'), findsOneWidget);
+  });
+
+  testWidgets('BiliVideoCard omits owner profile hover tooltip', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        child: MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 300,
+              height: BiliVideoCard.estimatedHeight(300),
+              child: BiliVideoCard(
+                video: const BiliVideoItemData(
+                  id: 'card-tooltip-check',
+                  bvid: 'BV1GJ411x7h7',
+                  ownerMid: 55,
+                  title: '视频卡片标题',
+                  upName: '测试UP',
+                  viewsText: '4.5万',
+                  duration: '03:20',
+                  badge: '',
+                ),
+                onTap: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.byTooltip('进入 测试UP 主页'), findsNothing);
   });
 }

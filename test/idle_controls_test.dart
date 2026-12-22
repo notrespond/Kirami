@@ -64,6 +64,11 @@ void main() {
     expect(find.text('controls'), findsOneWidget);
 
     interaction.setPopoverOpen(false);
+    interaction.setVolumeExpanded(true);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('controls'), findsOneWidget);
+
+    interaction.setVolumeExpanded(false);
     await tester.pump(const Duration(milliseconds: 150));
     expect(find.text('hidden'), findsOneWidget);
     interaction.dispose();

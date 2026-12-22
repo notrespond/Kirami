@@ -1,6 +1,8 @@
-import 'dart:typed_data';
+import 'dart:async';
+import 'dart:io';
 
 import 'package:bilipure/core/content/comment_image_saver.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -93,4 +95,88 @@ void main() {
     expect(cancelled, isNull);
     expect(wroteCancelled, isFalse);
   });
+
+  test(
+    'Windows save dialog bridges via bilipure/file_dialogs cleanly without blocking or re-entry',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      if (!Platform.isWindows) return;
+
+      const channel = MethodChannel('bilipure/file_dialogs');
+      final sample = Uint8List.fromList([
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+      ]);
+
+      final calls = <MethodCall>[];
+      Completer<String?>? gate;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            calls.add(call);
+            if (gate != null) return gate.future;
+            return r'C:\tmp\runner_saved';
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      String? writtenPath;
+      final saved = await saveCommentImage(
+        'https://i0.hdslb.com/bfs/new_dyn/demo.jpg',
+        loadBytes: (_) async => sample,
+        writeFile: (path, _) async => writtenPath = path,
+      );
+      expect(saved, r'C:\tmp\runner_saved.png');
+      expect(writtenPath, r'C:\tmp\runner_saved.png');
+      expect(calls.length, 1);
+      final args = Map<Object?, Object?>.from(calls.single.arguments as Map);
+      expect(calls.single.method, 'showSaveFileDialog');
+      expect(args['suggestedName'], 'demo.png');
+      expect(args['defaultExtension'], 'png');
+      expect(args['extensions'], ['png', 'jpg', 'jpeg', 'webp', 'gif']);
+
+      // Re-entrant trigger while dialog is already open returns null immediately.
+      calls.clear();
+      gate = Completer<String?>();
+      final first = saveCommentImage(
+        'https://i0.hdslb.com/bfs/new_dyn/demo.jpg',
+        loadBytes: (_) async => sample,
+        writeFile: (_, _) async {},
+      );
+      await Future<void>.delayed(Duration.zero);
+      final second = await saveCommentImage(
+        'https://i0.hdslb.com/bfs/new_dyn/demo.jpg',
+        loadBytes: (_) async => sample,
+        writeFile: (_, _) async {},
+      );
+      expect(second, isNull);
+      expect(calls.length, 1);
+      gate.complete(null);
+      expect(await first, isNull);
+      gate = null;
+
+      // Native 'busy' error translates into a clean null cancellation.
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            throw PlatformException(code: 'busy', message: 'already open');
+          });
+      final busyResult = await saveCommentImage(
+        'https://i0.hdslb.com/bfs/new_dyn/demo.jpg',
+        loadBytes: (_) async => sample,
+        writeFile: (_, _) async {},
+      );
+      expect(busyResult, isNull);
+    },
+  );
 }

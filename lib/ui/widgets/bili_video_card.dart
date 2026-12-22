@@ -14,8 +14,8 @@ import '../../utils/first_frame_profiler.dart';
 import '../../providers/preview_playback_provider.dart';
 import '../../providers/search_providers.dart';
 import '../../providers/watch_later_provider.dart';
-import '../../utils/cover_color_extractor.dart';
 import 'bili_highlight_text.dart';
+import 'media_card_hover.dart';
 import 'bili_network_image.dart';
 
 import 'package:bilipure/core/widgets/pili_toast.dart';
@@ -90,10 +90,15 @@ class BiliVideoCard extends ConsumerStatefulWidget {
   });
 
   static double estimatedHeight(double width) {
-    // Include the full 16:9 cover plus the metadata row. The small extra
-    // margin absorbs fractional line-height rounding at 4-column widths.
-    final coverHeight = width * 9 / 16;
-    return 16 + coverHeight + 10 + 62;
+    // The cover lives inside the shared padding + border inset, so derive its
+    // height from the inner width. The metadata budget matches the measured
+    // title (38px) + gap (3px) + owner row (22px) with one pixel of slack.
+    final innerWidth = (width - kMediaCardSurfaceInset * 2).clamp(
+      0.0,
+      double.infinity,
+    );
+    final coverHeight = innerWidth * 9 / 16;
+    return kMediaCardSurfaceInset * 2 + coverHeight + 10 + 63;
   }
 
   @override
@@ -101,14 +106,12 @@ class BiliVideoCard extends ConsumerStatefulWidget {
 }
 
 class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, CoverHoverAccentMixin<BiliVideoCard> {
   bool _isHovered = false;
   bool _avatarHovered = false;
   bool _nameHovered = false;
   bool _pressed = false;
   bool _watchLaterBusy = false;
-  Color? _accentColor;
-  int _extractGeneration = 0;
   Timer? _previewTimer;
   late final AnimationController _hoverController;
   late final Animation<double> _hoverOpacity;
@@ -142,8 +145,7 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
   void didUpdateWidget(covariant BiliVideoCard oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.video.coverUrl != widget.video.coverUrl) {
-      _accentColor = null;
-      _extractGeneration++;
+      syncCardHoverCover(widget.video.coverUrl);
     }
   }
 
@@ -154,28 +156,13 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
     super.dispose();
   }
 
-  void _onEnter(PointerEvent _) {
-    final cover = widget.video.coverUrl;
-    Color? cached;
-    if (cover != null && cover.isNotEmpty) {
-      cached = CoverColorExtractor.cachedColor(cover);
-      if (cached == null) {
-        final generation = ++_extractGeneration;
-        unawaited(
-          CoverColorExtractor.extract(
-            cover,
-            fallbackColor: Theme.of(context).colorScheme.primary,
-          ).then((color) {
-            if (!mounted || generation != _extractGeneration) return;
-            setState(() => _accentColor = color);
-          }),
-        );
-      }
-    }
-    setState(() {
-      _isHovered = true;
-      if (cached != null) _accentColor = cached;
-    });
+  void _onEnter(PointerEvent event) {
+    if (!acceptsCardHoverPointer(event)) return;
+    prepareCardHoverAccent(
+      widget.video.coverUrl,
+      fallbackColor: Theme.of(context).colorScheme.primary,
+    );
+    setState(() => _isHovered = true);
     unawaited(_hoverController.forward());
     ref
         .read(ambientGlowProvider.notifier)
@@ -191,13 +178,15 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
     }
   }
 
-  void _onExit(PointerEvent _) {
+  void _onExit(PointerEvent event) {
     _previewTimer?.cancel();
-    setState(() {
-      _isHovered = false;
-      _avatarHovered = false;
-      _nameHovered = false;
-    });
+    if (_isHovered || _avatarHovered || _nameHovered) {
+      setState(() {
+        _isHovered = false;
+        _avatarHovered = false;
+        _nameHovered = false;
+      });
+    }
     unawaited(_hoverController.reverse());
     ref.read(ambientGlowProvider.notifier).leave();
     if (widget.enablePreview) {
@@ -325,20 +314,15 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
         child: child,
       ),
     );
-    if (video.upName.isEmpty) return interactive;
-    return Tooltip(
-      message: '进入 ${video.upName} 主页',
-      waitDuration: const Duration(milliseconds: 450),
-      child: interactive,
-    );
+    return interactive;
   }
 
   Widget _title(BiliVideoItemData v, ColorScheme cs, Color hoverColor) =>
       SizedBox(
         height: 38,
         child: AnimatedDefaultTextStyle(
-          duration: const Duration(milliseconds: 220),
-          curve: kCurveM3,
+          duration: kMediaCardTitleDuration,
+          curve: kMediaCardHoverCurve,
           style: TextStyle(
             fontSize: 13.5,
             height: 1.38,
@@ -407,21 +391,11 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
             ) ??
             false);
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final palette = CoverColorExtractor.paletteFor(
-      _accentColor ?? cs.primary,
+    final hoverTokens = MediaCardHoverTokens.resolve(
+      cs: cs,
       isDark: isDark,
+      accentColor: cardHoverAccent,
     );
-    final neutralBorder = isDark
-        ? Colors.white.withValues(alpha: 0.04)
-        : cs.outlineVariant.withValues(alpha: 0.45);
-    final hoverBorder = isDark
-        ? Colors.white.withValues(alpha: 0.08)
-        : palette.hoverBorder;
-    final hoverBgStart = isDark
-        ? const Color(0xff242429)
-        : palette.hoverBgStart;
-    final hoverBgEnd = isDark ? const Color(0xff242429) : palette.hoverBgEnd;
-    final hoverGlow = isDark ? Colors.transparent : palette.hoverGlow;
     return RepaintBoundary(
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
@@ -449,7 +423,9 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
                     AspectRatio(
                       aspectRatio: 16 / 9,
                       child: ClipRRect(
-                        borderRadius: BorderRadius.circular(10),
+                        borderRadius: BorderRadius.circular(
+                          kMediaCardCoverRadius,
+                        ),
                         child: Stack(
                           fit: StackFit.expand,
                           children: [
@@ -467,6 +443,12 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
                                       fit: BoxFit.cover,
                                     )
                                   : _buildCoverImage(v, cs),
+                            ),
+                            Positioned.fill(
+                              child: CardCoverHoverScrim(
+                                hovered: _isHovered,
+                                opacityKey: const Key('cover-hover-scrim'),
+                              ),
                             ),
                             IgnorePointer(
                               child: Align(
@@ -487,37 +469,10 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
                                     key: const Key('cover-play-scale'),
                                     scale: _hoverScale,
                                     alignment: Alignment.center,
-                                    child: Container(
+                                    child: CardHoverPlayBadge(
                                       key: const Key('cover-play-badge'),
-                                      width: 44,
-                                      height: 44,
-                                      decoration: BoxDecoration(
-                                        color: Colors.black.withValues(
-                                          alpha: 0.62,
-                                        ),
-                                        shape: BoxShape.circle,
-                                        border: Border.all(
-                                          color: _isHovered
-                                              ? hoverBorder
-                                              : Colors.white.withValues(
-                                                  alpha: 0.22,
-                                                ),
-                                        ),
-                                        boxShadow: [
-                                          BoxShadow(
-                                            color: Colors.black.withValues(
-                                              alpha: 0.35,
-                                            ),
-                                            blurRadius: 10,
-                                            offset: const Offset(0, 4),
-                                          ),
-                                        ],
-                                      ),
-                                      child: const Icon(
-                                        Icons.play_arrow_rounded,
-                                        color: Colors.white,
-                                        size: 26,
-                                      ),
+                                      hovered: _isHovered,
+                                      tokens: hoverTokens,
                                     ),
                                   ),
                                 ),
@@ -592,9 +547,7 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
                                     _title(
                                       v,
                                       cs,
-                                      isDark
-                                          ? cs.onSurface
-                                          : palette.hoverTitleColor,
+                                      hoverTokens.titleHoverColor,
                                     ),
                                     const SizedBox(height: 3),
                                     Row(
@@ -751,11 +704,7 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
                       Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          _title(
-                            v,
-                            cs,
-                            isDark ? cs.onSurface : palette.hoverTitleColor,
-                          ),
+                          _title(v, cs, hoverTokens.titleHoverColor),
                           const SizedBox(height: 3),
                           Row(
                             children: [
@@ -804,49 +753,11 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
                   ],
                 ),
                 builder: (context, child) {
-                  return AnimatedContainer(
-                    duration: const Duration(milliseconds: 240),
-                    curve: Curves.easeOutCubic,
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [
-                          _isHovered
-                              ? hoverBgStart
-                              : hoverBgStart.withValues(alpha: 0),
-                          _isHovered
-                              ? hoverBgEnd
-                              : hoverBgEnd.withValues(alpha: 0),
-                        ],
-                      ),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: _isHovered ? hoverBorder : neutralBorder,
-                        width: isDark ? 1 : 1.5,
-                        strokeAlign: BorderSide.strokeAlignInside,
-                      ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: _isHovered
-                              ? hoverGlow
-                              : hoverGlow.withValues(alpha: 0),
-                          blurRadius: 24,
-                          offset: const Offset(0, 10),
-                          blurStyle: BlurStyle.outer,
-                        ),
-                        BoxShadow(
-                          color: Colors.black.withValues(
-                            alpha: _isHovered ? 0.20 : 0,
-                          ),
-                          blurRadius: 24,
-                          offset: const Offset(0, 10),
-                          blurStyle: BlurStyle.outer,
-                        ),
-                      ],
-                    ),
-                    child: child,
+                  return MediaCardSurface(
+                    surfaceKey: const Key('video-card-hover-frame'),
+                    padding: const EdgeInsets.all(kMediaCardHoverPadding),
+                    decoration: hoverTokens.decoration(hovered: _isHovered),
+                    child: child ?? const SizedBox.shrink(),
                   );
                 },
               ),
@@ -861,7 +772,7 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
     if (v.coverUrl != null && v.coverUrl!.isNotEmpty) {
       return BiliNetworkImage(
         url: v.coverUrl!,
-        memCacheWidth: 420,
+        memCacheWidth: 320,
         fallback: _buildFallbackCover(cs),
       );
     }
@@ -1025,7 +936,7 @@ class _Avatar extends ConsumerWidget {
               url: resolved,
               width: 32,
               height: 32,
-              memCacheWidth: 80,
+              memCacheWidth: 48,
               preset: BiliImagePreset.avatar,
               fallback: _initialText(),
             )

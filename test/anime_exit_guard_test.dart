@@ -79,4 +79,25 @@ void main() {
     expect(session.isExiting, isTrue);
     expect(PlayerEngine.player, isNull);
   });
+
+  test(
+    'cancelLoad aborts in-flight playlist prepare and clears loading state',
+    () async {
+      expect(PlayerEngine.player, isNull);
+      final client = _GatedHttpClient();
+      final session = AnimePlaybackSession(httpClient: client);
+      addTearDown(session.dispose);
+
+      final loading = session.load(stream, settings: const AppSettings());
+      await client.started.future;
+      expect(session.loading, isTrue);
+
+      session.cancelLoad();
+      expect(session.loading, isFalse);
+      await loading;
+
+      expect(session.isExiting, isFalse);
+      expect(PlayerEngine.player, isNull);
+    },
+  );
 }

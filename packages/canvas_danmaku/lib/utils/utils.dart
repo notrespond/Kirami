@@ -4,10 +4,280 @@ import 'dart:ui' as ui;
 import 'package:canvas_danmaku/models/danmaku_content_item.dart';
 import 'package:flutter/material.dart';
 
+class _DanmakuTextSegment {
+  const _DanmakuTextSegment.text(this.text) : emote = null;
+  const _DanmakuTextSegment.emote(this.emote) : text = null;
+
+  final String? text;
+  final DanmakuEmote? emote;
+}
+
+const double kDanmakuBadgeGap = 6.0;
+const double _kBadgeHeightRatio = 0.78;
+const double _kBadgeHorizontalPaddingRatio = 0.32;
+const double _kBadgeIconGapRatio = 0.16;
+const double _kBadgeIconSizeRatio = 0.52;
+const double _kBadgeCountSizeRatio = 0.50;
+
+/// Precomputed inline high-like badge geometry, in the same coordinate space
+/// as the danmaku bitmap.
+class DanmakuBadgeLayout {
+  const DanmakuBadgeLayout({
+    required this.likes,
+    required this.left,
+    required this.top,
+    required this.width,
+    required this.height,
+    required this.horizontalPadding,
+    required this.iconGap,
+    required this.iconFontSize,
+    required this.countFontSize,
+    required this.iconWidth,
+    required this.iconHeight,
+    required this.countWidth,
+    required this.countHeight,
+  });
+
+  final int likes;
+  final double left;
+  final double top;
+  final double width;
+  final double height;
+  final double horizontalPadding;
+  final double iconGap;
+  final double iconFontSize;
+  final double countFontSize;
+  final double iconWidth;
+  final double iconHeight;
+  final double countWidth;
+  final double countHeight;
+}
+
+class DanmakuLayoutMetrics {
+  const DanmakuLayoutMetrics({
+    required this.width,
+    required this.height,
+    required this.textWidth,
+    required this.textHeight,
+    required this.fontSize,
+    required this.badge,
+  });
+
+  final double width;
+  final double height;
+  final double textWidth;
+  final double textHeight;
+  final double fontSize;
+  final DanmakuBadgeLayout? badge;
+}
+
 abstract final class DmUtils {
   static final Random random = Random();
 
   static const maxRasterizeSize = 8192.0;
+
+  static List<_DanmakuTextSegment> _contentSegments(
+    DanmakuContentItem content,
+  ) {
+    final emotes = content.emotes;
+    if (emotes == null || emotes.isEmpty) {
+      return [_DanmakuTextSegment.text(content.text)];
+    }
+    final usable = <String, DanmakuEmote>{
+      for (final entry in emotes.entries)
+        if (entry.key.isNotEmpty && entry.value.image != null)
+          entry.key: entry.value,
+    };
+    if (usable.isEmpty) {
+      return [_DanmakuTextSegment.text(content.text)];
+    }
+    final keys = usable.keys.toList()
+      ..sort((a, b) => b.length.compareTo(a.length));
+    if (keys.isEmpty) {
+      return [_DanmakuTextSegment.text(content.text)];
+    }
+    final segments = <_DanmakuTextSegment>[];
+    var index = 0;
+    while (index < content.text.length) {
+      String? matched;
+      for (final key in keys) {
+        if (content.text.startsWith(key, index)) {
+          matched = key;
+          break;
+        }
+      }
+      if (matched != null) {
+        segments.add(_DanmakuTextSegment.emote(usable[matched]!));
+        index += matched.length;
+        continue;
+      }
+      var next = index + 1;
+      while (next < content.text.length &&
+          !keys.any((key) => content.text.startsWith(key, next))) {
+        next++;
+      }
+      segments.add(
+        _DanmakuTextSegment.text(content.text.substring(index, next)),
+      );
+      index = next;
+    }
+    return segments;
+  }
+
+  static bool _hasUsableEmotes(List<_DanmakuTextSegment> segments) =>
+      segments.any((segment) => segment.emote != null);
+
+  static Size emoteDisplaySize(DanmakuEmote emote, double fontSize) {
+    final naturalWidth = emote.width > 0 ? emote.width.toDouble() : 24.0;
+    final naturalHeight = emote.height > 0 ? emote.height.toDouble() : naturalWidth;
+    final large = naturalWidth >= 64 || naturalHeight >= 64;
+    final height = (fontSize * (large ? 1.8 : 1.25)).clamp(12.0, fontSize * 2.4);
+    final aspect = naturalHeight > 0
+        ? (naturalWidth / naturalHeight).clamp(0.5, 2.5)
+        : 1.0;
+    return Size(height * aspect, height);
+  }
+
+  static double effectiveFontSize(
+    DanmakuContentItem content,
+    double baseFontSize,
+  ) {
+    final protocol = content.protocolFontSize;
+    if (protocol <= 0) return baseFontSize;
+    return baseFontSize * (protocol / 25.0);
+  }
+
+  static ui.Paragraph _badgePartParagraph({
+    required String text,
+    required double fontSize,
+    required Color color,
+    String? fontFamily,
+    List<String> fontFamilyFallback = const [],
+    bool icon = false,
+    bool tabularFigures = false,
+  }) {
+    final iconFontFamily = Icons.thumb_up_rounded.fontFamily;
+    final builder = ui.ParagraphBuilder(ui.ParagraphStyle(
+      textAlign: TextAlign.left,
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+      fontFamily: icon ? iconFontFamily : fontFamily,
+    ))
+      ..pushStyle(ui.TextStyle(
+        color: color,
+        fontSize: fontSize,
+        height: 1.0,
+        leadingDistribution: ui.TextLeadingDistribution.even,
+        fontFeatures: tabularFigures
+            ? const [ui.FontFeature.tabularFigures()]
+            : null,
+        fontFamily: icon ? iconFontFamily : fontFamily,
+        fontFamilyFallback: icon ? const [] : fontFamilyFallback,
+      ))
+      ..addText(text);
+    return builder.build()
+      ..layout(const ui.ParagraphConstraints(width: double.infinity));
+  }
+
+  static DanmakuBadgeLayout? _measureBadgeLayout({
+    required int likes,
+    required double textWidth,
+    required double textHeight,
+    required double strokeWidth,
+    required bool selfSend,
+    String? fontFamily,
+    List<String> fontFamilyFallback = const [],
+  }) {
+    if (likes < DanmakuContentItem.highLikeThreshold || textHeight <= 0) {
+      return null;
+    }
+    final badgeHeight = textHeight * _kBadgeHeightRatio;
+    final horizontalPadding = badgeHeight * _kBadgeHorizontalPaddingRatio;
+    final iconGap = badgeHeight * _kBadgeIconGapRatio;
+    final iconFontSize = badgeHeight * _kBadgeIconSizeRatio;
+    final countFontSize = badgeHeight * _kBadgeCountSizeRatio;
+
+    final iconParagraph = _badgePartParagraph(
+      text: String.fromCharCode(Icons.thumb_up_rounded.codePoint),
+      fontSize: iconFontSize,
+      color: Colors.white,
+      icon: true,
+    );
+    final iconWidth = iconParagraph.maxIntrinsicWidth;
+    final iconHeight = iconParagraph.height;
+    iconParagraph.dispose();
+
+    final countParagraph = _badgePartParagraph(
+      text: '$likes',
+      fontSize: countFontSize,
+      color: Colors.white,
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFamilyFallback,
+      tabularFigures: true,
+    );
+    final countWidth = countParagraph.maxIntrinsicWidth;
+    final countHeight = countParagraph.height;
+    countParagraph.dispose();
+
+    final badgeWidth =
+        horizontalPadding * 2 + iconWidth + iconGap + countWidth;
+    final textLeft = strokeWidth / 2.0 + (selfSend ? 2.0 : 0.0);
+    final textTop = strokeWidth / 2.0;
+    final left = textLeft + textWidth + kDanmakuBadgeGap;
+    final top = textTop + (textHeight - badgeHeight) / 2.0;
+    return DanmakuBadgeLayout(
+      likes: likes,
+      left: left,
+      top: top,
+      width: badgeWidth,
+      height: badgeHeight,
+      horizontalPadding: horizontalPadding,
+      iconGap: iconGap,
+      iconFontSize: iconFontSize,
+      countFontSize: countFontSize,
+      iconWidth: iconWidth,
+      iconHeight: iconHeight,
+      countWidth: countWidth,
+      countHeight: countHeight,
+    );
+  }
+
+  static DanmakuLayoutMetrics measureDanmakuLayout({
+    required ui.Paragraph contentParagraph,
+    required DanmakuContentItem content,
+    required double fontSize,
+    required double strokeWidth,
+    String? fontFamily,
+    List<String> fontFamilyFallback = const [],
+  }) {
+    final textWidth = contentParagraph.maxIntrinsicWidth;
+    final textHeight = contentParagraph.height;
+    final baseWidth =
+        textWidth + strokeWidth + (content.selfSend ? 4.0 : 0.0);
+    final height = textHeight + strokeWidth;
+    final badge = _measureBadgeLayout(
+      likes: content.likeCount ?? 0,
+      textWidth: textWidth,
+      textHeight: textHeight,
+      strokeWidth: strokeWidth,
+      selfSend: content.selfSend,
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFamilyFallback,
+    );
+    var width = baseWidth;
+    if (badge != null) {
+      final rightMargin = max(strokeWidth / 2.0, 1.0);
+      width = max(width, badge.left + badge.width + rightMargin);
+    }
+    return DanmakuLayoutMetrics(
+      width: width,
+      height: height,
+      textWidth: textWidth,
+      textHeight: textHeight,
+      fontSize: fontSize,
+      badge: badge,
+    );
+  }
 
   static String generateRandomString(int length) {
     const characters = '0123456789abcdefghijklmnopqrstuvwxyz';
@@ -36,6 +306,8 @@ abstract final class DmUtils {
     List<String> fontFamilyFallback = const [],
     List<ui.Shadow> shadows = const [],
   }) {
+    final segments = _contentSegments(content);
+    final hasEmotes = _hasUsableEmotes(segments);
     final builder = ui.ParagraphBuilder(ui.ParagraphStyle(
       textAlign: TextAlign.left,
       fontWeight: FontWeight.values[fontWeight],
@@ -49,8 +321,24 @@ abstract final class DmUtils {
         fontFamily: fontFamily,
         fontFamilyFallback: fontFamilyFallback,
         shadows: shadows,
-      ))
-      ..addText(content.text);
+      ));
+    if (hasEmotes) {
+      for (final segment in segments) {
+        final emote = segment.emote;
+        if (emote != null) {
+          final size = emoteDisplaySize(emote, fontSize);
+          builder.addPlaceholder(
+            size.width,
+            size.height,
+            ui.PlaceholderAlignment.middle,
+          );
+        } else {
+          builder.addText(segment.text!);
+        }
+      }
+    } else {
+      builder.addText(content.text);
+    }
 
     if (content.count case final count? when count > 1) {
       builder
@@ -84,8 +372,18 @@ abstract final class DmUtils {
     StrokeJoin strokeJoin = StrokeJoin.round,
     StrokeCap strokeCap = StrokeCap.round,
   }) {
-    double w = contentParagraph.maxIntrinsicWidth + strokeWidth;
-    double h = contentParagraph.height + strokeWidth;
+    final segments = _contentSegments(content);
+    final hasEmotes = _hasUsableEmotes(segments);
+    final layout = measureDanmakuLayout(
+      contentParagraph: contentParagraph,
+      content: content,
+      fontSize: fontSize,
+      strokeWidth: strokeWidth,
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFamilyFallback,
+    );
+    final double w = layout.width;
+    final double h = layout.height;
 
     final offset = Offset(
       (strokeWidth / 2.0) + (content.selfSend ? 2.0 : 0.0),
@@ -118,14 +416,29 @@ abstract final class DmUtils {
         strokePaint.color = strokeColor;
       }
 
-      builder
-        ..pushStyle(ui.TextStyle(
-          fontSize: fontSize,
-          foreground: strokePaint,
-          fontFamily: fontFamily,
-          fontFamilyFallback: fontFamilyFallback,
-        ))
-        ..addText(content.text);
+      builder.pushStyle(ui.TextStyle(
+        fontSize: fontSize,
+        foreground: strokePaint,
+        fontFamily: fontFamily,
+        fontFamilyFallback: fontFamilyFallback,
+      ));
+      if (hasEmotes) {
+        for (final segment in segments) {
+          final emote = segment.emote;
+          if (emote != null) {
+            final size = emoteDisplaySize(emote, fontSize);
+            builder.addPlaceholder(
+              size.width,
+              size.height,
+              ui.PlaceholderAlignment.middle,
+            );
+          } else {
+            builder.addText(segment.text!);
+          }
+        }
+      } else {
+        builder.addText(content.text);
+      }
 
       if (content.count case final count? when count > 1) {
         builder
@@ -150,8 +463,58 @@ abstract final class DmUtils {
 
     canvas.drawParagraph(contentParagraph, offset);
 
+    if (hasEmotes) {
+      final emoteImages = <DanmakuEmote>[
+        for (final segment in segments)
+          if (segment.emote?.image != null) segment.emote!,
+      ];
+      final boxes = contentParagraph.getBoxesForPlaceholders();
+      final imagePaint = Paint()..filterQuality = FilterQuality.medium;
+      for (
+        var i = 0;
+        i < boxes.length && i < emoteImages.length;
+        i++
+      ) {
+        final image = emoteImages[i].image;
+        if (image == null) continue;
+        final box = boxes[i];
+        final dst = Rect.fromLTRB(
+          offset.dx + box.left,
+          offset.dy + box.top,
+          offset.dx + box.right,
+          offset.dy + box.bottom,
+        );
+        final iw = image.width.toDouble();
+        final ih = image.height.toDouble();
+        if (iw <= 0 || ih <= 0) continue;
+        final scale = min(dst.width / iw, dst.height / ih);
+        final dw = iw * scale;
+        final dh = ih * scale;
+        final fitted = Rect.fromLTWH(
+          dst.left + (dst.width - dw) / 2,
+          dst.top + (dst.height - dh) / 2,
+          dw,
+          dh,
+        );
+        canvas.drawImageRect(
+          image,
+          Rect.fromLTWH(0, 0, iw, ih),
+          fitted,
+          imagePaint,
+        );
+      }
+    }
+
+    if (layout.badge case final badge?) {
+      _paintBadge(
+        canvas,
+        badge,
+        fontFamily: fontFamily,
+        fontFamilyFallback: fontFamilyFallback,
+      );
+    }
+
     if (content.selfSend) {
-      w += 4;
       canvas.drawRect(Rect.fromLTRB(0, 0, w, h), _selfSendPaint);
     }
 
@@ -162,6 +525,72 @@ abstract final class DmUtils {
     );
     pic.dispose();
     return img;
+  }
+
+  static void _paintBadge(
+    ui.Canvas canvas,
+    DanmakuBadgeLayout badge, {
+    String? fontFamily,
+    List<String> fontFamilyFallback = const [],
+  }) {
+    final fillPaint = Paint()
+      ..style = PaintingStyle.fill
+      ..color = Colors.white.withValues(alpha: 0.16);
+    final borderPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0
+      ..color = Colors.white.withValues(alpha: 0.22);
+    final rect = Rect.fromLTWH(
+      badge.left,
+      badge.top,
+      badge.width,
+      badge.height,
+    );
+    final radius = badge.height / 2.0;
+    canvas
+      ..drawRRect(
+        RRect.fromRectAndRadius(rect, Radius.circular(radius)),
+        fillPaint,
+      )
+      ..drawRRect(
+        RRect.fromRectAndRadius(
+          rect.deflate(0.5),
+          Radius.circular(max(0.0, radius - 0.5)),
+        ),
+        borderPaint,
+      );
+
+    final iconParagraph = _badgePartParagraph(
+      text: String.fromCharCode(Icons.thumb_up_rounded.codePoint),
+      fontSize: badge.iconFontSize,
+      color: Colors.white.withValues(alpha: 0.72),
+      icon: true,
+    );
+    canvas.drawParagraph(
+      iconParagraph,
+      Offset(
+        badge.left + badge.horizontalPadding,
+        badge.top + (badge.height - badge.iconHeight) / 2.0,
+      ),
+    );
+    iconParagraph.dispose();
+
+    final countParagraph = _badgePartParagraph(
+      text: '${badge.likes}',
+      fontSize: badge.countFontSize,
+      color: Colors.white.withValues(alpha: 0.92),
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFamilyFallback,
+      tabularFigures: true,
+    );
+    canvas.drawParagraph(
+      countParagraph,
+      Offset(
+        badge.left + badge.horizontalPadding + badge.iconWidth + badge.iconGap,
+        badge.top + (badge.height - badge.countHeight) / 2.0,
+      ),
+    );
+    countParagraph.dispose();
   }
 
   static ui.Image recordSpecialDanmakuImg({

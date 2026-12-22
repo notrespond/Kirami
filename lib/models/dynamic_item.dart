@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../core/content/content_text.dart';
+import 'comment_item.dart';
 
 class DynamicAuthor {
   const DynamicAuthor({required this.name, required this.face, this.mid = 0});
@@ -40,6 +41,7 @@ class DynamicItem {
     this.likeCount = 0,
     this.liked = false,
     this.original,
+    this.biliJumpUrls = const [],
   });
 
   final String id;
@@ -64,6 +66,7 @@ class DynamicItem {
   final int likeCount;
   final bool liked;
   final DynamicItem? original;
+  final List<BiliJumpUrlItem> biliJumpUrls;
 
   bool get isVideo => bvid.isNotEmpty;
   bool get isLive => roomId > 0;
@@ -103,6 +106,7 @@ class DynamicItem {
     likeCount: likeCount ?? this.likeCount,
     liked: liked ?? this.liked,
     original: original,
+    biliJumpUrls: biliJumpUrls,
   );
 
   factory DynamicItem.fromJson(Map<String, dynamic> json, {int depth = 0}) {
@@ -158,6 +162,8 @@ class DynamicItem {
     final images = <String>[];
     var stats = '';
     var originalText = '';
+    final jumpUrlItems = <BiliJumpUrlItem>[];
+    jumpUrlItems.addAll(parseDynamicRichTextJumpUrls(desc));
     var forwardCount = forwardStat is Map ? asInt(forwardStat['count']) : 0;
     var commentCount = commentStat is Map ? asInt(commentStat['count']) : 0;
     var likeCount = likeStat is Map ? asInt(likeStat['count']) : 0;
@@ -196,6 +202,11 @@ class DynamicItem {
     final opus = major['opus'];
     if (opus is Map) {
       final summary = opus['summary'];
+      if (summary is Map) {
+        jumpUrlItems.addAll(
+          parseDynamicRichTextJumpUrls(Map<String, dynamic>.from(summary)),
+        );
+      }
       if (summary is Map && text.isEmpty) {
         text = stripHtml(summary['text']?.toString() ?? '');
       }
@@ -348,8 +359,88 @@ class DynamicItem {
       likeCount: likeCount,
       liked: liked,
       original: original,
+      biliJumpUrls: _dedupeJumpUrls(jumpUrlItems),
     );
   }
+}
+
+List<BiliJumpUrlItem> parseDynamicRichTextJumpUrls(Map<String, dynamic> desc) {
+  final rawNodes = desc['rich_text_nodes'];
+  if (rawNodes is! List) return const <BiliJumpUrlItem>[];
+  final items = <BiliJumpUrlItem>[];
+  for (final raw in rawNodes) {
+    if (raw is! Map) continue;
+    final rawJump = raw['jump_url']?.toString().trim() ?? '';
+    if (rawJump.isEmpty) continue;
+    final text = stripHtml(
+      (raw['text'] ?? raw['orig_text'] ?? '').toString(),
+    );
+    if (text.isEmpty) continue;
+    final url = normalizeBiliJumpUrl(rawJump);
+    if (!url.toLowerCase().startsWith('http://') &&
+        !url.toLowerCase().startsWith('https://')) {
+      continue;
+    }
+    final type = raw['type']?.toString() ?? '';
+    // `RICH_TEXT_NODE_TYPE_WORD` topic nodes point at search results; keep
+    // them as searchable nodes only when they carry a search keyword and let
+    // regular text stay plain.
+    if (type == 'RICH_TEXT_NODE_TYPE_WORD') {
+      final isSearchTarget =
+          url.contains('search.bilibili.com') ||
+          BiliJumpUrlItem(
+            rawKey: text,
+            title: text,
+            url: url,
+            prefixIconUrl: '',
+            isWordSearch: true,
+          ).isUsable;
+      if (!isSearchTarget) continue;
+    }
+    final rawWordSearch =
+        raw['is_word_search'] ??
+        raw['isWordSearch'] ??
+        (raw['extra'] is Map
+            ? ((raw['extra'] as Map)['is_word_search'] ??
+                (raw['extra'] as Map)['isWordSearch'])
+            : null);
+    final bool isWordSearch;
+    if (rawWordSearch is bool) {
+      isWordSearch = rawWordSearch;
+    } else if (rawWordSearch is num) {
+      isWordSearch = rawWordSearch != 0;
+    } else if (rawWordSearch != null) {
+      final value = rawWordSearch.toString().trim().toLowerCase();
+      isWordSearch = value == 'true' || value == '1';
+    } else {
+      isWordSearch = false;
+    }
+    final item = BiliJumpUrlItem(
+      rawKey: text,
+      title: text,
+      url: url,
+      prefixIconUrl: normalizeMediaUrl(
+        (raw['prefix_icon'] ?? raw['prefix_icon_url'] ?? '').toString(),
+      ),
+      isWordSearch: isWordSearch,
+    );
+    if (!item.isUsable) continue;
+    items.add(item);
+  }
+  return items;
+}
+
+List<BiliJumpUrlItem> _dedupeJumpUrls(List<BiliJumpUrlItem> items) {
+  if (items.isEmpty) return const <BiliJumpUrlItem>[];
+  final seen = <String>{};
+  final result = <BiliJumpUrlItem>[];
+  for (final item in items) {
+    if (!item.isUsable) continue;
+    if (!seen.add('${item.rawKey}\u0000${item.url}')) continue;
+    result.add(item);
+  }
+  result.sort((a, b) => b.rawKey.length.compareTo(a.rawKey.length));
+  return List.unmodifiable(result);
 }
 
 class DynamicFeedPage {

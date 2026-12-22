@@ -194,7 +194,7 @@ class _WatchLaterRow extends StatelessWidget {
                       height: 94.5,
                       child: BiliNetworkImage(
                         url: item.coverUrl,
-                        memCacheWidth: 480,
+                        memCacheWidth: 320,
                         borderRadius: BorderRadius.circular(8),
                       ),
                     ),

@@ -2,36 +2,40 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
-import 'package:go_router/go_router.dart';
 
+import '../../../core/asr/local_asr_plugin_manager.dart';
+import '../../../core/asr/local_asr_subtitle_controller.dart';
+import '../../../core/player/audio_loudness_normalizer.dart';
+import '../../../core/player/player_engine.dart';
 import '../../../core/player/player_session.dart';
 import '../../../core/player/shader_service.dart';
 import '../../../core/network/api_exception.dart';
 import 'bili_motion.dart';
 import 'bili_segmented_control.dart';
 import 'bili_switch.dart';
-import 'bili_text_field.dart';
+import 'danmaku_input_bar.dart';
 
+import 'package:bilipure/core/widgets/matte_popover.dart';
 import 'package:bilipure/core/widgets/pili_toast.dart';
 
 import 'bili_vip_badge.dart';
 import 'danmaku_settings_panel.dart';
 import 'danmaku_waveform.dart';
+import 'dock_volume_control.dart';
 import 'filmstrip_preview.dart';
 import 'player_dock_interaction.dart';
-import 'morphing_play_pause_icon.dart';
+import 'play_pause_dock_button.dart';
 import 'player_feedback.dart';
+import 'popup_scroll_barrier.dart';
+import 'subtitle_menu_panel.dart';
 
 export 'bili_motion.dart' show kCurveM3, kCurveSpring;
 
-enum DockPopoverType { danmaku, speed, quality, shader, playbackSettings }
+enum DockPopoverType { danmaku, speed, quality, subtitle, shader, playbackSettings }
 
 const _popoverGroup = 'player_dock_popover';
-const _popoverIn = Duration(milliseconds: 200);
-const _popoverOut = Duration(milliseconds: 150);
 
 /// Critically damped dock spring (zeta ~= 1.00): no bounce, immediate pickup,
 /// and a real velocity hand-off when a target reverses mid-flight.
@@ -57,7 +61,119 @@ void _springTo(AnimationController controller, double target) {
   );
 }
 
+/// Shared matte dock surface used by both the VOD and live player docks.
+///
+/// Keeps the same deep rounded shell (shadow, 1px inner border, vertical
+/// gradient and top highlight) so progress rows and control rows always live
+/// inside one physical surface instead of floating as separate bars.
+class PlayerDockSurface extends StatelessWidget {
+  const PlayerDockSurface({
+    super.key,
+    this.surfaceKey,
+    required this.child,
+    this.horizontalPadding = 12,
+    this.topPadding = 6,
+    this.bottomPadding = 8,
+    this.borderRadius = 16,
+  });
+
+  final Key? surfaceKey;
+  final Widget child;
+  final double horizontalPadding;
+  final double topPadding;
+  final double bottomPadding;
+  final double borderRadius;
+
+  @override
+  Widget build(BuildContext context) {
+    final radius = BorderRadius.circular(borderRadius);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.45),
+            blurRadius: 24,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Container(
+        key: surfaceKey,
+        foregroundDecoration: BoxDecoration(
+          borderRadius: radius,
+          border: Border.all(
+            color: Colors.white.withValues(alpha: 0.11),
+            width: 1,
+            strokeAlign: BorderSide.strokeAlignInside,
+          ),
+        ),
+        child: ClipRRect(
+          borderRadius: radius,
+          child: Stack(
+            children: [
+              const Positioned.fill(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Color(0xD81D1D24), Color(0xE8141419)],
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: IgnorePointer(
+                  child: Container(
+                    height: 1,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [
+                          Colors.white.withValues(alpha: 0),
+                          Colors.white.withValues(alpha: 0.20),
+                          Colors.white.withValues(alpha: 0),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Padding(
+                padding: EdgeInsets.fromLTRB(
+                  horizontalPadding,
+                  topPadding,
+                  horizontalPadding,
+                  bottomPadding,
+                ),
+                child: child,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class StealthProgressBar extends StatefulWidget {
+  /// Height reserved above the pointer target when a danmaku waveform is
+  /// actually rendered.
+  static const double waveHeight = 36;
+
+  /// Compact height with no waveform data: the height is only the pointer
+  /// target, with zero waveform placeholder.
+  static const double compactHeight = 16;
+
+  static const double waveHitHeight = 20;
+  static const double compactHitHeight = 16;
+
+  static double heightFor({required bool hasWave}) =>
+      hasWave ? waveHeight : compactHeight;
+
   final double progress;
   final ValueChanged<double> onSeek;
   final ValueChanged<bool>? onDragStateChanged;
@@ -115,15 +231,19 @@ class _StealthProgressBarState extends State<StealthProgressBar>
         final double pct = widget.progress.clamp(0.0, 1.0);
         final bool hasWave =
             widget.danmakuTimes.isNotEmpty && widget.duration > Duration.zero;
+        final double hitHeight = hasWave
+            ? StealthProgressBar.waveHitHeight
+            : StealthProgressBar.compactHitHeight;
         return SizedBox(
-          height: 36,
+          height: StealthProgressBar.heightFor(hasWave: hasWave),
           width: double.infinity,
           child: AnimatedBuilder(
             animation: _hoverCtrl,
             builder: (context, _) {
               final double tM3 = kCurveM3.transform(_hoverCtrl.value);
               final double tSpring = kCurveSpring.transform(_hoverCtrl.value);
-              final double trackH = lerpDouble(3.0, 5.0, tM3)!;
+              final double trackH =
+                  lerpDouble(3.0, hasWave ? 5.0 : 4.2, tM3)!;
               final double thumbScale = lerpDouble(
                 0.0,
                 1.0,
@@ -134,13 +254,14 @@ class _StealthProgressBarState extends State<StealthProgressBar>
               return Stack(
                 clipBehavior: Clip.none,
                 children: [
-                  // The waveform lives above the fixed 20px pointer target so
-                  // hover/seek is never triggered from the decoration.
+                  // The waveform only exists when data is available; without
+                  // it the compact bar is just the pointer target and reserves
+                  // zero waveform placeholder.
                   if (hasWave)
                     Positioned(
                       left: 0,
                       right: 0,
-                      bottom: 20,
+                      bottom: StealthProgressBar.waveHitHeight,
                       height: waveH,
                       child: IgnorePointer(
                         child: Opacity(
@@ -158,7 +279,7 @@ class _StealthProgressBarState extends State<StealthProgressBar>
                     left: 0,
                     right: 0,
                     bottom: 0,
-                    height: 20,
+                    height: hitHeight,
                     child: MouseRegion(
                       key: const Key('player-progress-hit-area'),
                       cursor: SystemMouseCursors.click,
@@ -190,7 +311,7 @@ class _StealthProgressBarState extends State<StealthProgressBar>
                         onHorizontalDragCancel: () =>
                             widget.onDragStateChanged?.call(false),
                         child: SizedBox(
-                          height: 20,
+                          height: hitHeight,
                           width: double.infinity,
                           child: Stack(
                             alignment: Alignment.centerLeft,
@@ -199,9 +320,10 @@ class _StealthProgressBarState extends State<StealthProgressBar>
                               Positioned(
                                 left: 0,
                                 right: 0,
-                                top: (20 - trackH) / 2,
+                                top: (hitHeight - trackH) / 2,
                                 height: trackH,
                                 child: Container(
+                                  key: const Key('player-progress-track'),
                                   decoration: BoxDecoration(
                                     color: Colors.white.withValues(
                                       alpha: lerpDouble(0.22, 0.32, tM3)!,
@@ -213,7 +335,7 @@ class _StealthProgressBarState extends State<StealthProgressBar>
                               Positioned(
                                 left: 0,
                                 width: maxW * pct,
-                                top: (20 - trackH) / 2,
+                                top: (hitHeight - trackH) / 2,
                                 height: trackH,
                                 child: Container(
                                   decoration: BoxDecoration(
@@ -228,7 +350,7 @@ class _StealthProgressBarState extends State<StealthProgressBar>
                                     0.0,
                                     math.max(0.0, maxW - 12.0),
                                   ),
-                                  top: 4,
+                                  top: (hitHeight - 12) / 2,
                                   child: Transform.scale(
                                     scale: thumbScale,
                                     child: Container(
@@ -316,27 +438,14 @@ class _DockPlayPauseButton extends StatefulWidget {
   State<_DockPlayPauseButton> createState() => _DockPlayPauseButtonState();
 }
 
-class _DockPlayPauseButtonState extends State<_DockPlayPauseButton>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-  late final Animation<double> _curved;
+class _DockPlayPauseButtonState extends State<_DockPlayPauseButton> {
   StreamSubscription<bool>? _playingSub;
   bool _playing = false;
-  bool _hovered = false;
 
   @override
   void initState() {
     super.initState();
     _playing = widget.session.mpvPlayer?.state.playing ?? widget.session.playing;
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 220),
-      value: _playing ? 1.0 : 0.0,
-    );
-    _curved = CurvedAnimation(
-      parent: _controller,
-      curve: Curves.easeOutCubic,
-    );
     _bindStream();
   }
 
@@ -351,11 +460,6 @@ class _DockPlayPauseButtonState extends State<_DockPlayPauseButton>
   void _syncPlaying(bool playing) {
     if (_playing == playing) return;
     setState(() => _playing = playing);
-    if (playing) {
-      _controller.forward();
-    } else {
-      _controller.reverse();
-    }
   }
 
   @override
@@ -372,52 +476,15 @@ class _DockPlayPauseButtonState extends State<_DockPlayPauseButton>
   @override
   void dispose() {
     _playingSub?.cancel();
-    _controller.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final borderRadius = BorderRadius.circular(_playing ? 11.0 : 18.0);
-    return RepaintBoundary(
-      child: Tooltip(
-        message: _playing ? '暂停' : '播放',
-        preferBelow: false,
-        verticalOffset: 20,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOutCubic,
-          width: 36,
-          height: 36,
-          decoration: BoxDecoration(
-            color: Colors.white.withValues(alpha: _hovered ? 0.14 : 0.06),
-            borderRadius: borderRadius,
-          ),
-          child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-              borderRadius: borderRadius,
-              hoverColor: Colors.transparent,
-              highlightColor: Colors.transparent,
-              splashColor: Colors.transparent,
-              focusColor: Colors.transparent,
-              onHover: (hovered) => setState(() => _hovered = hovered),
-              onTap: widget.onTap,
-              child: Center(
-                child: AnimatedBuilder(
-                  animation: _curved,
-                  builder: (context, _) => MorphingPlayPauseIcon(
-                    key: const Key('player-play-glyph'),
-                    progress: _curved.value,
-                    size: 20,
-                    color: Colors.white.withValues(alpha: _hovered ? 1.0 : 0.92),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
+    return PlayPauseDockButton(
+      playing: _playing,
+      onTap: widget.onTap,
+      glyphKey: const Key('player-play-glyph'),
     );
   }
 }
@@ -511,6 +578,9 @@ class FloatingGlassPlayerDock extends StatefulWidget {
   final VoidCallback? onStartPip;
   final PlayerFeedbackCallback? onFeedback;
   final PlayerDockInteraction? interaction;
+  final LocalAsrController? localAsrController;
+  final LocalAsrPluginManager? localAsrPluginManager;
+  final int localAsrThreads;
 
   const FloatingGlassPlayerDock({
     super.key,
@@ -524,6 +594,9 @@ class FloatingGlassPlayerDock extends StatefulWidget {
     this.onStartPip,
     this.onFeedback,
     this.interaction,
+    this.localAsrController,
+    this.localAsrPluginManager,
+    this.localAsrThreads = 2,
   });
 
   @override
@@ -560,181 +633,83 @@ class _DockPopoverHost extends StatelessWidget {
     if (rendered == null) return const SizedBox.shrink();
     final child = KeyedSubtree(
       key: ValueKey(rendered),
-      child: bodyBuilder(rendered),
+      child: PopupScrollBarrier(child: bodyBuilder(rendered)),
     );
-    return AnimatedBuilder(
-      animation: controller,
-      child: child,
-      builder: (context, child) {
-        final playerBox =
-            playerBoxKey.currentContext?.findRenderObject() as RenderBox?;
-        final dockBox =
-            dockKey.currentContext?.findRenderObject() as RenderBox?;
-        if (playerBox == null ||
-            dockBox == null ||
-            !playerBox.hasSize ||
-            !dockBox.hasSize) {
-          return const SizedBox.shrink();
-        }
-        final playerSize = playerBox.size;
-        final dockOffset = dockBox.localToGlobal(
-          Offset.zero,
-          ancestor: playerBox,
-        );
-        final dockTop = dockOffset.dy;
-        final dockLeft = dockOffset.dx;
-        final dockRight = dockLeft + dockBox.size.width;
-        final triggerBox =
-            triggerKey?.currentContext?.findRenderObject() as RenderBox?;
-        final double buttonLeft;
-        final double buttonCenterX;
-        if (triggerBox != null && triggerBox.hasSize) {
-          final buttonOffset = triggerBox.localToGlobal(
-            Offset.zero,
-            ancestor: playerBox,
-          );
-          buttonLeft = buttonOffset.dx;
-          buttonCenterX = buttonOffset.dx + triggerBox.size.width / 2;
-        } else {
-          buttonLeft = dockLeft;
-          buttonCenterX = dockLeft + dockBox.size.width / 2;
-        }
-        final viewportMax = math.max(12.0, playerSize.width - width - 12.0);
-        final dockMaxLeft = math.max(dockLeft, dockRight - width);
-        final double left;
-        final double alignmentX;
-        if (rendered == DockPopoverType.shader ||
-            rendered == DockPopoverType.playbackSettings) {
-          left = dockMaxLeft.clamp(12.0, viewportMax);
-          alignmentX = 1;
-        } else if (rendered == DockPopoverType.danmaku) {
-          left = buttonLeft.clamp(
-            math.max(12.0, dockLeft),
-            math.min(viewportMax, dockMaxLeft),
-          );
-          alignmentX = 0;
-        } else {
-          left = (buttonCenterX - width / 2).clamp(
-            math.max(12.0, dockLeft),
-            math.min(viewportMax, dockMaxLeft),
-          );
-          alignmentX = (((buttonCenterX - left) / width * 2) - 1).clamp(
-            -0.9,
-            0.9,
-          );
-        }
-        final progress = controller.value.clamp(0.0, 1.0);
-        final tSpring = kCurveSpring.transform(progress);
-        final dy = lerpDouble(10.0, 0.0, tSpring)!;
-        final scale = lerpDouble(0.92, 1, tSpring)!;
-        final opacity = kCurveM3.transform(progress).clamp(0.0, 1.0);
-        return Positioned(
-          left: left,
-          width: width,
-          bottom: (playerSize.height - dockTop) + 6.0,
-          child: TapRegion(
-            groupId: _popoverGroup,
-            onTapOutside: (_) => onClose(),
-            child: IgnorePointer(
-              ignoring: !active,
-              child: Opacity(
-                opacity: opacity,
-                child: Transform.translate(
-                  offset: Offset(0, dy),
-                  child: Transform.scale(
-                    scale: scale,
-                    alignment: Alignment(alignmentX, 1),
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxHeight: math.max(120.0, dockTop - 20.0),
-                      ),
-                      child: child,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class DockSpringPopover extends StatefulWidget {
-  const DockSpringPopover({
-    super.key,
-    required this.isOpen,
-    this.alignment = Alignment.bottomLeft,
-    required this.child,
-  });
-
-  final bool isOpen;
-  final Alignment alignment;
-  final Widget child;
-
-  @override
-  State<DockSpringPopover> createState() => _DockSpringPopoverState();
-}
-
-class _DockSpringPopoverState extends State<DockSpringPopover>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl;
-
-  @override
-  void initState() {
-    super.initState();
-    _ctrl = AnimationController(
-      vsync: this,
-      duration: kPopoverIn,
-      reverseDuration: kPopoverOut,
-      value: widget.isOpen ? 1.0 : 0.0,
-    );
-  }
-
-  @override
-  void didUpdateWidget(covariant DockSpringPopover oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.isOpen == oldWidget.isOpen) return;
-    if (widget.isOpen) {
-      _ctrl.forward();
-    } else {
-      _ctrl.reverse();
+    final playerBox =
+        playerBoxKey.currentContext?.findRenderObject() as RenderBox?;
+    final dockBox = dockKey.currentContext?.findRenderObject() as RenderBox?;
+    if (playerBox == null ||
+        dockBox == null ||
+        !playerBox.hasSize ||
+        !dockBox.hasSize) {
+      return const SizedBox.shrink();
     }
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _ctrl,
-      builder: (context, child) {
-        if (_ctrl.value <= 0.001) return const SizedBox.shrink();
-        final double tSpring = kCurveSpring.transform(_ctrl.value);
-        final double pM3 = kCurveM3.transform(_ctrl.value).clamp(0.0, 1.0);
-        final double dy = lerpDouble(10.0, 0.0, tSpring)!;
-        final double scale = lerpDouble(0.92, 1.0, tSpring)!.clamp(0.5, 1.15);
-        return IgnorePointer(
-          ignoring: !widget.isOpen,
-          child: Opacity(
-            opacity: pM3,
-            child: Transform.translate(
-              offset: Offset(0, dy),
-              child: Transform.scale(
-                scale: scale,
-                alignment: widget.alignment,
-                child: child,
+    final playerSize = playerBox.size;
+    final dockOffset = dockBox.localToGlobal(Offset.zero, ancestor: playerBox);
+    final dockTop = dockOffset.dy;
+    final dockLeft = dockOffset.dx;
+    final dockRight = dockLeft + dockBox.size.width;
+    final triggerBox =
+        triggerKey?.currentContext?.findRenderObject() as RenderBox?;
+    final double buttonLeft;
+    final double buttonCenterX;
+    if (triggerBox != null && triggerBox.hasSize) {
+      final buttonOffset = triggerBox.localToGlobal(
+        Offset.zero,
+        ancestor: playerBox,
+      );
+      buttonLeft = buttonOffset.dx;
+      buttonCenterX = buttonOffset.dx + triggerBox.size.width / 2;
+    } else {
+      buttonLeft = dockLeft;
+      buttonCenterX = dockLeft + dockBox.size.width / 2;
+    }
+    final viewportMax = math.max(12.0, playerSize.width - width - 12.0);
+    final dockMaxLeft = math.max(dockLeft, dockRight - width);
+    final double left;
+    if (rendered == DockPopoverType.shader ||
+        rendered == DockPopoverType.playbackSettings) {
+      left = dockMaxLeft.clamp(12.0, viewportMax);
+    } else if (rendered == DockPopoverType.danmaku) {
+      left = buttonLeft.clamp(
+        math.max(12.0, dockLeft),
+        math.min(viewportMax, dockMaxLeft),
+      );
+    } else {
+      left = (buttonCenterX - width / 2).clamp(
+        math.max(12.0, dockLeft),
+        math.min(viewportMax, dockMaxLeft),
+      );
+    }
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final snappedLeft = snapPopoverCoordinate(left, dpr);
+    final snappedBottom = snapPopoverCoordinate(
+      (playerSize.height - dockTop) + 6.0,
+      dpr,
+    );
+    final opacity = controller.drive(
+      CurveTween(curve: kMattePopoverEnterCurve),
+    );
+    return Positioned(
+      left: snappedLeft,
+      width: width,
+      bottom: snappedBottom,
+      child: TapRegion(
+        groupId: _popoverGroup,
+        onTapOutside: (_) => onClose(),
+        child: IgnorePointer(
+          ignoring: !active,
+          child: MattePopoverFade(
+            animation: opacity,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: math.max(120.0, dockTop - 20.0),
               ),
+              child: child,
             ),
           ),
-        );
-      },
-      child: widget.child,
+        ),
+      ),
     );
   }
 }
@@ -743,38 +718,33 @@ class _FloatingGlassPlayerDockState extends State<FloatingGlassPlayerDock>
     with TickerProviderStateMixin {
   DockPopoverType? _activePopover;
   DockPopoverType? _renderedPopover;
-  bool _volumeHover = false;
-  bool _volumeDragging = false;
-  bool _volumeExitPending = false;
   bool _danmakuFocused = false;
   final ValueNotifier<double?> _hoverProgress = ValueNotifier<double?>(null);
   final ValueNotifier<bool> _showProgressPreview = ValueNotifier<bool>(false);
   double? _lastPlayerWidth;
   double? _lastPlayerHeight;
   bool? _lastNarrow;
-  Timer? _volumeHideTimer;
 
   final _fallbackPlayerBoxKey = GlobalKey();
   final _dockKey = GlobalKey();
   final _danmakuBtnKey = GlobalKey();
   final _speedBtnKey = GlobalKey();
   final _qualityBtnKey = GlobalKey();
+  final _subtitleBtnKey = GlobalKey();
   final _shaderBtnKey = GlobalKey();
   final _settingsBtnKey = GlobalKey();
 
-  late final AnimationController _volumeSpring;
   late final AnimationController _secondarySpring;
   late final AnimationController _popoverCtrl;
 
   @override
   void initState() {
     super.initState();
-    _volumeSpring = AnimationController.unbounded(vsync: this, value: 0.0);
     _secondarySpring = AnimationController.unbounded(vsync: this, value: 1.0);
     _popoverCtrl = AnimationController(
       vsync: this,
-      duration: _popoverIn,
-      reverseDuration: _popoverOut,
+      duration: kMattePopoverEnterDuration,
+      reverseDuration: kMattePopoverExitDuration,
     )..addStatusListener(_onPopoverStatus);
     widget.interaction?.closePopoverCallback = closePopover;
   }
@@ -797,11 +767,9 @@ class _FloatingGlassPlayerDockState extends State<FloatingGlassPlayerDock>
   @override
   void dispose() {
     widget.interaction?.closePopoverCallback = null;
-    _volumeHideTimer?.cancel();
     _hoverProgress.dispose();
     _showProgressPreview.dispose();
     _popoverCtrl.dispose();
-    _volumeSpring.dispose();
     _secondarySpring.dispose();
     super.dispose();
   }
@@ -817,6 +785,7 @@ class _FloatingGlassPlayerDockState extends State<FloatingGlassPlayerDock>
     DockPopoverType.danmaku => _danmakuBtnKey,
     DockPopoverType.speed => _speedBtnKey,
     DockPopoverType.quality => _qualityBtnKey,
+    DockPopoverType.subtitle => _subtitleBtnKey,
     DockPopoverType.shader => _shaderBtnKey,
     DockPopoverType.playbackSettings => _settingsBtnKey,
   };
@@ -825,8 +794,9 @@ class _FloatingGlassPlayerDockState extends State<FloatingGlassPlayerDock>
     DockPopoverType.danmaku => 340,
     DockPopoverType.speed => 116,
     DockPopoverType.quality => 196,
-    DockPopoverType.shader => 240,
-    DockPopoverType.playbackSettings => 240,
+    DockPopoverType.subtitle => 288,
+    DockPopoverType.shader => _ShaderMenuPanel.menuWidth,
+    DockPopoverType.playbackSettings => 256,
   };
 
   void openPopover(DockPopoverType type) {
@@ -848,65 +818,18 @@ class _FloatingGlassPlayerDockState extends State<FloatingGlassPlayerDock>
     _popoverCtrl.reverse();
   }
 
-  void _setVolumeHover(bool hover) {
-    if (hover) {
-      _volumeHideTimer?.cancel();
-      _volumeExitPending = false;
-      if (!_volumeHover) setState(() => _volumeHover = true);
-      _syncDockSprings(isNarrow: _lastNarrow ?? false);
-      return;
-    }
-    _scheduleVolumeClose();
-  }
-
-  void _scheduleVolumeClose() {
-    // Keep the dock expanded for a short grace period so crossing the gap
-    // between the icon and the slider does not flicker.
-    _volumeHideTimer?.cancel();
-    _volumeExitPending = true;
-    _volumeHideTimer = Timer(const Duration(milliseconds: 140), () {
-      if (!mounted || !_volumeExitPending) return;
-      _volumeExitPending = false;
-      if (_volumeDragging) return;
-      if (_volumeHover) setState(() => _volumeHover = false);
-      _syncDockSprings(isNarrow: _lastNarrow ?? false);
-    });
-  }
-
-  void _setVolumeDragging(bool dragging) {
-    if (_volumeDragging == dragging) return;
-    _volumeDragging = dragging;
-    if (dragging) {
-      _volumeHideTimer?.cancel();
-      _volumeExitPending = false;
-    }
-    _syncDockSprings(isNarrow: _lastNarrow ?? false);
-    if (!dragging && !_volumeHover) _scheduleVolumeClose();
-  }
-
   void _setDanmakuFocused(bool focused) {
     if (_danmakuFocused == focused) return;
-    if (focused) {
-      _volumeHideTimer?.cancel();
-      if (_volumeExitPending) {
-        // The pointer already left the volume control; resolve the pending
-        // exit now so the secondary rail stays still while typing.
-        _volumeExitPending = false;
-        _volumeHover = false;
-      }
-      closePopover();
-    }
+    if (focused) closePopover();
     setState(() => _danmakuFocused = focused);
     widget.interaction?.setDanmakuFocused(focused);
     _syncDockSprings(isNarrow: _lastNarrow ?? false);
   }
 
-  /// Drives every dock expansion slot from the same critically damped spring
-  /// so both sides move in phase.
+  /// Keeps the secondary rail stable on narrow docks while the danmaku editor
+  /// is focused; volume no longer changes any horizontal dock width.
   void _syncDockSprings({required bool isNarrow}) {
-    final volumeOpen = _volumeHover || _volumeDragging;
-    final showSecondary = !isNarrow || (!volumeOpen && !_danmakuFocused);
-    _springTo(_volumeSpring, volumeOpen ? 1.0 : 0.0);
+    final showSecondary = !isNarrow || !_danmakuFocused;
     _springTo(_secondarySpring, showSecondary ? 1.0 : 0.0);
   }
 
@@ -961,8 +884,15 @@ class _FloatingGlassPlayerDockState extends State<FloatingGlassPlayerDock>
         final hideXs = playerW <= 440;
         final dockMargin = hideSm ? 8.0 : 12.0;
         final dockPadH = hideSm ? 8.0 : 12.0;
-        final previewBottom = dockMargin + 86.0;
         final danmakuTimes = session.visibleDanmakuTimes;
+        final progressHeight = StealthProgressBar.heightFor(
+          hasWave:
+              danmakuTimes.isNotEmpty && session.duration > Duration.zero,
+        );
+        final previewBottom =
+            dockMargin +
+            86.0 -
+            (StealthProgressBar.waveHeight - progressHeight);
         final listenPosition =
             widget.controlsVisible ||
             _showProgressPreview.value ||
@@ -986,132 +916,63 @@ class _FloatingGlassPlayerDockState extends State<FloatingGlassPlayerDock>
                       dockMargin,
                       dockMargin,
                     ),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(16),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.45),
-                            blurRadius: 24,
-                            offset: const Offset(0, 8),
+                    child: PlayerDockSurface(
+                      surfaceKey: _dockKey,
+                      horizontalPadding: dockPadH,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          RepaintBoundary(
+                            child: listenPosition
+                                ? ValueListenableBuilder<Duration>(
+                                    valueListenable:
+                                        session.positionNotifier,
+                                    builder: (context, position, _) =>
+                                        _buildProgressBar(
+                                          session,
+                                          position,
+                                          danmakuTimes,
+                                        ),
+                                  )
+                                : _buildProgressBar(
+                                    session,
+                                    session.position,
+                                    danmakuTimes,
+                                  ),
+                          ),
+                          const SizedBox(height: 4),
+                          _DockControls(
+                            session: session,
+                            shaderLabel: shaderLabel,
+                            shaderActive: shaderActive,
+                            playerWidth: playerW,
+                            hideMd: hideMd,
+                            hideSm: hideSm,
+                            hideXs: hideXs,
+                            activePopover: _activePopover,
+                            isFullscreen: widget.isFullscreen,
+                            onToggleFullscreen: widget.onToggleFullscreen,
+                            onOpenPopover: openPopover,
+                            danmakuBtnKey: _danmakuBtnKey,
+                            speedBtnKey: _speedBtnKey,
+                            qualityBtnKey: _qualityBtnKey,
+                            subtitleBtnKey: _subtitleBtnKey,
+                            shaderBtnKey: _shaderBtnKey,
+                            settingsBtnKey: _settingsBtnKey,
+                            onToggleVolume: _toggleVolume,
+                            onNext: _playNext,
+                            onTogglePlayback:
+                                widget.onTogglePlayback ?? session.togglePlay,
+                            onStepFrame: widget.onStepFrame,
+                            onStartPip: widget.onStartPip,
+                            onFeedback: widget.onFeedback,
+                            secondarySpring: _secondarySpring,
+                            dockSurfaceKey: _dockKey,
+                            interaction: widget.interaction,
+                            localAsrController: widget.localAsrController,
+                            onInputFocusChanged: _setDanmakuFocused,
                           ),
                         ],
-                      ),
-                      child: Container(
-                        key: _dockKey,
-                        foregroundDecoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.11),
-                            width: 1,
-                            strokeAlign: BorderSide.strokeAlignInside,
-                          ),
-                        ),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(16),
-                          child: Stack(
-                            children: [
-                              const Positioned.fill(
-                                child: DecoratedBox(
-                                  decoration: BoxDecoration(
-                                    gradient: LinearGradient(
-                                      begin: Alignment.topCenter,
-                                      end: Alignment.bottomCenter,
-                                      colors: [
-                                        Color(0xD81D1D24),
-                                        Color(0xE8141419),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              Positioned(
-                                top: 0,
-                                left: 0,
-                                right: 0,
-                                child: IgnorePointer(
-                                  child: Container(
-                                    height: 1,
-                                    decoration: BoxDecoration(
-                                      gradient: LinearGradient(
-                                        colors: [
-                                          Colors.white.withValues(alpha: 0),
-                                          Colors.white.withValues(alpha: 0.20),
-                                          Colors.white.withValues(alpha: 0),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              Padding(
-                                padding: EdgeInsets.fromLTRB(
-                                  dockPadH,
-                                  6,
-                                  dockPadH,
-                                  8,
-                                ),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    RepaintBoundary(
-                                      child: listenPosition
-                                          ? ValueListenableBuilder<Duration>(
-                                              valueListenable:
-                                                  session.positionNotifier,
-                                              builder: (context, position, _) =>
-                                                  _buildProgressBar(
-                                                    session,
-                                                    position,
-                                                    danmakuTimes,
-                                                  ),
-                                            )
-                                          : _buildProgressBar(
-                                              session,
-                                              session.position,
-                                              danmakuTimes,
-                                            ),
-                                    ),
-                                    const SizedBox(height: 4),
-                                    _DockControls(
-                                      session: session,
-                                      shaderLabel: shaderLabel,
-                                      shaderActive: shaderActive,
-                                      playerWidth: playerW,
-                                      hideMd: hideMd,
-                                      hideSm: hideSm,
-                                      hideXs: hideXs,
-                                      activePopover: _activePopover,
-                                      isFullscreen: widget.isFullscreen,
-                                      onToggleFullscreen:
-                                          widget.onToggleFullscreen,
-                                      onOpenPopover: openPopover,
-                                      danmakuBtnKey: _danmakuBtnKey,
-                                      speedBtnKey: _speedBtnKey,
-                                      qualityBtnKey: _qualityBtnKey,
-                                      shaderBtnKey: _shaderBtnKey,
-                                      settingsBtnKey: _settingsBtnKey,
-                                      onToggleVolume: _toggleVolume,
-                                      onNext: _playNext,
-                                      onTogglePlayback:
-                                          widget.onTogglePlayback ??
-                                          session.togglePlay,
-                                      onStepFrame: widget.onStepFrame,
-                                      onStartPip: widget.onStartPip,
-                                      onFeedback: widget.onFeedback,
-                                      volumeSpring: _volumeSpring,
-                                      secondarySpring: _secondarySpring,
-                                      onVolumeHoverChanged: _setVolumeHover,
-                                      onVolumeDragChanged: _setVolumeDragging,
-                                      interaction: widget.interaction,
-                                      onInputFocusChanged: _setDanmakuFocused,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
                       ),
                     ),
                   ),
@@ -1189,19 +1050,25 @@ class _FloatingGlassPlayerDockState extends State<FloatingGlassPlayerDock>
                   onClose: closePopover,
                   onFeedback: widget.onFeedback,
                 ),
+                DockPopoverType.subtitle => SubtitleMenuPanel(
+                  videoSession: session,
+                  localAsr: widget.localAsrController,
+                  pluginManager: widget.localAsrPluginManager,
+                  owner: session,
+                  threads: widget.localAsrThreads,
+                  playbackPaused: () => !session.playing,
+                  playbackSilenced: () =>
+                      session.muted || session.volume <= 0,
+                  onClose: closePopover,
+                  onFeedback: widget.onFeedback,
+                ),
                 DockPopoverType.shader => _ShaderMenuPanel(
                   session: session,
-                  onClose: closePopover,
                   onFeedback: widget.onFeedback,
                 ),
                 DockPopoverType.playbackSettings => _PlaybackSettingsPanel(
                   session: session,
-                  shaderLabel: shaderLabel,
                   onClose: closePopover,
-                  onMore: () {
-                    closePopover();
-                    context.go('/settings');
-                  },
                 ),
               },
             ),
@@ -1254,6 +1121,7 @@ class _DockControls extends StatelessWidget {
     required this.danmakuBtnKey,
     required this.speedBtnKey,
     required this.qualityBtnKey,
+    required this.subtitleBtnKey,
     required this.shaderBtnKey,
     required this.settingsBtnKey,
     required this.onToggleVolume,
@@ -1262,12 +1130,11 @@ class _DockControls extends StatelessWidget {
     required this.onStepFrame,
     required this.onStartPip,
     required this.onFeedback,
-    required this.volumeSpring,
     required this.secondarySpring,
-    required this.onVolumeHoverChanged,
-    required this.onVolumeDragChanged,
+    required this.dockSurfaceKey,
     required this.onInputFocusChanged,
     this.interaction,
+    this.localAsrController,
   });
 
   final PlayerSession session;
@@ -1284,6 +1151,7 @@ class _DockControls extends StatelessWidget {
   final GlobalKey danmakuBtnKey;
   final GlobalKey speedBtnKey;
   final GlobalKey qualityBtnKey;
+  final GlobalKey subtitleBtnKey;
   final GlobalKey shaderBtnKey;
   final GlobalKey settingsBtnKey;
   final VoidCallback onToggleVolume;
@@ -1292,12 +1160,11 @@ class _DockControls extends StatelessWidget {
   final ValueChanged<int>? onStepFrame;
   final VoidCallback? onStartPip;
   final PlayerFeedbackCallback? onFeedback;
-  final Animation<double> volumeSpring;
   final Animation<double> secondarySpring;
-  final ValueChanged<bool> onVolumeHoverChanged;
-  final ValueChanged<bool> onVolumeDragChanged;
+  final GlobalKey dockSurfaceKey;
   final ValueChanged<bool> onInputFocusChanged;
   final PlayerDockInteraction? interaction;
+  final LocalAsrController? localAsrController;
 
   @override
   Widget build(BuildContext context) {
@@ -1319,16 +1186,19 @@ class _DockControls extends StatelessWidget {
             tooltip: '下一个视频',
             onTap: onNext,
           ),
-        _PlayerVolumeControl(
+        DockVolumeControl(
           key: const Key('player-volume-control'),
-          session: session,
-          allowSlider: playerWidth > 520,
-          layout: volumeSpring,
+          buttonKey: const Key('player-volume'),
+          dockSurfaceKey: dockSurfaceKey,
+          listenable: session,
+          readVolume: () => session.volume,
+          onVolumeChanged: (value, immediate) =>
+              session.setVolume(value, immediate: immediate),
           onToggleMute: onToggleVolume,
-          onHoverChanged: onVolumeHoverChanged,
-          onDragChanged: onVolumeDragChanged,
-          onFeedback: onFeedback,
+          onExpandedChanged: (expanded) =>
+              interaction?.setVolumeExpanded(expanded),
         ),
+        const SizedBox(width: 10),
         if (!hideXs) ...[
           const SizedBox(width: 10),
           _DockTimeText(session: session, playerWidth: playerWidth),
@@ -1381,11 +1251,14 @@ class _DockControls extends StatelessWidget {
         if (!hideSm)
           _PopoverTrigger(
             anchorKey: speedBtnKey,
-            child: _DockMenuTextButton(
-              key: const Key('player-speed'),
-              label: _formatRate(session.rate),
-              tooltip: '\u64ad\u653e\u901f\u5ea6',
-              onTap: () => onOpenPopover(DockPopoverType.speed),
+            child: ValueListenableBuilder<double>(
+              valueListenable: session.rateNotifier,
+              builder: (context, rate, _) => _DockMenuTextButton(
+                key: const Key('player-speed'),
+                label: _formatRate(rate),
+                tooltip: '\u64ad\u653e\u901f\u5ea6',
+                onTap: () => onOpenPopover(DockPopoverType.speed),
+              ),
             ),
           ),
         if (!hideSm)
@@ -1399,6 +1272,55 @@ class _DockControls extends StatelessWidget {
               // reserved for the quality popover rows below.
               onTap: () => onOpenPopover(DockPopoverType.quality),
             ),
+          ),
+        // Keep the subtitle button in the same medium-width tier as the
+        // playback settings button; showing it at >580px squeezed the danmaku
+        // input below its 90px visibility threshold at 657px dock widths.
+        if (!hideMd)
+          ListenableBuilder(
+            listenable: Listenable.merge([
+              session.subtitles,
+              ?localAsrController,
+            ]),
+            builder: (context, _) {
+              final localActive =
+                  localAsrController?.isOwnerSelected(session) ?? false;
+              final subActive =
+                  session.subtitles.hasActiveTrack || localActive;
+              return _PopoverTrigger(
+                anchorKey: subtitleBtnKey,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    DockIconButton(
+                      key: const Key('player-subtitle'),
+                      icon: subActive
+                          ? Icons.closed_caption_rounded
+                          : Icons.closed_caption_off_rounded,
+                      iconSize: 18,
+                      iconColor: subActive ? cs.primary : Colors.white70,
+                      tooltip: '字幕',
+                      onTap: () => onOpenPopover(DockPopoverType.subtitle),
+                    ),
+                    if (subActive)
+                      Positioned(
+                        top: 6,
+                        right: 6,
+                        child: IgnorePointer(
+                          child: Container(
+                            width: 5,
+                            height: 5,
+                            decoration: BoxDecoration(
+                              color: cs.primary,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              );
+            },
           ),
         _PopoverTrigger(
           anchorKey: shaderBtnKey,
@@ -1539,260 +1461,6 @@ class _DockTimeText extends StatelessWidget {
   }
 }
 
-class _PlayerVolumeControl extends StatefulWidget {
-  const _PlayerVolumeControl({
-    super.key,
-    required this.session,
-    required this.allowSlider,
-    required this.layout,
-    required this.onToggleMute,
-    required this.onHoverChanged,
-    required this.onDragChanged,
-    required this.onFeedback,
-  });
-
-  final PlayerSession session;
-  final bool allowSlider;
-  final Animation<double> layout;
-  final VoidCallback onToggleMute;
-  final ValueChanged<bool> onHoverChanged;
-  final ValueChanged<bool> onDragChanged;
-  final PlayerFeedbackCallback? onFeedback;
-
-  @override
-  State<_PlayerVolumeControl> createState() => _PlayerVolumeControlState();
-}
-
-class _PlayerVolumeControlState extends State<_PlayerVolumeControl>
-    with SingleTickerProviderStateMixin {
-  bool _hover = false;
-  late final AnimationController _displayController;
-  Tween<double>? _displayTween;
-  double _display = 0;
-  double _target = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    _target = widget.session.volume;
-    _display = _target;
-    _displayController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 180),
-    )..addListener(_onDisplayTick);
-    widget.session.addListener(_onSessionVolume);
-  }
-
-  @override
-  void didUpdateWidget(covariant _PlayerVolumeControl oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.session == widget.session) return;
-    oldWidget.session.removeListener(_onSessionVolume);
-    widget.session.addListener(_onSessionVolume);
-    _target = widget.session.volume;
-    _display = _target;
-    _displayTween = null;
-    _displayController.stop();
-  }
-
-  @override
-  void dispose() {
-    widget.session.removeListener(_onSessionVolume);
-    _displayController.dispose();
-    super.dispose();
-  }
-
-  double get _animatedValue {
-    final tween = _displayTween;
-    if (tween == null || !_displayController.isAnimating) return _display;
-    return tween.transform(
-      Curves.easeOutCubic.transform(_displayController.value),
-    );
-  }
-
-  void _onDisplayTick() {
-    final value = _animatedValue;
-    if (!mounted) return;
-    setState(() => _display = value);
-  }
-
-  void _onSessionVolume() {
-    final target = widget.session.volume;
-    if ((target - _target).abs() < 0.01) return;
-    final from = _animatedValue;
-    _displayTween = Tween(begin: from, end: target);
-    _target = target;
-    _displayController.forward(from: 0);
-  }
-
-  void _setHover(bool value) {
-    if (_hover == value) return;
-    setState(() => _hover = value);
-    widget.onHoverChanged(value);
-  }
-
-  void _setVolume(double value, {bool immediate = false}) {
-    final next = value.clamp(0, 100).toDouble();
-    _displayController.stop();
-    _displayTween = null;
-    _target = next;
-    _display = next;
-    if (mounted) setState(() {});
-    widget.session.setVolume(next, immediate: immediate);
-  }
-
-  IconData _volumeIcon(double value) => value <= 0
-      ? Icons.volume_off_rounded
-      : (value < 50 ? Icons.volume_down_rounded : Icons.volume_up_rounded);
-
-  @override
-  Widget build(BuildContext context) {
-    final session = widget.session;
-    final cs = Theme.of(context).colorScheme;
-    final icon = _volumeIcon(session.volume);
-    final display = _animatedValue.clamp(0, 100).toDouble();
-    return MouseRegion(
-      key: const Key('player-volume-hover'),
-      onEnter: (_) => _setHover(true),
-      onExit: (_) => _setHover(false),
-      child: Listener(
-        onPointerSignal: (event) {
-          if (!widget.allowSlider || event is! PointerScrollEvent) return;
-          final delta = event.scrollDelta.dy > 0 ? -5.0 : 5.0;
-          _setVolume(session.volume + delta, immediate: true);
-        },
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            DockIconButton(
-              key: const Key('player-volume'),
-              icon: icon,
-              iconWidget: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 120),
-                transitionBuilder: (child, animation) =>
-                    FadeTransition(opacity: animation, child: child),
-                child: Icon(
-                  icon,
-                  key: ValueKey(icon),
-                  size: 18,
-                  color: Colors.white.withValues(alpha: 0.90),
-                ),
-              ),
-              iconSize: 18,
-              onTap: widget.onToggleMute,
-            ),
-            _DockSpringSlot(
-              key: const Key('player-volume-slider'),
-              spring: widget.layout,
-              maxWidth: 126,
-              height: 32,
-              alignment: Alignment.centerLeft,
-              enabled: widget.allowSlider,
-              child: SizedBox(
-                width: 126,
-                height: 32,
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: SliderTheme(
-                        data: SliderTheme.of(context).copyWith(
-                          trackHeight: 4,
-                          activeTrackColor: cs.primary,
-                          inactiveTrackColor: Colors.white.withValues(
-                            alpha: 0.24,
-                          ),
-                          thumbColor: Colors.white,
-                          overlayColor: Colors.transparent,
-                          thumbShape: _GlowSliderThumbShape(
-                            glow: _hover,
-                            glowColor: cs.primary,
-                          ),
-                          overlayShape: SliderComponentShape.noOverlay,
-                        ),
-                        child: Slider(
-                          value: display,
-                          min: 0,
-                          max: 100,
-                          onChanged: _setVolume,
-                          onChangeStart: (_) => widget.onDragChanged(true),
-                          onChangeEnd: (value) {
-                            widget.onDragChanged(false);
-                            _setVolume(value, immediate: true);
-                          },
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    SizedBox(
-                      width: 34,
-                      child: Text(
-                        '${display.round()}%',
-                        key: const Key('player-volume-percent'),
-                        textAlign: TextAlign.right,
-                        style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.90),
-                          fontSize: 11,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _GlowSliderThumbShape extends SliderComponentShape {
-  const _GlowSliderThumbShape({required this.glow, required this.glowColor});
-
-  final bool glow;
-  final Color glowColor;
-
-  @override
-  Size getPreferredSize(bool isEnabled, bool isDiscrete) => const Size(12, 12);
-
-  @override
-  void paint(
-    PaintingContext context,
-    Offset center, {
-    required Animation<double> activationAnimation,
-    required Animation<double> enableAnimation,
-    required bool isDiscrete,
-    required TextPainter labelPainter,
-    required RenderBox parentBox,
-    required SliderThemeData sliderTheme,
-    required TextDirection textDirection,
-    required double value,
-    required double textScaleFactor,
-    required Size sizeWithOverflow,
-  }) {
-    final canvas = context.canvas;
-    if (glow) {
-      canvas.drawCircle(
-        center,
-        9,
-        Paint()
-          ..color = glowColor.withValues(alpha: 0.30)
-          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3),
-      );
-    }
-    canvas.drawCircle(
-      center + const Offset(0, 1),
-      6,
-      Paint()
-        ..color = Colors.black.withValues(alpha: 0.24)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2),
-    );
-    canvas.drawCircle(center, 6, Paint()..color = Colors.white);
-  }
-}
-
 class _DockMenuTextButton extends StatefulWidget {
   const _DockMenuTextButton({
     super.key,
@@ -1864,58 +1532,7 @@ String _formatTime(Duration value) {
   return hours > 0 ? '$hours:$minutes:$seconds' : '$minutes:$seconds';
 }
 
-class _DanmakuTuneButton extends StatefulWidget {
-  const _DanmakuTuneButton({required this.open, required this.onTap});
-
-  final bool open;
-  final VoidCallback onTap;
-
-  @override
-  State<_DanmakuTuneButton> createState() => _DanmakuTuneButtonState();
-}
-
-class _DanmakuTuneButtonState extends State<_DanmakuTuneButton> {
-  bool _hover = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      child: GestureDetector(
-        key: const Key('player-danmaku-settings'),
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          curve: kCurveM3,
-          width: 26,
-          height: 26,
-          decoration: BoxDecoration(
-            color: widget.open
-                ? Colors.white.withValues(alpha: 0.16)
-                : Colors.white.withValues(alpha: _hover ? 0.10 : 0),
-            shape: BoxShape.circle,
-          ),
-          alignment: Alignment.center,
-          child: Icon(
-            Icons.tune_rounded,
-            size: 15,
-            color: widget.open
-                ? cs.primary
-                : _hover
-                ? Colors.white
-                : Colors.white70,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class AnchoredDanmakuBar extends StatefulWidget {
+class AnchoredDanmakuBar extends StatelessWidget {
   final PlayerSession session;
   final double maxInputWidth;
   final bool allowInput;
@@ -1938,307 +1555,57 @@ class AnchoredDanmakuBar extends StatefulWidget {
   });
 
   @override
-  State<AnchoredDanmakuBar> createState() => _AnchoredDanmakuBarState();
-}
-
-class _AnchoredDanmakuBarState extends State<AnchoredDanmakuBar>
-    with TickerProviderStateMixin {
-  final _input = TextEditingController();
-  final _focus = FocusNode(debugLabel: 'Danmaku input');
-  late final AnimationController _sendSpring;
-  late final AnimationController _inputRevealCtrl;
-  Widget? _inputRowCache;
-  bool? _inputRowEnabled;
-  ColorScheme? _inputRowScheme;
-
-  bool get _inputVisible => widget.allowInput && widget.maxInputWidth >= 90;
-
-  @override
-  void initState() {
-    super.initState();
-    _sendSpring = AnimationController.unbounded(vsync: this, value: 0.0);
-    _inputRevealCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 240),
-      reverseDuration: const Duration(milliseconds: 200),
-      value: _inputVisible ? 1.0 : 0.0,
-    );
-    _focus.addListener(() {
-      if (!mounted) return;
-      setState(() {});
-      widget.onInputFocusChanged(_focus.hasFocus);
-      _syncSendVisibility();
-    });
-    _input.addListener(() {
-      if (!mounted) return;
-      setState(() {});
-      _syncSendVisibility();
-    });
-  }
-
-  @override
-  void didUpdateWidget(covariant AnchoredDanmakuBar oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!widget.allowInput && _focus.hasFocus) _focus.unfocus();
-    // `allowInput` is the parent's immutable snapshot, so a danmaku toggle is
-    // visible here even though both widgets share the same mutable session.
-    final wasVisible = oldWidget.allowInput && oldWidget.maxInputWidth >= 90;
-    final nowVisible = _inputVisible;
-    if (wasVisible != nowVisible) {
-      if (nowVisible) {
-        _inputRevealCtrl.forward();
-      } else {
-        _focus.unfocus();
-        _inputRevealCtrl.reverse();
-      }
-      // The send slot lives inside the reveal row; resolve its target after
-      // the frame so no animation starts inside a build pass.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _syncSendVisibility();
-      });
-    }
-  }
-
-  @override
-  void dispose() {
-    _inputRevealCtrl.dispose();
-    _sendSpring.dispose();
-    _input.dispose();
-    _focus.dispose();
-    super.dispose();
-  }
-
-  void _syncSendVisibility() {
-    final show =
-        widget.allowInput &&
-        widget.session.danmakuVisible &&
-        (_focus.hasFocus || _input.text.trim().isNotEmpty) &&
-        widget.maxInputWidth >= 90;
-    _springTo(_sendSpring, show ? 1.0 : 0.0);
-  }
-
-  Future<void> _send() async {
-    final text = _input.text.trim();
-    if (text.isEmpty) return;
-    try {
-      await widget.session.sendDanmaku(text);
-      if (!mounted) return;
-      _input.clear();
-      _focus.unfocus();
-      PiliToast.show(context, '弹幕已发送');
-    } catch (error) {
-      if (!mounted) return;
-      final message = error is StateError
-          ? error.message
-          : error is BiliApiException
-          ? error.message
-          : '弹幕发送失败，请稍后重试';
-      PiliToast.show(context, message);
-    }
-  }
-
-  Widget _buildInput(bool enabled) {
-    return Opacity(
-      opacity: enabled ? 1 : 0.45,
-      child: BiliTextField(
-        fieldKey: const Key('danmaku-input'),
-        enabled: enabled,
-        controller: _input,
-        focusNode: _focus,
-        hintText: enabled ? '发个友善的弹幕...' : '已关闭弹幕',
-        height: 30,
-        fontSize: 12,
-        fillColor: Colors.transparent,
-        showBorder: false,
-        hintColor: Colors.white.withValues(alpha: 0.45),
-        textColor: Colors.white,
-        cursorColor: Colors.white,
-        padding: EdgeInsets.zero,
-        onSubmitted: (_) => unawaited(_send()),
-        onTapOutside: _handleTapOutside,
-      ),
-    );
-  }
-
-  /// The reveal row is cached so parent-layout rebuilds (for example while a
-  /// volume spring changes the available width) never rebuild the TextField.
-  Widget _inputRow(bool enabled, ColorScheme cs) {
-    if (_inputRowCache != null &&
-        _inputRowEnabled == enabled &&
-        _inputRowScheme == cs) {
-      return _inputRowCache!;
-    }
-    _inputRowEnabled = enabled;
-    _inputRowScheme = cs;
-    return _inputRowCache = Row(
-      children: [
-        Container(
-          width: 1,
-          height: 14,
-          // Compact, symmetric gap between the tune icon and the input.
-          margin: const EdgeInsets.symmetric(horizontal: 4),
-          color: Colors.white.withValues(alpha: 0.15),
-        ),
-        Expanded(child: RepaintBoundary(child: _buildInput(enabled))),
-        _DockSpringSlot(
-          spring: _sendSpring,
-          maxWidth: 56,
-          height: 22,
-          alignment: Alignment.centerRight,
-          child: GestureDetector(
-            onTap: () => unawaited(_send()),
-            child: Container(
-              height: 22,
-              margin: const EdgeInsets.only(left: 4),
-              padding: const EdgeInsets.symmetric(horizontal: 9),
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: cs.primary,
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                '发送',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w500,
-                  color: cs.onPrimary,
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  void _handleTapOutside(PointerDownEvent event) {
-    final render = widget.settingsKey.currentContext?.findRenderObject();
-    if (render is RenderBox && render.hasSize) {
-      final local = render.globalToLocal(event.position);
-      if ((Offset.zero & render.size).contains(local)) return;
-    }
-    _focus.unfocus();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final enabled = widget.session.danmakuVisible;
-    final focused = enabled && _focus.hasFocus;
-    final fullInputWidth = widget.maxInputWidth.clamp(0.0, double.infinity);
-    final inputRow = _inputRow(enabled, cs);
-
-    return TapRegion(
-      groupId: _popoverGroup,
-      child: Container(
-        key: widget.settingsKey,
-        height: 32,
-        padding: const EdgeInsets.symmetric(horizontal: 4),
-        decoration: BoxDecoration(
-          color: !enabled
-              ? Colors.white.withValues(alpha: 0.035)
-              : Colors.white.withValues(alpha: focused ? 0.12 : 0.06),
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(
-            color: focused ? cs.primary : Colors.white.withValues(alpha: 0.09),
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: GestureDetector(
-                key: const Key('player-danmaku-toggle'),
-                onTap: widget.onToggle,
-                child: AnimatedContainer(
-                  duration: kMicroMotion,
-                  curve: kCurveM3,
-                  width: 42,
-                  height: 22,
-                  padding: const EdgeInsets.all(2),
-                  decoration: BoxDecoration(
-                    color: enabled
-                        ? cs.primary.withValues(alpha: 0.22)
-                        : Colors.white.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: AnimatedAlign(
-                    duration: kMicroMotion,
-                    curve: kCurveM3,
-                    alignment: enabled
-                        ? Alignment.centerRight
-                        : Alignment.centerLeft,
-                    child: Container(
-                      width: 18,
-                      height: 18,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: enabled
-                            ? cs.primary
-                            : Colors.white.withValues(alpha: 0.45),
-                        shape: BoxShape.circle,
-                      ),
-                      child: Text(
-                        enabled ? '弹' : '关',
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w500,
-                          color: enabled
-                              ? cs.onPrimary
-                              : const Color(0xFF0F172A),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 4),
-            _DanmakuTuneButton(
-              open: widget.settingsOpen,
-              onTap: widget.onOpenSettings,
-            ),
-            AnimatedBuilder(
-              key: const Key('danmaku-input-reveal'),
-              animation: _inputRevealCtrl,
-              child: inputRow,
-              builder: (context, child) {
-                final t = Curves.easeOutCubic.transform(
-                  _inputRevealCtrl.value.clamp(0.0, 1.0),
-                );
-                if (t <= 0.001 || fullInputWidth < 90) {
-                  return const SizedBox.shrink();
-                }
-                final opacity = ((t - 0.15) / 0.85).clamp(0.0, 1.0);
-                return IgnorePointer(
-                  ignoring: t < 0.6,
-                  child: ClipRect(
-                    child: SizedBox(
-                      width: fullInputWidth * t,
-                      child: OverflowBox(
-                        alignment: Alignment.centerLeft,
-                        minWidth: fullInputWidth,
-                        maxWidth: fullInputWidth,
-                        child: Opacity(opacity: opacity, child: child),
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
-          ],
-        ),
-      ),
+    final enabled = session.danmakuVisible;
+    return DanmakuInputBar(
+      danmakuVisible: enabled,
+      allowInput: allowInput,
+      inputWidth: maxInputWidth,
+      inputEnabled: enabled,
+      inputFieldKey: const Key('danmaku-input'),
+      hintText: enabled ? '发个友善的弹幕...' : '已关闭弹幕',
+      settingsKey: settingsKey,
+      settingsOpen: settingsOpen,
+      toggleKey: const Key('player-danmaku-toggle'),
+      tuneKey: const Key('player-danmaku-settings'),
+      revealKey: const Key('danmaku-input-reveal'),
+      tapRegionGroupId: _popoverGroup,
+      onToggle: onToggle,
+      onOpenSettings: onOpenSettings,
+      onFocusChanged: onInputFocusChanged,
+      onSend: (text) async {
+        try {
+          await session.sendDanmaku(text);
+          if (context.mounted) PiliToast.show(context, '弹幕已发送');
+          return true;
+        } catch (error) {
+          if (context.mounted) {
+            final message = error is StateError
+                ? error.message
+                : error is BiliApiException
+                ? error.message
+                : '弹幕发送失败，请稍后重试';
+            PiliToast.show(context, message);
+          }
+          return false;
+        }
+      },
     );
   }
 }
 
 class _PopoverCard extends StatelessWidget {
-  const _PopoverCard({required this.width, required this.child});
+  const _PopoverCard({
+    required this.width,
+    required this.child,
+    this.bordered = true,
+    this.backgroundColor,
+  });
 
   final double width;
   final Widget child;
+  final bool bordered;
+  final Color? backgroundColor;
 
   @override
   Widget build(BuildContext context) {
@@ -2250,7 +1617,7 @@ class _PopoverCard extends StatelessWidget {
       width: width,
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
-        color: cs.surfaceContainerHighest,
+        color: backgroundColor ?? cs.surfaceContainerHighest,
         borderRadius: BorderRadius.circular(12),
         boxShadow: [
           BoxShadow(
@@ -2260,14 +1627,16 @@ class _PopoverCard extends StatelessWidget {
           ),
         ],
       ),
-      foregroundDecoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: borderColor,
-          width: 1.5,
-          strokeAlign: BorderSide.strokeAlignInside,
-        ),
-      ),
+      foregroundDecoration: bordered
+          ? BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: borderColor,
+                width: 1.5,
+                strokeAlign: BorderSide.strokeAlignInside,
+              ),
+            )
+          : null,
       child: Material(
         type: MaterialType.transparency,
         child: Padding(padding: const EdgeInsets.all(6), child: child),
@@ -2278,20 +1647,17 @@ class _PopoverCard extends StatelessWidget {
 
 class _DockSpringSlot extends StatelessWidget {
   const _DockSpringSlot({
-    super.key,
     required this.spring,
     required this.maxWidth,
     required this.height,
     required this.child,
     this.alignment = Alignment.center,
-    this.enabled = true,
   });
 
   final Animation<double> spring;
   final double maxWidth;
   final double height;
   final Alignment alignment;
-  final bool enabled;
   final Widget child;
 
   @override
@@ -2300,7 +1666,7 @@ class _DockSpringSlot extends StatelessWidget {
       animation: spring,
       child: child,
       builder: (context, child) {
-        final t = enabled ? spring.value.clamp(0.0, 1.0) : 0.0;
+        final t = spring.value.clamp(0.0, 1.0);
         final fade = ((t - 0.18) / 0.82).clamp(0.0, 1.0);
         return SizedBox(
           width: maxWidth * t,
@@ -2376,33 +1742,46 @@ class _SpeedMenuPanel extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     return _PopoverCard(
       width: 116,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          for (final rate in _rates)
-            _MenuRow(
-              selected: (session.rate - rate).abs() < 0.001,
-              onTap: () {
-                session.setRate(rate);
-                onFeedback?.call(
-                  '${_formatRate(rate)} 倍速',
-                  Icons.speed_rounded,
-                );
-                onClose();
-              },
-              child: Row(
-                children: [
-                  Text(
-                    _formatRate(rate),
-                    style: TextStyle(fontSize: 12, color: cs.onSurface),
-                  ),
-                  const Spacer(),
-                  if ((session.rate - rate).abs() < 0.001)
-                    Icon(Icons.check_rounded, size: 16, color: cs.primary),
-                ],
+      child: ValueListenableBuilder<double>(
+        valueListenable: session.rateNotifier,
+        builder: (context, currentRate, _) => Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final rate in _rates)
+              _MenuRow(
+                selected: (currentRate - rate).abs() < 0.001,
+                onTap: () {
+                  // Close the popover first, then optimistically update the
+                  // rate immediately; feedback is deferred so the close
+                  // animation starts without competing UI work in the same
+                  // pointer event.
+                  onClose();
+                  unawaited(session.setRate(rate));
+                  scheduleMicrotask(() {
+                    onFeedback?.call(
+                      '${_formatRate(rate)} 倍速',
+                      Icons.speed_rounded,
+                    );
+                  });
+                },
+                child: Row(
+                  children: [
+                    Text(
+                      _formatRate(rate),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurface,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    const Spacer(),
+                    if ((currentRate - rate).abs() < 0.001)
+                      Icon(Icons.check_rounded, size: 16, color: cs.primary),
+                  ],
+                ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -2468,6 +1847,9 @@ class _QualityMenuPanel extends StatelessWidget {
                                       style: TextStyle(
                                         fontSize: 12,
                                         color: cs.onSurface,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures(),
+                                        ],
                                       ),
                                     ),
                                   ),
@@ -2509,314 +1891,695 @@ class _QualityMenuPanel extends StatelessWidget {
 class _PlaybackSettingsPanel extends StatelessWidget {
   const _PlaybackSettingsPanel({
     required this.session,
-    required this.shaderLabel,
     required this.onClose,
-    required this.onMore,
   });
 
   final PlayerSession session;
-  final String shaderLabel;
   final VoidCallback onClose;
-  final VoidCallback onMore;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return _PopoverCard(
-      width: 240,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final dividerColor = dark
+        ? Colors.white.withValues(alpha: 0.06)
+        : Colors.black.withValues(alpha: 0.06);
+    return ValueListenableBuilder<bool>(
+      valueListenable: PlayerEngine.audioDynamicsSupportedListenable,
+      builder: (context, dynamicsSupported, _) => ListenableBuilder(
+        listenable: session,
+        builder: (context, _) {
+          final gain = session.currentLoudnessGain;
+          final normEnabled = session.audioNormalizationEnabled;
+          return _PopoverCard(
+          width: 256,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(
-                '播放设置',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
-                  color: cs.onSurface,
-                ),
-              ),
-              const Spacer(),
-              SizedBox(
-                width: 26,
-                height: 26,
-                child: IconButton(
-                  tooltip: '关闭',
-                  padding: EdgeInsets.zero,
-                  iconSize: 15,
-                  onPressed: onClose,
-                  icon: const Icon(Icons.close_rounded),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          _PlaybackSettingLine(
-            icon: Icons.hd_rounded,
-            label: '画质增强',
-            value: shaderLabel,
-          ),
-          _PlaybackSettingLine(
-            icon: Icons.memory_rounded,
-            label: '硬件解码',
-            value: session.hardwareDecoding ? '已开启' : '已关闭',
-          ),
-          _PlaybackSettingLine(
-            icon: Icons.speed_rounded,
-            label: '播放速度',
-            value: _formatRate(session.rate),
-          ),
-          _PlaybackSettingLine(
-            icon: Icons.subtitles_rounded,
-            label: '弹幕',
-            value: session.danmakuVisible ? '显示' : '已关闭',
-          ),
-          const Divider(height: 18),
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton.icon(
-              key: const Key('player-settings-more'),
-              onPressed: onMore,
-              style: TextButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-              ),
-              icon: const Icon(Icons.tune_rounded, size: 15),
-              label: const Text('更多设置', style: TextStyle(fontSize: 11.5)),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _PlaybackSettingLine extends StatelessWidget {
-  const _PlaybackSettingLine({
-    required this.icon,
-    required this.label,
-    required this.value,
-  });
-
-  final IconData icon;
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 5),
-      child: Row(
-        children: [
-          Icon(icon, size: 15, color: cs.onSurfaceVariant),
-          const SizedBox(width: 8),
-          Text(label, style: TextStyle(fontSize: 11.5, color: cs.onSurface)),
-          const Spacer(),
-          Text(
-            value,
-            style: TextStyle(fontSize: 11, color: cs.primary),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ShaderMenuPanel extends StatelessWidget {
-  const _ShaderMenuPanel({
-    required this.session,
-    required this.onClose,
-    this.onFeedback,
-  });
-
-  final PlayerSession session;
-  final VoidCallback onClose;
-  final PlayerFeedbackCallback? onFeedback;
-
-  static const _options = <(UpscaleProfile, String, String?)>[
-    (UpscaleProfile.auto, '自动匹配 (推荐)', '按视频分区自动选择'),
-    (UpscaleProfile.anime4k, 'Anime4K', '动画线稿重建'),
-    (UpscaleProfile.videoFsr, 'FSR + CAS', 'AMD 空间自适应锐化'),
-    (UpscaleProfile.videoCnn, 'FSRCNNX', '神经网络超分'),
-    (UpscaleProfile.off, '关闭 (原画直出)', null),
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return _PopoverCard(
-      width: 240,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          for (final option in _options)
-            _MenuRow(
-              selected: option.$1 == session.shaderProfile,
-              onTap: () {
-                session.setShaderProfile(option.$1);
-                onFeedback?.call('画质增强: ${option.$2}', Icons.hd_rounded);
-                onClose();
-              },
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          option.$2,
-                          style: TextStyle(fontSize: 12, color: cs.onSurface),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(6, 2, 2, 6),
+                child: Row(
+                  children: [
+                    Text(
+                      '播放设置',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    const Spacer(),
+                    SizedBox(
+                      width: 26,
+                      height: 26,
+                      child: IconButton(
+                        tooltip: '关闭',
+                        padding: EdgeInsets.zero,
+                        iconSize: 15,
+                        onPressed: onClose,
+                        icon: Icon(
+                          Icons.close_rounded,
+                          color: cs.onSurfaceVariant,
                         ),
-                        if (option.$3 != null) ...[
-                          const SizedBox(height: 2),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Container(height: 1, color: dividerColor),
+              const SizedBox(height: 6),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.memory_rounded,
+                      size: 15,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
                           Text(
-                            option.$3!,
+                            '硬件解码',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                          Text(
+                            session.hardwareDecoding ? '优先 GPU 加速' : '仅软件解码',
                             style: TextStyle(
                               fontSize: 10,
                               color: cs.onSurfaceVariant,
                             ),
                           ),
                         ],
-                      ],
+                      ),
                     ),
-                  ),
-                  if (option.$1 == session.shaderProfile)
-                    Icon(Icons.check_rounded, size: 16, color: cs.primary),
-                ],
+                    BiliSwitch(
+                      key: const Key('dock-hwdec-switch'),
+                      width: 36,
+                      height: 20,
+                      value: session.hardwareDecoding,
+                      onChanged: (value) =>
+                          unawaited(session.setHardwareDecoding(value)),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(8, 4, 8, 6),
-            child: Row(
-              children: [
-                Text(
-                  '增强挡位',
-                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
-                ),
-                const Spacer(),
-                Opacity(
-                  opacity: session.shaderProfile == UpscaleProfile.off
-                      ? 0.45
-                      : 1,
-                  child: IgnorePointer(
-                    ignoring: session.shaderProfile == UpscaleProfile.off,
-                    child: BiliSegmentedControl<ShaderTier>(
-                      values: ShaderTier.values,
-                      selected: session.shaderTier,
-                      label: (tier) => tier.label,
-                      scrollable: false,
-                      onSelected: (tier) {
-                        unawaited(session.setShaderTier(tier));
-                        onFeedback?.call(
-                          '增强挡位: ${tier.label}',
-                          Icons.hd_rounded,
-                        );
-                      },
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.graphic_eq_rounded,
+                      size: 15,
+                      color: cs.onSurfaceVariant,
                     ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(8, 4, 8, 6),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '强制超分',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w500,
-                          color: cs.onSurface,
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '自动音量均衡',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                          Text(
+                            gain.statusLabel(
+                              enabled: normEnabled,
+                              dynamicsSupported: dynamicsSupported,
+                              dynamicFilterActive:
+                                  session.audioDynamicsFilterActive,
+                            ),
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: normEnabled &&
+                                      (gain.applied ||
+                                          session.audioDynamicsFilterActive)
+                                  ? cs.primary
+                                  : cs.onSurfaceVariant,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    BiliSwitch(
+                      key: const Key('dock-audio-norm-switch'),
+                      width: 36,
+                      height: 20,
+                      value: normEnabled,
+                      onChanged: (value) => unawaited(
+                        session.updateAudioNormalization(
+                          enabled: value,
+                          notifyCallback: true,
                         ),
                       ),
-                      const SizedBox(height: 2),
+                    ),
+                  ],
+                ),
+              ),
+              if (normEnabled)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(6, 4, 6, 4),
+                  child: Row(
+                    children: [
                       Text(
-                        '忽略视口分辨率与高帧率限制，强制运行放大超采样',
+                        '均衡目标',
                         style: TextStyle(
-                          fontSize: 10,
-                          height: 1.3,
+                          fontSize: 11,
                           color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const Spacer(),
+                      BiliSegmentedControl<AudioNormalizationTarget>(
+                        values: AudioNormalizationTarget.values,
+                        selected: session.audioNormalizationTarget,
+                        label: (target) => target.shortLabel,
+                        scrollable: false,
+                        onSelected: (target) => unawaited(
+                          session.updateAudioNormalization(
+                            target: target,
+                            notifyCallback: true,
+                          ),
                         ),
                       ),
                     ],
                   ),
                 ),
-                const SizedBox(width: 6),
-                BiliSwitch(
-                  key: const Key('force-upscale-switch'),
-                  value: session.forceUpscale,
-                  width: 38,
-                  height: 21,
-                  onChanged: (value) {
-                    unawaited(session.setForceUpscale(value));
+            ],
+          ),
+        );
+        },
+      ),
+    );
+  }
+}
+
+class _ShaderMenuPanel extends StatelessWidget {
+  const _ShaderMenuPanel({required this.session, this.onFeedback});
+
+  final PlayerSession session;
+  final PlayerFeedbackCallback? onFeedback;
+
+  static const double menuWidth = 248;
+
+  static const _options = <(UpscaleProfile, String, String?, bool)>[
+    (UpscaleProfile.auto, '自动', null, true),
+    (UpscaleProfile.anime4k, 'Anime4K', '动漫', false),
+    (UpscaleProfile.videoFsr, 'FSR + CAS', '锐化', false),
+    (UpscaleProfile.videoCnn, 'FSRCNNX', '通用', false),
+    (UpscaleProfile.off, '关闭', null, false),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return _PopoverCard(
+      width: menuWidth,
+      bordered: false,
+      backgroundColor: cs.surfaceContainer,
+      child: ListenableBuilder(
+        listenable: session,
+        builder: (context, _) {
+          final profile = session.shaderProfile;
+          final isOff = profile == UpscaleProfile.off;
+          final preferred = session.preferredShaderProfile;
+          final showExtension =
+              !isOff ||
+              session.shaderNotice != null ||
+              session.shaderError != null;
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < _options.length; i++) ...[
+                if (i > 0) const SizedBox(height: 2),
+                _ShaderOptionRow(
+                  key: ValueKey('shader-option-${_options[i].$1.name}'),
+                  name: _options[i].$2,
+                  hint: _options[i].$3,
+                  recommended: _options[i].$4,
+                  showLast:
+                      isOff &&
+                      preferred != UpscaleProfile.off &&
+                      preferred == _options[i].$1,
+                  selected: profile == _options[i].$1,
+                  onTap: () {
+                    unawaited(session.setShaderProfile(_options[i].$1));
                     onFeedback?.call(
-                      value ? '强制超分已开启' : '强制超分已关闭',
+                      '画质增强: ${_options[i].$2}',
                       Icons.hd_rounded,
                     );
                   },
                 ),
               ],
+              AnimatedSize(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                clipBehavior: Clip.hardEdge,
+                child: AnimatedOpacity(
+                  duration: const Duration(milliseconds: 160),
+                  curve: Curves.easeOut,
+                  opacity: showExtension ? 1 : 0,
+                  child: showExtension
+                      ? Column(
+                          key: const ValueKey('shader-extension'),
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (!isOff) ...[
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(6, 5, 6, 5),
+                                child: Container(
+                                  height: 1,
+                                  color: cs.onSurface.withValues(alpha: 0.06),
+                                ),
+                              ),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Text(
+                                      '档位',
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                                    const Spacer(),
+                                    _ShaderTierControl(
+                                      selected: session.shaderTier,
+                                      onSelected: (tier) {
+                                        unawaited(session.setShaderTier(tier));
+                                        onFeedback?.call(
+                                          '增强挡位: ${tier.label}',
+                                          Icons.hd_rounded,
+                                        );
+                                      },
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Text(
+                                      '强制超分',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w500,
+                                        color: cs.onSurface,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Tooltip(
+                                      message: '高分辨率或高帧率下仍强制超分',
+                                      triggerMode: TooltipTriggerMode.tap,
+                                      waitDuration: const Duration(
+                                        milliseconds: 250,
+                                      ),
+                                      child: SizedBox(
+                                        width: 20,
+                                        height: 20,
+                                        child: Icon(
+                                          Icons.info_outline_rounded,
+                                          size: 14,
+                                          color: cs.onSurfaceVariant
+                                              .withValues(alpha: 0.75),
+                                        ),
+                                      ),
+                                    ),
+                                    const Spacer(),
+                                    BiliSwitch(
+                                      key: const Key('force-upscale-switch'),
+                                      value: session.forceUpscale,
+                                      width: 38,
+                                      height: 21,
+                                      onChanged: (value) {
+                                        unawaited(
+                                          session.setForceUpscale(value),
+                                        );
+                                        onFeedback?.call(
+                                          value ? '强制超分已开启' : '强制超分已关闭',
+                                          Icons.hd_rounded,
+                                        );
+                                      },
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                            ],
+                            if (session.shaderNotice != null)
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Icon(
+                                      Icons.info_outline_rounded,
+                                      size: 13,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Expanded(
+                                      child: Text(
+                                        session.shaderNotice!,
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          height: 1.35,
+                                          color: cs.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            if (session.shaderError != null)
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+                                child: Text(
+                                  session.shaderError!,
+                                  style: TextStyle(fontSize: 11, color: cs.error),
+                                ),
+                              ),
+                          ],
+                        )
+                      : const SizedBox(width: double.infinity, height: 0),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _ShaderOptionRow extends StatefulWidget {
+  const _ShaderOptionRow({
+    super.key,
+    required this.name,
+    required this.hint,
+    required this.recommended,
+    required this.showLast,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String name;
+  final String? hint;
+  final bool recommended;
+  final bool showLast;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_ShaderOptionRow> createState() => _ShaderOptionRowState();
+}
+
+class _ShaderOptionRowState extends State<_ShaderOptionRow> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final background = widget.selected
+        ? cs.secondaryContainer
+        : _hover
+        ? cs.onSurface.withValues(alpha: 0.06)
+        : Colors.transparent;
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            height: 37,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: background,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Row(
+                    children: [
+                      Flexible(
+                        child: AnimatedDefaultTextStyle(
+                          duration: const Duration(milliseconds: 160),
+                          curve: Curves.easeOutCubic,
+                          style: DefaultTextStyle.of(context).style.copyWith(
+                            color: widget.selected
+                                ? cs.onSecondaryContainer
+                                : cs.onSurface,
+                          ),
+                          child: Text(
+                            widget.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w500,
+                              height: 1.1,
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (widget.hint != null) ...[
+                        const SizedBox(width: 6),
+                        Text(
+                          widget.hint!,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            height: 1.1,
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.65),
+                          ),
+                        ),
+                      ],
+                      if (widget.recommended) ...[
+                        const SizedBox(width: 6),
+                        _ShaderBadge(
+                          label: '推荐',
+                          background: cs.surfaceContainerHighest,
+                          foreground: cs.onSurfaceVariant,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ],
+                      const SizedBox(width: 4),
+                      AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 140),
+                        switchInCurve: Curves.easeOut,
+                        switchOutCurve: Curves.easeOut,
+                        transitionBuilder: (child, animation) =>
+                            FadeTransition(opacity: animation, child: child),
+                        child: widget.showLast
+                            ? _ShaderBadge(
+                                key: const ValueKey('shader-last-badge'),
+                                label: '上次',
+                                background: cs.surfaceContainerHighest,
+                                foreground: cs.onSurfaceVariant,
+                                fontWeight: FontWeight.w500,
+                              )
+                            : const SizedBox.shrink(
+                                key: ValueKey('shader-last-badge-empty'),
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 140),
+                    switchInCurve: Curves.easeOut,
+                    switchOutCurve: Curves.easeOut,
+                    transitionBuilder: (child, animation) =>
+                        FadeTransition(opacity: animation, child: child),
+                    child: widget.selected
+                        ? Icon(
+                            Icons.check_rounded,
+                            key: const ValueKey('shader-check'),
+                            size: 16,
+                            color: cs.primary,
+                          )
+                        : const SizedBox.shrink(
+                            key: ValueKey('shader-check-empty'),
+                          ),
+                  ),
+                ),
+              ],
             ),
           ),
-          if (session.shaderProfile == UpscaleProfile.off &&
-              session.forceUpscale)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
-              child: Text(
-                '主超分开启后生效',
-                style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant),
+        ),
+      ),
+    );
+  }
+}
+
+class _ShaderBadge extends StatelessWidget {
+  const _ShaderBadge({
+    super.key,
+    required this.label,
+    required this.background,
+    required this.foreground,
+    required this.fontWeight,
+  });
+
+  final String label;
+  final Color background;
+  final Color foreground;
+  final FontWeight fontWeight;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 10,
+          fontWeight: fontWeight,
+          height: 1.15,
+          color: foreground,
+        ),
+      ),
+    );
+  }
+}
+
+class _ShaderTierControl extends StatelessWidget {
+  const _ShaderTierControl({required this.selected, required this.onSelected});
+
+  final ShaderTier selected;
+  final ValueChanged<ShaderTier> onSelected;
+
+  static const double _segmentWidth = 40;
+  static const double _height = 22;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final values = ShaderTier.values;
+    final selectedIndex = values.indexOf(selected);
+    final index = selectedIndex < 0 ? 0 : selectedIndex;
+    return Container(
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: SizedBox(
+        width: _segmentWidth * values.length,
+        height: _height,
+        child: Stack(
+          children: [
+            AnimatedPositioned(
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              left: index * _segmentWidth,
+              top: 0,
+              bottom: 0,
+              width: _segmentWidth,
+              child: DecoratedBox(
+                key: const Key('shader-tier-indicator'),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(6),
+                ),
               ),
             ),
-          if (session.shaderProfile == UpscaleProfile.off ||
-              session.shaderNotice != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(
-                    Icons.info_outline_rounded,
-                    size: 13,
-                    color: cs.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 5),
-                  Expanded(
-                    child: Text(
-                      session.shaderNotice ??
-                          '本次会话默认关闭；上次偏好：'
-                              '${session.preferredShaderProfile.label}',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        height: 1.35,
-                        color: cs.onSurfaceVariant,
-                      ),
+            Row(
+              children: [
+                for (final tier in values)
+                  SizedBox(
+                    width: _segmentWidth,
+                    height: _height,
+                    child: _ShaderTierSegment(
+                      key: ValueKey('shader-tier-${tier.name}'),
+                      label: tier.label,
+                      selected: tier == selected,
+                      onTap: () => onSelected(tier),
                     ),
                   ),
-                ],
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ShaderTierSegment extends StatelessWidget {
+  const _ShaderTierSegment({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Center(
+          child: AnimatedDefaultTextStyle(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            style: DefaultTextStyle.of(context).style.copyWith(
+              color: selected ? cs.onSurface : cs.onSurfaceVariant,
+            ),
+            child: Text(
+              label,
+              maxLines: 1,
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
               ),
             ),
-          if (session.shaderError != null)
-            Padding(
-              padding: const EdgeInsets.all(8),
-              child: Text(
-                session.shaderError!,
-                style: TextStyle(fontSize: 11, color: cs.error),
-              ),
-            ),
-        ],
+          ),
+        ),
       ),
     );
   }

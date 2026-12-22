@@ -429,10 +429,18 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
       expect(adapter.sessionFetches, greaterThan(beforeSessionFetches));
 
-      await tester.enterText(
-        find.byKey(const Key('whisper-composer-input')),
-        '你好呀 Kirami',
-      );
+      final composer = find.byKey(const Key('whisper-composer-input'));
+      final hint = find.textContaining('输入私信内容');
+      expect(hint, findsOneWidget);
+      final inputRectBeforeFocus = tester.getRect(composer);
+      final hintTopLeftBeforeFocus = tester.getTopLeft(hint);
+      await tester.tap(composer);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 220));
+      expect(tester.getRect(composer), inputRectBeforeFocus);
+      expect(tester.getTopLeft(hint), hintTopLeftBeforeFocus);
+
+      await tester.enterText(composer, '你好呀 Kirami');
       await tester.pump();
       await tester.tap(find.byKey(const Key('whisper-send-button')));
       await tester.pump();

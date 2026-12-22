@@ -1,8 +1,11 @@
-import 'package:file_selector/file_selector.dart';
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../../core/platform/native_file_dialogs.dart';
 import '../../../core/router/kirami_page_transitions.dart';
 import '../../../core/widgets/pili_loader.dart';
 import '../../../core/widgets/pili_popover_menu.dart';
@@ -12,6 +15,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:bilipure/core/widgets/pili_toast.dart';
 import '../../../ui/widgets/content_state.dart';
 import '../models/anime_source.dart';
+import '../models/anime_source_probe.dart';
 import '../state/anime_providers.dart';
 import 'anime_source_vector_icon.dart';
 
@@ -96,11 +100,46 @@ _SourceManagerSnapshot _snapshotOf(AsyncValue<AnimeSourcesState> async) {
   );
 }
 
-class _AnimeSourceManagerDialog extends ConsumerWidget {
+class _AnimeSourceManagerDialog extends ConsumerStatefulWidget {
   const _AnimeSourceManagerDialog();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_AnimeSourceManagerDialog> createState() =>
+      _AnimeSourceManagerDialogState();
+}
+
+class _AnimeSourceManagerDialogState
+    extends ConsumerState<_AnimeSourceManagerDialog> {
+  AnimeSourcesController? _sourcesController;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _sourcesController ??= ref.read(animeSourcesProvider.notifier);
+  }
+
+  void _cancelProbeOnExit() {
+    final controller = _sourcesController;
+    _sourcesController = null;
+    controller?.cancelLatencyTest();
+  }
+
+  @override
+  void dispose() {
+    final controller = _sourcesController;
+    _sourcesController = null;
+    if (controller != null) {
+      // Provider mutation is forbidden during dispose. Invalidate the epoch
+      // synchronously so late results are dropped right away, then restore
+      // the idle state in the next microtask.
+      controller.discardLatencyTest();
+      scheduleMicrotask(controller.cancelLatencyTest);
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final snapshot = ref.watch(animeSourcesProvider.select(_snapshotOf));
@@ -108,67 +147,73 @@ class _AnimeSourceManagerDialog extends ConsumerWidget {
     final borderColor = dark
         ? Colors.white.withValues(alpha: 0.08)
         : cs.outlineVariant;
-    return Dialog(
-      backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(
-          // Even width and capped height keep the panel's origin on whole
-          // pixels after centring, so small glyphs stay sharp.
-          maxWidth: 560,
-          maxHeight: 620,
-        ),
-        child: Container(
-          decoration: BoxDecoration(
-            color: dialogColor,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: borderColor),
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black54,
-                blurRadius: 32,
-                offset: Offset(0, 12),
-              ),
-            ],
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) _cancelProbeOnExit();
+      },
+      child: Dialog(
+        backgroundColor: Colors.transparent,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(
+            // Even width and capped height keep the panel's origin on whole
+            // pixels after centring, so small glyphs stay sharp.
+            maxWidth: 560,
+            maxHeight: 620,
           ),
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _titleBar(context, cs, snapshot),
-              _statusBar(context, ref, cs, dark, snapshot),
-              Flexible(
-                child: snapshot.error != null
-                    ? ContentState(
-                        icon: Icons.error_outline_rounded,
-                        title: '源读取失败',
-                        description: snapshot.error!,
-                        action: TextButton.icon(
-                          onPressed: () => ref.invalidate(animeSourcesProvider),
-                          icon: const Icon(Icons.refresh_rounded, size: 18),
-                          label: const Text('重试'),
-                        ),
-                      )
-                    : snapshot.loading
-                    ? const SizedBox(
-                        height: 140,
-                        child: Center(
-                          child: SizedBox(
-                            width: 30,
-                            height: 30,
-                            child: PiliLoader.animePage(size: 30),
+          child: Container(
+            decoration: BoxDecoration(
+              color: dialogColor,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: borderColor),
+              boxShadow: const [
+                BoxShadow(
+                  color: Colors.black54,
+                  blurRadius: 32,
+                  offset: Offset(0, 12),
+                ),
+              ],
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _titleBar(context, cs, snapshot),
+                _statusBar(context, cs, dark, snapshot),
+                Flexible(
+                  child: snapshot.error != null
+                      ? ContentState(
+                          icon: Icons.error_outline_rounded,
+                          title: '源读取失败',
+                          description: snapshot.error!,
+                          action: TextButton.icon(
+                            onPressed: () =>
+                                ref.invalidate(animeSourcesProvider),
+                            icon: const Icon(Icons.refresh_rounded, size: 18),
+                            label: const Text('重试'),
                           ),
-                        ),
-                      )
-                    : snapshot.ids.isEmpty
-                    ? const ContentState(
-                        icon: Icons.extension_outlined,
-                        title: '还没有可用番源',
-                        description: '等待云端同步，或导入单条 Kirami 源 JSON。',
-                      )
-                    : _sourceList(context, ref, snapshot.ids),
-              ),
-            ],
+                        )
+                      : snapshot.loading
+                      ? const SizedBox(
+                          height: 140,
+                          child: Center(
+                            child: SizedBox(
+                              width: 30,
+                              height: 30,
+                              child: PiliLoader.animePage(size: 30),
+                            ),
+                          ),
+                        )
+                      : snapshot.ids.isEmpty
+                      ? const ContentState(
+                          icon: Icons.extension_outlined,
+                          title: '还没有可用番源',
+                          description: '等待云端同步，或导入单条 Kirami 源 JSON。',
+                        )
+                      : _sourceList(context, snapshot.ids),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -217,7 +262,6 @@ class _AnimeSourceManagerDialog extends ConsumerWidget {
 
   Widget _statusBar(
     BuildContext context,
-    WidgetRef ref,
     ColorScheme cs,
     bool dark,
     _SourceManagerSnapshot snapshot,
@@ -260,11 +304,11 @@ class _AnimeSourceManagerDialog extends ConsumerWidget {
             ),
           ),
           const SizedBox(width: 8),
-          _LatencyTestButton(onTap: () => _testLatency(context, ref)),
+          _LatencyTestButton(onTap: () => _testLatency(context)),
           const SizedBox(width: 6),
           _SyncButton(
             syncing: snapshot.syncing,
-            onTap: () => _syncNow(context, ref),
+            onTap: () => _syncNow(context),
           ),
           const SizedBox(width: 6),
           Container(
@@ -274,19 +318,15 @@ class _AnimeSourceManagerDialog extends ConsumerWidget {
           ),
           const SizedBox(width: 6),
           _ImportMenu(
-            onClipboard: () => _importClipboard(context, ref),
-            onFile: () => _importFile(context, ref),
+            onClipboard: () => _importClipboard(context),
+            onFile: () => _importFile(context),
           ),
         ],
       ),
     );
   }
 
-  Widget _sourceList(
-    BuildContext context,
-    WidgetRef ref,
-    List<String> sourceIds,
-  ) {
+  Widget _sourceList(BuildContext context, List<String> sourceIds) {
     // The list is isolated from the dialog chrome: latency updates repaint
     // individual cards, never the panel containing the header glyphs.
     return RepaintBoundary(
@@ -298,13 +338,13 @@ class _AnimeSourceManagerDialog extends ConsumerWidget {
         children: [
           for (final id in sourceIds)
             Padding(
+              key: ValueKey('source-$id'),
               padding: const EdgeInsets.only(bottom: 8),
               child: _SourceCard(
-                key: ValueKey('source-$id'),
                 sourceId: id,
                 onToggle: (source, enabled) =>
-                    _toggle(context, ref, source, enabled),
-                onDelete: (source) => _delete(context, ref, source),
+                    _toggle(context, source, enabled),
+                onDelete: (source) => _delete(context, source),
               ),
             ),
         ],
@@ -312,16 +352,22 @@ class _AnimeSourceManagerDialog extends ConsumerWidget {
     );
   }
 
-  Future<void> _testLatency(BuildContext context, WidgetRef ref) async {
+  Future<void> _testLatency(BuildContext context) async {
     try {
-      await ref.read(animeSourcesProvider.notifier).testLatency();
-      if (context.mounted) PiliToast.show(context, '测速完成');
+      final notifier = ref.read(animeSourcesProvider.notifier);
+      final epoch = notifier.probeEpoch;
+      await notifier.testLatency();
+      if (context.mounted &&
+          notifier.probeEpoch == epoch + 1 &&
+          ref.read(animeSourcesProvider).asData?.value.testing != true) {
+        PiliToast.show(context, '测速完成');
+      }
     } catch (error) {
       if (context.mounted) PiliToast.show(context, '测速失败：$error');
     }
   }
 
-  Future<void> _syncNow(BuildContext context, WidgetRef ref) async {
+  Future<void> _syncNow(BuildContext context) async {
     try {
       final outcome = await ref.read(animeSourcesProvider.notifier).syncNow();
       if (!context.mounted) return;
@@ -339,7 +385,7 @@ class _AnimeSourceManagerDialog extends ConsumerWidget {
     }
   }
 
-  Future<void> _importClipboard(BuildContext context, WidgetRef ref) async {
+  Future<void> _importClipboard(BuildContext context) async {
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
       if (!context.mounted) return;
@@ -348,30 +394,34 @@ class _AnimeSourceManagerDialog extends ConsumerWidget {
         PiliToast.show(context, '剪贴板中没有文本');
         return;
       }
-      await _import(context, ref, raw);
+      await _import(context, raw);
     } catch (error) {
       if (context.mounted) PiliToast.show(context, '读取剪贴板失败：$error');
     }
   }
 
-  Future<void> _importFile(BuildContext context, WidgetRef ref) async {
+  Future<void> _importFile(BuildContext context) async {
     try {
-      const typeGroup = XTypeGroup(label: 'Kirami 源', extensions: ['json']);
-      final file = await openFile(acceptedTypeGroups: [typeGroup]);
-      if (file == null) return;
-      final raw = await file.readAsString();
+      final path = await pickOpenFilePath(
+        title: '导入 Kirami 源',
+        confirmButtonText: '导入',
+        filterLabel: 'Kirami 源',
+        extensions: const ['json'],
+      );
+      if (path == null || path.trim().isEmpty) return;
+      final raw = await File(path).readAsString();
       if (raw.length > 1024 * 1024) {
         if (context.mounted) PiliToast.show(context, '源文件超过 1 MB');
         return;
       }
       if (!context.mounted) return;
-      await _import(context, ref, raw);
+      await _import(context, raw);
     } catch (error) {
       if (context.mounted) PiliToast.show(context, '读取源文件失败：$error');
     }
   }
 
-  Future<void> _import(BuildContext context, WidgetRef ref, String raw) async {
+  Future<void> _import(BuildContext context, String raw) async {
     try {
       final count = await ref
           .read(animeSourcesProvider.notifier)
@@ -386,7 +436,6 @@ class _AnimeSourceManagerDialog extends ConsumerWidget {
 
   Future<void> _toggle(
     BuildContext context,
-    WidgetRef ref,
     AnimeSource source,
     bool enabled,
   ) async {
@@ -399,11 +448,7 @@ class _AnimeSourceManagerDialog extends ConsumerWidget {
     }
   }
 
-  Future<void> _delete(
-    BuildContext context,
-    WidgetRef ref,
-    AnimeSource source,
-  ) async {
+  Future<void> _delete(BuildContext context, AnimeSource source) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -540,12 +585,16 @@ class _LatencyTestButton extends ConsumerWidget {
         return (
           testing: state?.testing ?? false,
           enabled: (state?.enabledCount ?? 0) > 0,
+          completed: state?.probeCompleted ?? 0,
+          total: state?.probeTotal ?? 0,
         );
       }),
     );
     return _TestButton(
       testing: data.testing,
       enabled: data.enabled,
+      completed: data.completed,
+      total: data.total,
       onTap: onTap,
     );
   }
@@ -555,19 +604,22 @@ class _TestButton extends StatelessWidget {
   const _TestButton({
     required this.testing,
     required this.enabled,
+    required this.completed,
+    required this.total,
     required this.onTap,
   });
 
   final bool testing;
   final bool enabled;
+  final int completed;
+  final int total;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final active = enabled && !testing;
     return TextButton(
-      onPressed: active ? onTap : null,
+      onPressed: enabled ? onTap : null,
       style: TextButton.styleFrom(
         minimumSize: const Size(0, 30),
         padding: const EdgeInsets.symmetric(horizontal: 9),
@@ -576,7 +628,7 @@ class _TestButton extends StatelessWidget {
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         side: BorderSide(
-          color: active
+          color: enabled
               ? cs.onSurface.withValues(alpha: 0.14)
               : cs.onSurface.withValues(alpha: 0.06),
         ),
@@ -585,21 +637,33 @@ class _TestButton extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           if (testing)
-            SizedBox(width: 12, height: 12, child: PiliLoader.micro())
+            const SizedBox(width: 12, height: 12, child: PiliLoader.micro())
           else
             Icon(
               Icons.speed_rounded,
               size: 14,
-              color: active ? cs.onSurface : cs.onSurfaceVariant,
+              color: enabled ? cs.onSurface : cs.onSurfaceVariant,
             ),
           const SizedBox(width: 4),
           Text(
             testing ? '测速中' : '测速',
             style: TextStyle(
               fontSize: 11,
-              color: active ? cs.onSurface : cs.onSurfaceVariant,
+              color: enabled ? cs.onSurface : cs.onSurfaceVariant,
             ),
           ),
+          if (testing && total > 0) ...[
+            const SizedBox(width: 4),
+            Text(
+              '$completed/$total',
+              key: const Key('source-probe-progress'),
+              style: TextStyle(
+                fontSize: 10.5,
+                color: cs.onSurfaceVariant,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -716,7 +780,6 @@ class _ImportMenu extends StatelessWidget {
 
 class _SourceCard extends ConsumerStatefulWidget {
   const _SourceCard({
-    super.key,
     required this.sourceId,
     required this.onToggle,
     required this.onDelete,
@@ -754,14 +817,15 @@ class _SourceCardState extends ConsumerState<_SourceCard> {
         return (
           source: source,
           enabled: enabled,
-          testing: state.testing && enabled,
+          probe: state.probeStateOf(source.id),
         );
       }),
     );
     if (data == null) return const SizedBox.shrink();
     final source = data.source;
     final enabled = data.enabled;
-    final testing = data.testing;
+    final probe = data.probe;
+    final testing = probe.isProbing;
 
     final cs = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
@@ -835,7 +899,8 @@ class _SourceCardState extends ConsumerState<_SourceCard> {
                                     key: ValueKey(
                                       'source-latency-${source.id}',
                                     ),
-                                    source: source,
+                                    probe: probe,
+                                    isLocalCustom: source.isLocalCustom,
                                   ),
                           ),
                         ),
@@ -1041,53 +1106,51 @@ class _TinySpinner extends StatelessWidget {
 }
 
 class _LatencyTag extends StatelessWidget {
-  const _LatencyTag({super.key, required this.source});
+  const _LatencyTag({
+    super.key,
+    required this.probe,
+    required this.isLocalCustom,
+  });
 
-  final AnimeSource source;
+  final AnimeSourceProbeState probe;
+  final bool isLocalCustom;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    if (source.isLocalCustom &&
-        source.latencyMs == AnimeSource.latencyUnmeasured) {
-      return _SourceTag(
-        label: '本地',
-        foreground: cs.onSurfaceVariant,
-        background: cs.onSurface.withValues(alpha: 0.06),
-      );
-    }
     final dark = Theme.of(context).brightness == Brightness.dark;
-    if (source.latencyMs == AnimeSource.latencyUnmeasured) {
+    if (probe is AnimeSourceProbeIdle) {
       return _SourceTag(
-        label: '未测速',
+        label: isLocalCustom ? '本地' : '未测速',
         foreground: cs.onSurfaceVariant,
         background: cs.onSurface.withValues(alpha: 0.06),
       );
     }
-    if (source.latencyMs < 0) {
+    if (probe is AnimeSourceProbeFailed) {
       final tone = dark ? const Color(0xFFD98A8A) : const Color(0xFFB45454);
       final tag = _SourceTag(
-        label: formatAnimeLatencyLabel(
-          source.latencyMs,
-          probeError: source.probeError,
-        ),
+        label: formatAnimeProbeLabel(probe),
         foreground: tone,
         background: tone.withValues(alpha: 0.14),
       );
-      if (source.probeDetail.isEmpty) return tag;
+      if (probe.probeDetail.isEmpty) return tag;
       return Tooltip(
-        message: source.probeDetail,
+        message: probe.probeDetail,
         waitDuration: const Duration(milliseconds: 300),
         child: tag,
       );
     }
-    final tone = source.latencyMs < 300
+    if (probe is AnimeSourceProbeProbing) {
+      return const _TinySpinner();
+    }
+    final latency = (probe as AnimeSourceProbeReachable).latencyMs;
+    final tone = latency < 300
         ? (dark ? const Color(0xFF7BCF9B) : const Color(0xFF2E7D5B))
-        : source.latencyMs <= 800
+        : latency <= 800
         ? (dark ? const Color(0xFFE8C46A) : const Color(0xFF9A6B00))
         : (dark ? const Color(0xFFE0A070) : const Color(0xFFB4652E));
     return _SourceTag(
-      label: '${source.latencyMs}ms',
+      label: '${latency}ms',
       foreground: tone,
       background: tone.withValues(alpha: 0.14),
       dotColor: tone,
@@ -1130,7 +1193,14 @@ class _SourceTag extends StatelessWidget {
             ),
             const SizedBox(width: 3),
           ],
-          Text(label, style: TextStyle(fontSize: 9, color: foreground)),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 9,
+              color: foreground,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
         ],
       ),
     );

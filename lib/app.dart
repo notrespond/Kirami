@@ -6,6 +6,7 @@ import 'core/router/app_router.dart';
 import 'core/theme/app_theme.dart';
 import 'providers/app_settings_provider.dart';
 import 'providers/cover_theme_provider.dart';
+import 'providers/local_asr_provider.dart';
 import 'providers/player_providers.dart';
 import 'services/window_resize_controller.dart';
 import 'ui/widgets/player_stage_overlays.dart';
@@ -17,6 +18,7 @@ class BiliPureApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    ref.read(localAsrBootstrapProvider);
     final settings = ref.watch(appSettingsProvider);
     final coverTint = settings.followCoverColor
         ? ref.watch(coverThemeProvider).tint

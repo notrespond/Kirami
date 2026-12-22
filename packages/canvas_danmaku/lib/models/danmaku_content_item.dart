@@ -1,11 +1,34 @@
 import 'dart:math' show pi;
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show objectRuntimeType;
 import 'package:flutter/material.dart';
 
 enum DanmakuItemType { scroll, top, bottom, special }
 
+/// Image emote that can replace a token inside [DanmakuContentItem.text].
+///
+/// [image] must already be decoded; a null image makes the renderer fall back
+/// to drawing [text] as plain characters.
+class DanmakuEmote {
+  const DanmakuEmote({
+    required this.text,
+    required this.url,
+    this.width = 24,
+    this.height = 24,
+    this.image,
+  });
+
+  final String text;
+  final String url;
+  final int width;
+  final int height;
+  final ui.Image? image;
+}
+
 class DanmakuContentItem<T> {
+  static const int highLikeThreshold = 100;
+
   /// 弹幕文本
   final String text;
 
@@ -26,6 +49,17 @@ class DanmakuContentItem<T> {
 
   final T? extra;
 
+  /// Inline/whole-message image emotes keyed by their text token in [text].
+  final Map<String, DanmakuEmote>? emotes;
+
+  /// Bilibili protocol font size (25 = standard). The renderer multiplies the
+  /// current tier base by `protocolFontSize / 25`.
+  final double protocolFontSize;
+
+  /// Like count used to append an inline high-like badge (`👍 102`).
+  /// Mutable so late-arriving like stats can refresh active entries.
+  int? likeCount;
+
   DanmakuContentItem(
     this.text, {
     this.color = Colors.white,
@@ -34,7 +68,15 @@ class DanmakuContentItem<T> {
     this.isColorful = false,
     this.count,
     this.extra,
+    this.emotes,
+    this.protocolFontSize = 25.0,
+    this.likeCount,
   });
+
+  bool get hasHighLikeBadge => (likeCount ?? 0) >= highLikeThreshold;
+
+  double get protocolFontScale =>
+      protocolFontSize > 0 ? protocolFontSize / 25.0 : 1.0;
 
   @override
   String toString() {

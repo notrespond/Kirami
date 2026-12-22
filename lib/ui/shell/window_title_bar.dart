@@ -14,8 +14,10 @@ import '../../providers/app_providers.dart';
 import '../../core/search/search_direct.dart';
 import '../../models/global_search.dart';
 import '../../providers/app_settings_provider.dart';
+import '../../core/content/content_text.dart';
 import '../../providers/download_provider.dart';
 import '../../providers/message_provider.dart';
+import '../../providers/recent_video_provider.dart';
 import '../../providers/watch_later_provider.dart';
 import '../widgets/bili_motion.dart';
 import '../widgets/download_manager_modal.dart';
@@ -23,6 +25,7 @@ import '../widgets/global_omnibox.dart';
 import '../widgets/kirami_connected_segment.dart';
 import '../widgets/kirami_wordmark.dart';
 import '../widgets/morphing_avatar.dart';
+import '../widgets/transient_overlays.dart';
 
 /// The connected group's fixed segment height. The capsule radius must be the
 /// actual half height: animating from 4 to 999 px collapses into a one-frame
@@ -40,6 +43,7 @@ class WindowTitleBar extends ConsumerStatefulWidget {
     this.onScopeChanged,
     this.watchLaterActive = false,
     this.messagesActive = false,
+    this.currentPlayerBvid,
   });
 
   final bool compact;
@@ -49,6 +53,7 @@ class WindowTitleBar extends ConsumerStatefulWidget {
   final ValueChanged<SearchScope>? onScopeChanged;
   final bool watchLaterActive;
   final bool messagesActive;
+  final String? currentPlayerBvid;
 
   @override
   ConsumerState<WindowTitleBar> createState() => _WindowTitleBarState();
@@ -161,8 +166,12 @@ class _WindowTitleBarState extends ConsumerState<WindowTitleBar> {
                       )
                     else
                       const KiramiWordmark(height: 24),
+                    _ReturnPreviousVideoButton(
+                      compact: widget.compact,
+                      currentPlayerBvid: widget.currentPlayerBvid,
+                    ),
                     if (!widget.compact) ...[
-                      const SizedBox(width: 32),
+                      const SizedBox(width: 24),
                       Expanded(
                         child: Stack(
                           alignment: Alignment.center,
@@ -448,6 +457,111 @@ class _ConnectedToolGroup extends StatelessWidget {
 }
 
 enum _ToolSegmentPosition { start, middle, end }
+
+class _ReturnPreviousVideoButton extends ConsumerWidget {
+  const _ReturnPreviousVideoButton({
+    required this.compact,
+    required this.currentPlayerBvid,
+  });
+
+  final bool compact;
+  final String? currentPlayerBvid;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final target = ref.watch(
+      recentVideoProvider.select(
+        (s) => s.returnTarget(currentPlayerBvid: currentPlayerBvid),
+      ),
+    );
+    if (target == null) return const SizedBox.shrink();
+
+    final colors = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final rest = colors.surfaceContainerHigh;
+    final hoverColor = Color.alphaBlend(
+      colors.onSurface.withValues(alpha: dark ? 0.08 : 0.07),
+      rest,
+    );
+    final activeColor = Color.alphaBlend(
+      colors.primary.withValues(alpha: 0.16),
+      rest,
+    );
+    final title = target.title.trim().isNotEmpty
+        ? target.title.trim()
+        : target.bvid;
+    final resume = target.resumeSeconds;
+    final tooltip = resume != null
+        ? '返回上个视频：$title · ${formatSeconds(resume)}'
+        : '返回上个视频：$title';
+    final iconOnly = compact || MediaQuery.sizeOf(context).width < 960;
+
+    return Padding(
+      padding: const EdgeInsets.only(left: 12),
+      child: Material(
+        type: MaterialType.transparency,
+        child: KiramiConnectedSegment(
+          buttonKey: const Key('top-return-previous-video'),
+          tooltip: tooltip,
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          radiusBuilder: (hover, pressed, active) => BorderRadius.all(
+            pressed ? const Radius.circular(12) : _toolSegmentCapsule,
+          ),
+          colorBuilder: (hover, pressed, active) {
+            if (active || pressed) return activeColor;
+            return hover ? hoverColor : rest;
+          },
+          childBuilder: (hover, pressed, active) {
+            final foreground =
+                (active || pressed) ? colors.primary : colors.onSurface;
+            if (iconOnly) {
+              return SizedBox(
+                width: _toolSegmentHeight,
+                height: _toolSegmentHeight,
+                child: Center(
+                  child: Icon(
+                    Icons.arrow_back_rounded,
+                    size: 16,
+                    color: foreground,
+                  ),
+                ),
+              );
+            }
+            return Container(
+              height: _toolSegmentHeight,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.arrow_back_rounded, size: 15, color: foreground),
+                  const SizedBox(width: 5),
+                  Text(
+                    '上个视频',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: foreground,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+          splashColor: colors.onSurface.withValues(alpha: 0.06),
+          onTap: () {
+            TransientOverlays.closeAll();
+            final entry = ref
+                .read(recentVideoProvider.notifier)
+                .consumeReturnTarget(currentPlayerBvid: currentPlayerBvid);
+            if (entry == null) return;
+            context.go(entry.routeUri, extra: entry.toPreview());
+          },
+        ),
+      ),
+    );
+  }
+}
 
 class _MessagesToolSegment extends ConsumerWidget {
   const _MessagesToolSegment({

@@ -38,6 +38,7 @@ class BiliPgcPlaybackService {
           'fnval': 4048,
           'fnver': 0,
           'fourk': 1,
+          'voice_balance': 1,
         },
         headers: {
           'Referer': 'https://www.bilibili.com/bangumi/play/ep$epId',

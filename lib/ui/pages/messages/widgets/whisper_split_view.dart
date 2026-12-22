@@ -1403,13 +1403,22 @@ class _WhisperConversationPaneState
     final text = _inputCtrl.text.trim();
     if (text.isEmpty) return;
     final selfMid = ref.read(accountProvider).asData?.value?.mid;
-    final ok = await ref
+    // Clear immediately and let the controller insert an optimistic pending
+    // bubble synchronously before its first await. The composer stays usable
+    // so multiple messages can be sent back-to-back.
+    _inputCtrl.clear();
+    _focusNode.requestFocus();
+    final future = ref
         .read(whisperChatProvider(_chatKey).notifier)
         .sendText(text, senderUid: selfMid, fallbackSession: widget.session);
-    if (ok && mounted) {
-      _inputCtrl.clear();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _scrollToBottom();
+    });
+    final ok = await future;
+    if (!mounted) return;
+    if (!ok && _inputCtrl.text.trim().isEmpty) {
+      _inputCtrl.text = text;
       _focusNode.requestFocus();
-      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
     }
   }
 
@@ -1432,9 +1441,9 @@ class _WhisperConversationPaneState
     final hairline = cs.onSurface.withValues(alpha: isDark ? 0.06 : 0.08);
     final selfMid = ref.watch(accountProvider).asData?.value?.mid ?? 0;
     final asyncChat = ref.watch(whisperChatProvider(_chatKey));
-    final canSend =
-        _inputCtrl.text.trim().isNotEmpty &&
-        !(asyncChat.asData?.value.sending ?? false);
+    final hasInput = _inputCtrl.text.trim().isNotEmpty;
+    final sending = asyncChat.asData?.value.sending ?? false;
+    final canSend = hasInput;
     final sendError = asyncChat.asData?.value.sendError;
 
     return Column(
@@ -1527,6 +1536,7 @@ class _WhisperConversationPaneState
                 );
               }
               return ListView.builder(
+                key: const Key('whisper-message-list'),
                 controller: _scrollCtrl,
                 reverse: true,
                 padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
@@ -1553,6 +1563,13 @@ class _WhisperConversationPaneState
                       chat.messages[chat.messages.length - 1 - index];
                   final isMine = selfMid > 0 && msg.senderUid == selfMid;
                   return _WhisperBubble(
+                    key: ValueKey(
+                      msg.clientMsgId.isNotEmpty
+                          ? 'whisper-client-${msg.clientMsgId}'
+                          : msg.msgKey > 0
+                          ? 'whisper-key-${msg.msgKey}'
+                          : 'whisper-seq-${msg.msgSeqno}-${msg.timestamp.millisecondsSinceEpoch}',
+                    ),
                     message: msg,
                     isMine: isMine,
                     onTapVideo: msg.bvid != null
@@ -1596,9 +1613,13 @@ class _WhisperConversationPaneState
                         ? cs.surfaceContainerHighest
                         : cs.surfaceContainerHigh,
                     borderRadius: BorderRadius.circular(_inputFocused ? 12 : 16),
-                    border: _inputFocused
-                        ? Border.all(color: cs.primary, width: 1.5)
-                        : null,
+                  ),
+                  foregroundDecoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(_inputFocused ? 12 : 16),
+                    border: Border.all(
+                      color: _inputFocused ? cs.primary : Colors.transparent,
+                      width: 1.5,
+                    ),
                   ),
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   child: CallbackShortcuts(
@@ -1657,9 +1678,7 @@ class _WhisperConversationPaneState
                       ),
                     ),
                     child: Text(
-                      (asyncChat.asData?.value.sending ?? false)
-                          ? '发送中'
-                          : '发送',
+                      !hasInput && sending ? '发送中' : '发送',
                       style: TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w600,
@@ -1681,6 +1700,7 @@ enum _BubbleMenuAction { copy, copyBvid, recall }
 
 class _WhisperBubble extends ConsumerStatefulWidget {
   const _WhisperBubble({
+    super.key,
     required this.message,
     required this.isMine,
     this.onTapVideo,

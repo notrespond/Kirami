@@ -39,6 +39,7 @@ class BiliTextField extends StatefulWidget {
     this.suffix,
     this.enabled = true,
     this.readOnly = false,
+    this.obscureText = false,
     this.showBorder = true,
     this.onChanged,
     this.onSubmitted,
@@ -69,6 +70,7 @@ class BiliTextField extends StatefulWidget {
   final Widget? suffix;
   final bool enabled;
   final bool readOnly;
+  final bool obscureText;
   final bool showBorder;
   final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
@@ -244,6 +246,7 @@ class _BiliTextFieldState extends State<BiliTextField> {
         focusNode: _focusNode,
         enabled: widget.enabled,
         readOnly: widget.readOnly,
+        obscureText: widget.obscureText,
         autofocus: widget.autofocus,
         maxLines: 1,
         textInputAction: widget.textInputAction,

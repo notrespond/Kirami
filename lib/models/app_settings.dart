@@ -1,10 +1,15 @@
 import 'package:flutter/material.dart';
 
+import '../core/asr/asr_protocol.dart';
 import '../core/comment/ai_comment_detector.dart';
+import '../core/live/live_timeshift.dart';
+import '../core/player/audio_loudness_normalizer.dart';
 import '../core/player/shader_service.dart';
 import '../features/anime/state/anime_timeline_filter.dart';
 import 'danmaku_comment.dart';
 import 'danmaku_filter.dart';
+import 'danmaku_style.dart';
+import 'shortcut_bindings.dart';
 
 enum AppPalette {
   pinkBlue,
@@ -131,8 +136,11 @@ class AppSettings {
     this.hardwareDecoding = true,
     this.playerVolume = 80,
     this.playerMuted = false,
+    this.audioNormalizationEnabled = false,
+    this.audioNormalizationTarget = AudioNormalizationTarget.standard,
     this.lastVideoQualityQn,
     this.lastLiveQualityQn,
+    this.liveTimeshiftCacheTier = LiveTimeshiftCacheTier.defaultTier,
     this.updateChannel = UpdateChannel.stable,
     this.autoCheckUpdates = true,
     this.ignoredUpdateVersion = '',
@@ -143,11 +151,24 @@ class AppSettings {
     this.danmakuOpacity = 0.85,
     this.danmakuArea = 1.0,
     this.danmakuSafeArea = true,
-    this.danmakuFontSize = 18,
+    this.danmakuFontSize = kDanmakuFontStandard,
     this.danmakuMergeDuplicates = true,
     this.danmakuPerformanceMode = false,
+    this.danmakuSmartMask = false,
+    this.danmakuSmartMaskFeather = false,
     this.danmakuSendMode = DanmakuCommentMode.scroll,
     this.danmakuSendColor = 0xFFFFFFFF,
+    this.biliSubtitleFontSize = 18.0,
+    this.biliSubtitleBgOpacity = 0.65,
+    this.biliSubtitlePreferredLang = '',
+    this.offlineAsrThreads = 2,
+    this.offlineAsrDefaultLanguage = 'auto',
+    this.offlineAsrPreferGpu = true,
+    this.offlineAsrTranslateEnabled = false,
+    this.offlineAsrBilingual = true,
+    this.offlineAsrTranslateProvider = 'deepseek',
+    this.offlineAsrTranslateBaseUrl = 'https://api.deepseek.com',
+    this.offlineAsrTranslateModel = 'deepseek-flash',
     this.animeSkipAds = true,
     this.animeDanmakuEnabled = true,
     this.animeBangumiEnabled = false,
@@ -168,6 +189,7 @@ class AppSettings {
     this.aiCommentBaitWords = kDefaultAiBaitWords,
     this.commentCloudLinkEnabled = true,
     this.downloadDirectory = '',
+    this.shortcuts = const ShortcutBindings.defaults(),
   });
 
   final ThemeMode themeMode;
@@ -190,6 +212,11 @@ class AppSettings {
   final double playerVolume;
   final bool playerMuted;
 
+  /// Automatic EBU R128 loudness leveling using Bilibili's `playurl.volume`
+  /// metadata. Keeps the user's logical slider volume untouched.
+  final bool audioNormalizationEnabled;
+  final AudioNormalizationTarget audioNormalizationTarget;
+
   /// Last quality the user picked from the point-on-demand quality menu.
   /// `null` means "ask for the account's highest tier".
   final int? lastVideoQualityQn;
@@ -197,6 +224,9 @@ class AppSettings {
   /// Last quality the user picked from the live quality menu.
   /// `null` means "ask for the account's highest tier".
   final int? lastLiveQualityQn;
+
+  /// Bounded live timeshift back-buffer tier (0/64/128/256/512 MB).
+  final LiveTimeshiftCacheTier liveTimeshiftCacheTier;
 
   final UpdateChannel updateChannel;
   final bool autoCheckUpdates;
@@ -219,8 +249,44 @@ class AppSettings {
   final double danmakuFontSize;
   final bool danmakuMergeDuplicates;
   final bool danmakuPerformanceMode;
+  final bool danmakuSmartMask;
+
+  /// Optional soft-edge feathering for the `.webmask` cutout. Defaults off.
+  final bool danmakuSmartMaskFeather;
   final DanmakuCommentMode danmakuSendMode;
   final int danmakuSendColor;
+
+  /// Bilibili CC/AI subtitle appearance and manual language preference.
+  final double biliSubtitleFontSize;
+  final double biliSubtitleBgOpacity;
+  final String biliSubtitlePreferredLang;
+
+  /// CPU thread cap (1..4, default 2) for the optional offline ASR sidecars.
+  /// Activation itself is never persisted; it starts on demand per playback.
+  final int offlineAsrThreads;
+
+  /// Default recognition language for the optional multilingual SenseVoice pack
+  /// (`auto`, `zh`, `en`, `ja`, `ko`, `yue`).
+  final String offlineAsrDefaultLanguage;
+
+  /// Whether the optional multilingual SenseVoice pack prefers Vulkan GPU.
+  final bool offlineAsrPreferGpu;
+
+  /// Whether finalized local live captions are translated via configured API.
+  final bool offlineAsrTranslateEnabled;
+
+  /// When translation is enabled, show source + translation stacked if true,
+  /// or replace with translation only if false.
+  final bool offlineAsrBilingual;
+
+  /// Preset id from `TranslatorProviderPreset` (`deepseek`/`dashscope`/etc.).
+  final String offlineAsrTranslateProvider;
+
+  /// OpenAI-compatible API base URL (HTTPS required outside loopback).
+  final String offlineAsrTranslateBaseUrl;
+
+  /// Model identifier sent to `/chat/completions`.
+  final String offlineAsrTranslateModel;
 
   /// Skips short mid-roll ad blocks in third-party HLS playlists.
   final bool animeSkipAds;
@@ -260,6 +326,7 @@ class AppSettings {
   final List<String> aiCommentBaitWords;
   final bool commentCloudLinkEnabled;
   final String downloadDirectory;
+  final ShortcutBindings shortcuts;
 
   AiCommentConfig get aiCommentConfig => AiCommentConfig(
     enabled: aiCommentFilterEnabled,
@@ -289,8 +356,11 @@ class AppSettings {
     bool? hardwareDecoding,
     double? playerVolume,
     bool? playerMuted,
+    bool? audioNormalizationEnabled,
+    AudioNormalizationTarget? audioNormalizationTarget,
     int? lastVideoQualityQn,
     int? lastLiveQualityQn,
+    LiveTimeshiftCacheTier? liveTimeshiftCacheTier,
     UpdateChannel? updateChannel,
     bool? autoCheckUpdates,
     String? ignoredUpdateVersion,
@@ -304,8 +374,21 @@ class AppSettings {
     double? danmakuFontSize,
     bool? danmakuMergeDuplicates,
     bool? danmakuPerformanceMode,
+    bool? danmakuSmartMask,
+    bool? danmakuSmartMaskFeather,
     DanmakuCommentMode? danmakuSendMode,
     int? danmakuSendColor,
+    double? biliSubtitleFontSize,
+    double? biliSubtitleBgOpacity,
+    String? biliSubtitlePreferredLang,
+    int? offlineAsrThreads,
+    String? offlineAsrDefaultLanguage,
+    bool? offlineAsrPreferGpu,
+    bool? offlineAsrTranslateEnabled,
+    bool? offlineAsrBilingual,
+    String? offlineAsrTranslateProvider,
+    String? offlineAsrTranslateBaseUrl,
+    String? offlineAsrTranslateModel,
     bool? animeSkipAds,
     bool? animeDanmakuEnabled,
     bool? animeBangumiEnabled,
@@ -326,6 +409,7 @@ class AppSettings {
     List<String>? aiCommentBaitWords,
     bool? commentCloudLinkEnabled,
     String? downloadDirectory,
+    ShortcutBindings? shortcuts,
   }) => AppSettings(
     themeMode: themeMode ?? this.themeMode,
     palette: palette ?? this.palette,
@@ -338,8 +422,14 @@ class AppSettings {
     hardwareDecoding: hardwareDecoding ?? this.hardwareDecoding,
     playerVolume: playerVolume ?? this.playerVolume,
     playerMuted: playerMuted ?? this.playerMuted,
+    audioNormalizationEnabled:
+        audioNormalizationEnabled ?? this.audioNormalizationEnabled,
+    audioNormalizationTarget:
+        audioNormalizationTarget ?? this.audioNormalizationTarget,
     lastVideoQualityQn: lastVideoQualityQn ?? this.lastVideoQualityQn,
     lastLiveQualityQn: lastLiveQualityQn ?? this.lastLiveQualityQn,
+    liveTimeshiftCacheTier:
+        liveTimeshiftCacheTier ?? this.liveTimeshiftCacheTier,
     updateChannel: updateChannel ?? this.updateChannel,
     autoCheckUpdates: autoCheckUpdates ?? this.autoCheckUpdates,
     ignoredUpdateVersion: ignoredUpdateVersion ?? this.ignoredUpdateVersion,
@@ -357,8 +447,32 @@ class AppSettings {
         danmakuMergeDuplicates ?? this.danmakuMergeDuplicates,
     danmakuPerformanceMode:
         danmakuPerformanceMode ?? this.danmakuPerformanceMode,
+    danmakuSmartMask: danmakuSmartMask ?? this.danmakuSmartMask,
+    danmakuSmartMaskFeather:
+        danmakuSmartMaskFeather ?? this.danmakuSmartMaskFeather,
     danmakuSendMode: danmakuSendMode ?? this.danmakuSendMode,
     danmakuSendColor: danmakuSendColor ?? this.danmakuSendColor,
+    biliSubtitleFontSize: biliSubtitleFontSize ?? this.biliSubtitleFontSize,
+    biliSubtitleBgOpacity: biliSubtitleBgOpacity ?? this.biliSubtitleBgOpacity,
+    biliSubtitlePreferredLang:
+        biliSubtitlePreferredLang ?? this.biliSubtitlePreferredLang,
+    offlineAsrThreads: (offlineAsrThreads ?? this.offlineAsrThreads).clamp(
+      1,
+      4,
+    ),
+    offlineAsrDefaultLanguage: normalizeAsrLanguage(
+      offlineAsrDefaultLanguage ?? this.offlineAsrDefaultLanguage,
+    ),
+    offlineAsrPreferGpu: offlineAsrPreferGpu ?? this.offlineAsrPreferGpu,
+    offlineAsrTranslateEnabled:
+        offlineAsrTranslateEnabled ?? this.offlineAsrTranslateEnabled,
+    offlineAsrBilingual: offlineAsrBilingual ?? this.offlineAsrBilingual,
+    offlineAsrTranslateProvider:
+        offlineAsrTranslateProvider ?? this.offlineAsrTranslateProvider,
+    offlineAsrTranslateBaseUrl:
+        offlineAsrTranslateBaseUrl ?? this.offlineAsrTranslateBaseUrl,
+    offlineAsrTranslateModel:
+        offlineAsrTranslateModel ?? this.offlineAsrTranslateModel,
     animeSkipAds: animeSkipAds ?? this.animeSkipAds,
     animeDanmakuEnabled: animeDanmakuEnabled ?? this.animeDanmakuEnabled,
     animeBangumiEnabled: animeBangumiEnabled ?? this.animeBangumiEnabled,
@@ -388,6 +502,7 @@ class AppSettings {
     commentCloudLinkEnabled:
         commentCloudLinkEnabled ?? this.commentCloudLinkEnabled,
     downloadDirectory: downloadDirectory ?? this.downloadDirectory,
+    shortcuts: shortcuts ?? this.shortcuts,
   );
 
   Map<String, Object?> toJson() => {
@@ -403,8 +518,11 @@ class AppSettings {
     'hardwareDecoding': hardwareDecoding,
     'player_volume': playerVolume,
     'player_muted': playerMuted,
+    'audioNormalizationEnabled': audioNormalizationEnabled,
+    'audioNormalizationTarget': audioNormalizationTarget.name,
     'lastVideoQualityQn': lastVideoQualityQn,
     'lastLiveQualityQn': lastLiveQualityQn,
+    LiveTimeshiftCacheTier.settingsKey: liveTimeshiftCacheTier.megabytes,
     'updateChannel': updateChannel.name,
     'autoCheckUpdates': autoCheckUpdates,
     'ignoredUpdateVersion': ignoredUpdateVersion,
@@ -418,8 +536,21 @@ class AppSettings {
     'danmakuFontSize': danmakuFontSize,
     'danmakuMergeDuplicates': danmakuMergeDuplicates,
     'danmakuPerformanceMode': danmakuPerformanceMode,
+    'danmakuSmartMask': danmakuSmartMask,
+    'danmakuSmartMaskFeather': danmakuSmartMaskFeather,
     'danmakuSendMode': danmakuSendMode.name,
     'danmakuSendColor': danmakuSendColor,
+    'biliSubtitleFontSize': biliSubtitleFontSize,
+    'biliSubtitleBgOpacity': biliSubtitleBgOpacity,
+    'biliSubtitlePreferredLang': biliSubtitlePreferredLang,
+    'offlineAsrThreads': offlineAsrThreads,
+    'offlineAsrDefaultLanguage': offlineAsrDefaultLanguage,
+    'offlineAsrPreferGpu': offlineAsrPreferGpu,
+    'offlineAsrTranslateEnabled': offlineAsrTranslateEnabled,
+    'offlineAsrBilingual': offlineAsrBilingual,
+    'offlineAsrTranslateProvider': offlineAsrTranslateProvider,
+    'offlineAsrTranslateBaseUrl': offlineAsrTranslateBaseUrl,
+    'offlineAsrTranslateModel': offlineAsrTranslateModel,
     'animeSkipAds': animeSkipAds,
     'animeDanmakuEnabled': animeDanmakuEnabled,
     'animeBangumiEnabled': animeBangumiEnabled,
@@ -440,6 +571,7 @@ class AppSettings {
     'aiCommentBaitWords': aiCommentBaitWords,
     'commentCloudLinkEnabled': commentCloudLinkEnabled,
     'downloadDirectory': downloadDirectory,
+    'shortcuts': shortcuts.toJson(),
   };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
@@ -489,7 +621,10 @@ class AppSettings {
       shaderProfile: shader,
       shaderTier: shaderTier,
       forceUpscale: _bool(json['forceUpscale'], fallback.forceUpscale),
-      rtxVsr: _bool(json['rtxVsr'], fallback.rtxVsr),
+      // RTX VSR is hidden and disabled: the current media_kit/libmpv pipeline
+      // renders through OpenGL (vo=libmpv), where d3d11vpp cannot run and would
+      // only suspend the working GLSL upscaler. Ignore legacy enabled values.
+      rtxVsr: false,
       outputDriver: effectiveDriver,
       hardwareDecoding: _bool(
         json['hardwareDecoding'],
@@ -500,8 +635,20 @@ class AppSettings {
         fallback.playerVolume,
       ).clamp(0.0, 100.0).toDouble(),
       playerMuted: _bool(json['player_muted'], fallback.playerMuted),
+      audioNormalizationEnabled: _bool(
+        json['audioNormalizationEnabled'],
+        fallback.audioNormalizationEnabled,
+      ),
+      audioNormalizationTarget: _enumByName(
+        AudioNormalizationTarget.values,
+        json['audioNormalizationTarget'],
+        fallback.audioNormalizationTarget,
+      ),
       lastVideoQualityQn: _qualityQn(json['lastVideoQualityQn']),
       lastLiveQualityQn: _qualityQn(json['lastLiveQualityQn']),
+      liveTimeshiftCacheTier: LiveTimeshiftCacheTier.fromJsonValue(
+        json[LiveTimeshiftCacheTier.settingsKey],
+      ),
       updateChannel: updateChannel,
       autoCheckUpdates: _bool(
         json['autoCheckUpdates'],
@@ -522,7 +669,7 @@ class AppSettings {
       ).clamp(0.05, 1.0),
       danmakuArea: _danmakuArea(json['danmakuArea'], fallback.danmakuArea),
       danmakuSafeArea: _bool(json['danmakuSafeArea'], fallback.danmakuSafeArea),
-      danmakuFontSize: _danmakuFontSize(
+      danmakuFontSize: normalizeDanmakuFontSize(
         json['danmakuFontSize'],
         fallback.danmakuFontSize,
       ),
@@ -534,6 +681,14 @@ class AppSettings {
         json['danmakuPerformanceMode'],
         fallback.danmakuPerformanceMode,
       ),
+      danmakuSmartMask: _bool(
+        json['danmakuSmartMask'],
+        fallback.danmakuSmartMask,
+      ),
+      danmakuSmartMaskFeather: _bool(
+        json['danmakuSmartMaskFeather'],
+        fallback.danmakuSmartMaskFeather,
+      ),
       danmakuSendMode: _enumByName(
         DanmakuCommentMode.values,
         json['danmakuSendMode'],
@@ -542,6 +697,58 @@ class AppSettings {
       danmakuSendColor: _color(
         json['danmakuSendColor'],
         fallback.danmakuSendColor,
+      ),
+      biliSubtitleFontSize: _subtitleFontSize(
+        json['biliSubtitleFontSize'],
+        fallback.biliSubtitleFontSize,
+      ),
+      biliSubtitleBgOpacity: _double(
+        json['biliSubtitleBgOpacity'],
+        fallback.biliSubtitleBgOpacity,
+      ).clamp(0.0, 0.9),
+      biliSubtitlePreferredLang: _string(
+        json['biliSubtitlePreferredLang'],
+        fallback.biliSubtitlePreferredLang,
+      ),
+      offlineAsrThreads: (json['offlineAsrThreads'] is num
+              ? (json['offlineAsrThreads'] as num).toInt()
+              : fallback.offlineAsrThreads)
+          .clamp(1, 4),
+      offlineAsrDefaultLanguage: normalizeAsrLanguage(
+        _string(
+          json['offlineAsrDefaultLanguage'],
+          fallback.offlineAsrDefaultLanguage,
+        ),
+      ),
+      offlineAsrPreferGpu: _bool(
+        json['offlineAsrPreferGpu'],
+        fallback.offlineAsrPreferGpu,
+      ),
+      offlineAsrTranslateEnabled: _bool(
+        json['offlineAsrTranslateEnabled'],
+        fallback.offlineAsrTranslateEnabled,
+      ),
+      offlineAsrBilingual: _bool(
+        json['offlineAsrBilingual'],
+        fallback.offlineAsrBilingual,
+      ),
+      offlineAsrTranslateProvider: _string(
+        json['offlineAsrTranslateProvider'],
+        fallback.offlineAsrTranslateProvider,
+      ),
+      offlineAsrTranslateBaseUrl: _string(
+        json['offlineAsrTranslateBaseUrl'],
+        fallback.offlineAsrTranslateBaseUrl,
+      ),
+      offlineAsrTranslateModel: _normalizeTranslateModel(
+        provider: _string(
+          json['offlineAsrTranslateProvider'],
+          fallback.offlineAsrTranslateProvider,
+        ),
+        model: _string(
+          json['offlineAsrTranslateModel'],
+          fallback.offlineAsrTranslateModel,
+        ),
       ),
       animeSkipAds: _bool(json['animeSkipAds'], fallback.animeSkipAds),
       animeDanmakuEnabled: _bool(
@@ -624,6 +831,7 @@ class AppSettings {
         json['downloadDirectory'],
         fallback.downloadDirectory,
       ),
+      shortcuts: ShortcutBindings.fromJson(json['shortcuts']),
     );
   }
 }
@@ -635,6 +843,19 @@ T _enumByName<T extends Enum>(List<T> values, Object? name, T fallback) {
     }
   }
   return fallback;
+}
+
+String _normalizeTranslateModel({
+  required String provider,
+  required String model,
+}) {
+  final p = provider.trim().toLowerCase();
+  final m = model.trim();
+  // Migrate deprecated DeepSeek legacy alias to the current V4.1 Flash handle.
+  if (p == 'deepseek' && (m.isEmpty || m == 'deepseek-chat')) {
+    return 'deepseek-flash';
+  }
+  return m;
 }
 
 bool _bool(Object? value, bool fallback) => value is bool ? value : fallback;
@@ -655,7 +876,7 @@ double _danmakuArea(Object? value, double fallback) {
   return area == 0.25 || area == 0.5 || area == 1.0 ? area : fallback;
 }
 
-double _danmakuFontSize(Object? value, double fallback) {
+double _subtitleFontSize(Object? value, double fallback) {
   final size = _double(value, fallback);
   return size == 14.0 || size == 18.0 || size == 22.0 ? size : fallback;
 }

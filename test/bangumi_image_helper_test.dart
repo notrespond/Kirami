@@ -2,7 +2,7 @@ import 'package:bilipure/core/content/bangumi_image_helper.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  const proxy = 'http://proxy.example/bgm-img';
+  const proxy = 'http://198.51.100.10/pilipala/bgm-img';
   const httpsProxy = 'https://img.example/bgm';
 
   test('rewrites small cover variants to the large source and /r/width/', () {
@@ -18,7 +18,7 @@ void main() {
     }
   });
 
-  test('keeps the configured proxy scheme (HTTP)', () {
+  test('keeps the configured proxy scheme (IP + HTTP)', () {
     expect(
       BangumiImageHelper.formatCoverUrl(
         'https://lain.bgm.tv/pic/cover/l/a.jpg',

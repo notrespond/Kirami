@@ -3,13 +3,18 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/asr/asr_protocol.dart';
 import '../core/comment/ai_comment_detector.dart';
+import '../core/live/live_timeshift.dart';
+import '../core/player/audio_loudness_normalizer.dart';
 import '../core/player/shader_service.dart';
 import '../core/storage/settings_store.dart';
 import '../features/anime/state/anime_timeline_filter.dart';
 import '../models/app_settings.dart';
 import '../models/danmaku_comment.dart';
 import '../models/danmaku_filter.dart';
+import '../models/danmaku_style.dart';
+import '../models/shortcut_bindings.dart';
 
 final settingsStoreProvider = Provider<SettingsStore>((ref) => SettingsStore());
 
@@ -33,6 +38,18 @@ class SettingsSaveErrorController extends Notifier<String?> {
   void set(String? value) => state = value;
 
   void clear() => state = null;
+}
+
+final shortcutRecordingActiveProvider =
+    NotifierProvider<ShortcutRecordingActiveController, bool>(
+      ShortcutRecordingActiveController.new,
+    );
+
+class ShortcutRecordingActiveController extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void setActive(bool value) => state = value;
 }
 
 final appSettingsProvider =
@@ -93,6 +110,16 @@ class AppSettingsController extends Notifier<AppSettings> {
     return _commit(state.copyWith(forceUpscale: value));
   }
 
+  Future<void> setAudioNormalizationEnabled(bool value) {
+    if (state.audioNormalizationEnabled == value) return Future.value();
+    return _commit(state.copyWith(audioNormalizationEnabled: value));
+  }
+
+  Future<void> setAudioNormalizationTarget(AudioNormalizationTarget value) {
+    if (state.audioNormalizationTarget == value) return Future.value();
+    return _commit(state.copyWith(audioNormalizationTarget: value));
+  }
+
   /// Persists the shared player volume and mute state in one atomic commit.
   Future<void> setPlayerVolumeState({
     required double volume,
@@ -143,6 +170,11 @@ class AppSettingsController extends Notifier<AppSettings> {
     return _commit(state.copyWith(lastLiveQualityQn: value));
   }
 
+  Future<void> setLiveTimeshiftCacheTier(LiveTimeshiftCacheTier value) {
+    if (state.liveTimeshiftCacheTier == value) return Future.value();
+    return _commit(state.copyWith(liveTimeshiftCacheTier: value));
+  }
+
   Future<void> setUpdateChannel(UpdateChannel value) =>
       _commit(state.copyWith(updateChannel: value));
 
@@ -167,10 +199,10 @@ class AppSettingsController extends Notifier<AppSettings> {
     final normalizedArea = area == 0.25 || area == 0.5 || area == 1.0
         ? area
         : state.danmakuArea;
-    final normalizedFontSize =
-        fontSize == 14.0 || fontSize == 18.0 || fontSize == 22.0
-        ? fontSize
-        : state.danmakuFontSize;
+    final normalizedFontSize = normalizeDanmakuFontSize(
+      fontSize,
+      state.danmakuFontSize,
+    );
     final next = state.copyWith(
       danmakuOpacity: opacity.clamp(0.05, 1.0),
       danmakuArea: normalizedArea,
@@ -194,6 +226,91 @@ class AppSettingsController extends Notifier<AppSettings> {
   Future<void> setDanmakuPerformanceMode(bool value) {
     if (state.danmakuPerformanceMode == value) return Future.value();
     return _commit(state.copyWith(danmakuPerformanceMode: value));
+  }
+
+  Future<void> setDanmakuSmartMask(bool value) {
+    if (state.danmakuSmartMask == value) return Future.value();
+    return _commit(state.copyWith(danmakuSmartMask: value));
+  }
+
+  Future<void> setDanmakuSmartMaskFeather(bool value) {
+    if (state.danmakuSmartMaskFeather == value) return Future.value();
+    return _commit(state.copyWith(danmakuSmartMaskFeather: value));
+  }
+
+  Future<void> setBiliSubtitlePreferences({
+    double? fontSize,
+    double? bgOpacity,
+    String? preferredLang,
+  }) {
+    final nextSize = fontSize == null
+        ? state.biliSubtitleFontSize
+        : (fontSize <= 15.0 ? 14.0 : (fontSize >= 20.0 ? 22.0 : 18.0));
+    final nextOpacity = bgOpacity == null
+        ? state.biliSubtitleBgOpacity
+        : bgOpacity.clamp(0.0, 0.9).toDouble();
+    final nextLang = preferredLang?.trim() ?? state.biliSubtitlePreferredLang;
+    if (nextSize == state.biliSubtitleFontSize &&
+        nextOpacity == state.biliSubtitleBgOpacity &&
+        nextLang == state.biliSubtitlePreferredLang) {
+      return Future.value();
+    }
+    return _commit(
+      state.copyWith(
+        biliSubtitleFontSize: nextSize,
+        biliSubtitleBgOpacity: nextOpacity,
+        biliSubtitlePreferredLang: nextLang,
+      ),
+    );
+  }
+
+  Future<void> setOfflineAsrThreads(int value) {
+    final next = value.clamp(1, 4);
+    if (state.offlineAsrThreads == next) return Future.value();
+    return _commit(state.copyWith(offlineAsrThreads: next));
+  }
+
+  Future<void> setOfflineAsrDefaultLanguage(String value) {
+    final next = normalizeAsrLanguage(value);
+    if (state.offlineAsrDefaultLanguage == next) return Future.value();
+    return _commit(state.copyWith(offlineAsrDefaultLanguage: next));
+  }
+
+  Future<void> setOfflineAsrPreferGpu(bool value) {
+    if (state.offlineAsrPreferGpu == value) return Future.value();
+    return _commit(state.copyWith(offlineAsrPreferGpu: value));
+  }
+
+  Future<void> setOfflineAsrTranslateEnabled(bool value) {
+    if (state.offlineAsrTranslateEnabled == value) return Future.value();
+    return _commit(state.copyWith(offlineAsrTranslateEnabled: value));
+  }
+
+  Future<void> setOfflineAsrBilingual(bool value) {
+    if (state.offlineAsrBilingual == value) return Future.value();
+    return _commit(state.copyWith(offlineAsrBilingual: value));
+  }
+
+  Future<void> setOfflineAsrTranslateConfig({
+    String? provider,
+    String? baseUrl,
+    String? model,
+  }) {
+    final nextProvider = provider?.trim() ?? state.offlineAsrTranslateProvider;
+    final nextBaseUrl = baseUrl?.trim() ?? state.offlineAsrTranslateBaseUrl;
+    final nextModel = model?.trim() ?? state.offlineAsrTranslateModel;
+    if (nextProvider == state.offlineAsrTranslateProvider &&
+        nextBaseUrl == state.offlineAsrTranslateBaseUrl &&
+        nextModel == state.offlineAsrTranslateModel) {
+      return Future.value();
+    }
+    return _commit(
+      state.copyWith(
+        offlineAsrTranslateProvider: nextProvider,
+        offlineAsrTranslateBaseUrl: nextBaseUrl,
+        offlineAsrTranslateModel: nextModel,
+      ),
+    );
   }
 
   Future<void> setAnimeSkipAds(bool value) {
@@ -339,6 +456,31 @@ class AppSettingsController extends Notifier<AppSettings> {
         filterUserRules: value.userRules,
       ),
     );
+  }
+
+  Future<void> setShortcutBinding(
+    ShortcutAction action,
+    ShortcutBinding? binding, {
+    bool replaceConflicts = false,
+  }) {
+    final next = state.shortcuts.withBinding(
+      action,
+      binding,
+      replaceConflicts: replaceConflicts,
+    );
+    if (next == state.shortcuts) return Future.value();
+    return _commit(state.copyWith(shortcuts: next));
+  }
+
+  Future<void> resetShortcutBinding(ShortcutAction action) {
+    final next = state.shortcuts.resetAction(action);
+    if (next == state.shortcuts) return Future.value();
+    return _commit(state.copyWith(shortcuts: next));
+  }
+
+  Future<void> resetAllShortcuts() {
+    if (!state.shortcuts.hasAnyCustomBinding) return Future.value();
+    return _commit(state.copyWith(shortcuts: const ShortcutBindings.defaults()));
   }
 
   Future<void> reset() => _commit(const AppSettings());

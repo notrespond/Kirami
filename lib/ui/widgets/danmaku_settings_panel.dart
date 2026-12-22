@@ -4,10 +4,11 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../core/network/api_exception.dart';
+import '../../core/player/danmaku_mask_controller.dart';
 import '../../core/player/player_session.dart';
 import '../../models/danmaku_comment.dart';
 import '../../models/danmaku_filter.dart';
-import 'bili_motion.dart' show kCurveM3, kMicroMotion;
+import '../../models/danmaku_style.dart';
 import 'bili_segmented_control.dart';
 import 'bili_switch.dart';
 import 'bili_text_field.dart';
@@ -140,9 +141,6 @@ class _DanmakuSettingsPanelState extends State<DanmakuSettingsPanel>
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final borderColor = Theme.of(context).brightness == Brightness.dark
-        ? Colors.white.withValues(alpha: 0.14)
-        : Colors.black.withValues(alpha: 0.12);
     final filter = widget.session.filter;
     final ruleCount =
         filter.textRules.length +
@@ -156,20 +154,33 @@ class _DanmakuSettingsPanelState extends State<DanmakuSettingsPanel>
       child: Container(
         width: math.min(340.0, widget.maxWidth),
         constraints: const BoxConstraints(maxHeight: 460),
-        foregroundDecoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: borderColor,
-            width: 1.5,
-            strokeAlign: BorderSide.strokeAlignInside,
-          ),
-        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             _buildHeader(cs, ruleCount),
             Flexible(
-              child: _tab == 0 ? _buildGeneralTab(cs) : _buildRulesTab(cs),
+              child: AnimatedSize(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 180),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  transitionBuilder: (child, animation) =>
+                      FadeTransition(opacity: animation, child: child),
+                  layoutBuilder: (currentChild, previousChildren) => Stack(
+                    alignment: Alignment.topCenter,
+                    children: [...previousChildren, ?currentChild],
+                  ),
+                  child: KeyedSubtree(
+                    key: ValueKey(
+                      _tab == 0 ? 'danmaku-tab-general' : 'danmaku-tab-rules',
+                    ),
+                    child: _tab == 0 ? _buildGeneralTab(cs) : _buildRulesTab(cs),
+                  ),
+                ),
+              ),
             ),
           ],
         ),
@@ -188,39 +199,48 @@ class _DanmakuSettingsPanelState extends State<DanmakuSettingsPanel>
           ),
         ),
       ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: BiliSegmentedControl<int>(
-                values: const [0, 1],
-                selected: _tab,
-                label: (value) => value == 0 ? '常规设置' : '屏蔽规则 ($ruleCount)',
-                onSelected: (value) => setState(() => _tab = value),
-                scrollable: false,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onVerticalDragUpdate: (_) {},
+        child: Row(
+          children: [
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: BiliSegmentedControl<int>(
+                  values: const [0, 1],
+                  selected: _tab,
+                  label: (value) =>
+                      value == 0 ? '常规设置' : '屏蔽规则 ($ruleCount)',
+                  onSelected: (value) => setState(() => _tab = value),
+                  scrollable: false,
+                  borderless: true,
+                ),
               ),
             ),
-          ),
-          const SizedBox(width: 8),
-          SizedBox(
-            width: 28,
-            height: 28,
-            child: IconButton(
-              key: const Key('danmaku-settings-close'),
-              onPressed: widget.onClose,
-              padding: EdgeInsets.zero,
-              visualDensity: VisualDensity.compact,
-              constraints: const BoxConstraints.tightFor(width: 28, height: 28),
-              tooltip: '关闭弹幕设置',
-              icon: Icon(
-                Icons.close_rounded,
-                size: 16,
-                color: cs.onSurfaceVariant,
+            const SizedBox(width: 8),
+            SizedBox(
+              width: 28,
+              height: 28,
+              child: IconButton(
+                key: const Key('danmaku-settings-close'),
+                onPressed: widget.onClose,
+                padding: EdgeInsets.zero,
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints.tightFor(
+                  width: 28,
+                  height: 28,
+                ),
+                tooltip: '关闭弹幕设置',
+                icon: Icon(
+                  Icons.close_rounded,
+                  size: 16,
+                  color: cs.onSurfaceVariant,
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -232,13 +252,17 @@ class _DanmakuSettingsPanelState extends State<DanmakuSettingsPanel>
     // the scroll view is only a safety net for unusually short players.
     return ScrollConfiguration(
       behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
-      child: SingleChildScrollView(
-        physics: const ClampingScrollPhysics(),
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (_) => true,
+        child: SingleChildScrollView(
+          physics: const ClampingScrollPhysics(
+            parent: AlwaysScrollableScrollPhysics(),
+          ),
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
             Row(
               children: [
                 _SectionLabel('不透明度', cs: cs),
@@ -267,6 +291,7 @@ class _DanmakuSettingsPanelState extends State<DanmakuSettingsPanel>
               label: '显示区域',
               child: BiliSegmentedControl<double>(
                 scrollable: false,
+                borderless: true,
                 values: const [0.25, 0.5, 1],
                 selected: option.area,
                 label: (value) => switch (value) {
@@ -291,6 +316,79 @@ class _DanmakuSettingsPanelState extends State<DanmakuSettingsPanel>
                   option.copyWith(safeArea: value),
                 ),
               ),
+            ),
+            const SizedBox(height: 10),
+            ListenableBuilder(
+              listenable: session,
+              builder: (context, _) {
+                final maskEnabled = session.danmakuSmartMask;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    ListenableBuilder(
+                      listenable: session.danmakuMask,
+                      builder: (context, _) {
+                        final status = session.danmakuMask.status;
+                        final statusColor = switch (status) {
+                          DanmakuMaskStatus.active => cs.primary,
+                          DanmakuMaskStatus.error => cs.error,
+                          _ => cs.onSurfaceVariant.withValues(alpha: 0.72),
+                        };
+                        return Row(
+                          key: const Key('danmaku-smart-mask-row'),
+                          children: [
+                            _SectionLabel('智能防挡弹幕', cs: cs),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                status.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w500,
+                                  color: statusColor,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            BiliSwitch(
+                              key: const Key('danmaku-smart-mask'),
+                              width: 40,
+                              height: 22,
+                              value: maskEnabled,
+                              onChanged: session.setDanmakuSmartMask,
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                    AnimatedSize(
+                      duration: const Duration(milliseconds: 150),
+                      curve: Curves.easeOutCubic,
+                      alignment: Alignment.topCenter,
+                      child: AnimatedOpacity(
+                        duration: const Duration(milliseconds: 150),
+                        curve: Curves.easeOutCubic,
+                        opacity: maskEnabled ? 1 : 0,
+                        child: maskEnabled
+                            ? Padding(
+                                padding: const EdgeInsets.only(top: 5),
+                                child: _MaskFeatherSubRow(
+                                  cs: cs,
+                                  value: session.danmakuSmartMaskFeather,
+                                  onChanged: session.setDanmakuSmartMaskFeather,
+                                ),
+                              )
+                            : const SizedBox(
+                                width: double.infinity,
+                                height: 0,
+                              ),
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
             const SizedBox(height: 10),
             _ControlRow(
@@ -322,15 +420,19 @@ class _DanmakuSettingsPanelState extends State<DanmakuSettingsPanel>
               label: '弹幕字号',
               child: BiliSegmentedControl<double>(
                 scrollable: false,
-                values: const [14, 18, 22],
+                borderless: true,
+                values: kDanmakuFontTiers,
                 selected: option.fontSize,
                 label: (value) => switch (value) {
-                  14 => '小',
-                  22 => '大',
+                  kDanmakuFontSmall => '小',
+                  kDanmakuFontLarge => '大',
                   _ => '标准',
                 },
                 onSelected: (value) => session.updateDanmakuOption(
-                  option.copyWith(fontSize: value),
+                  option.copyWith(
+                    fontSize: value,
+                    strokeWidth: danmakuStrokeWidthForFontSize(value),
+                  ),
                 ),
               ),
             ),
@@ -342,6 +444,7 @@ class _DanmakuSettingsPanelState extends State<DanmakuSettingsPanel>
               label: '发送模式',
               child: BiliSegmentedControl<DanmakuCommentMode>(
                 scrollable: false,
+                borderless: true,
                 values: DanmakuCommentMode.values,
                 selected: session.sendMode,
                 label: (value) => switch (value) {
@@ -371,6 +474,7 @@ class _DanmakuSettingsPanelState extends State<DanmakuSettingsPanel>
               ),
             ),
           ],
+          ),
         ),
       ),
     );
@@ -388,6 +492,7 @@ class _DanmakuSettingsPanelState extends State<DanmakuSettingsPanel>
             children: [
               BiliSegmentedControl<DanmakuFilterRuleType>(
                 scrollable: false,
+                borderless: true,
                 values: DanmakuFilterRuleType.values,
                 selected: _filterType,
                 label: (value) => switch (value) {
@@ -485,23 +590,29 @@ class _DanmakuSettingsPanelState extends State<DanmakuSettingsPanel>
                       thickness: 4,
                       radius: const Radius.circular(2),
                       thumbColor: Colors.white.withValues(alpha: 0.22),
-                      child: SingleChildScrollView(
-                        controller: _tagScrollCtrl,
-                        padding: const EdgeInsets.only(
-                          right: 12,
-                          top: 2,
-                          bottom: 4,
-                        ),
-                        child: Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: [
-                            for (final rule in rules)
-                              _FilterTag(
-                                label: rule,
-                                onRemove: () => _removeRule(rule),
-                              ),
-                          ],
+                      child: NotificationListener<ScrollNotification>(
+                        onNotification: (_) => true,
+                        child: SingleChildScrollView(
+                          controller: _tagScrollCtrl,
+                          physics: const ClampingScrollPhysics(
+                            parent: AlwaysScrollableScrollPhysics(),
+                          ),
+                          padding: const EdgeInsets.only(
+                            right: 12,
+                            top: 2,
+                            bottom: 4,
+                          ),
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final rule in rules)
+                                _FilterTag(
+                                  label: rule,
+                                  onRemove: () => _removeRule(rule),
+                                ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -520,8 +631,62 @@ class _SectionLabel extends StatelessWidget {
   final ColorScheme cs;
 
   @override
-  Widget build(BuildContext context) =>
-      Text(text, style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant));
+  Widget build(BuildContext context) => Text(
+    text,
+    style: TextStyle(
+      fontSize: 13,
+      fontWeight: FontWeight.w500,
+      color: cs.onSurface,
+    ),
+  );
+}
+
+class _MaskFeatherSubRow extends StatelessWidget {
+  const _MaskFeatherSubRow({
+    required this.cs,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final ColorScheme cs;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 12),
+      child: Row(
+        key: const Key('danmaku-smart-mask-feather-row'),
+        children: [
+          Container(
+            key: const Key('danmaku-smart-mask-feather-guide'),
+            width: 2,
+            height: 18,
+            decoration: BoxDecoration(
+              color: cs.outlineVariant.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(1),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '边缘羽化',
+              style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+            ),
+          ),
+          BiliSwitch(
+            key: const Key('danmaku-smart-mask-feather'),
+            width: 35,
+            height: 19,
+            value: value,
+            onChanged: onChanged,
+            semanticLabel: '边缘羽化',
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _ControlRow extends StatelessWidget {
@@ -572,24 +737,19 @@ class _ColorDotState extends State<_ColorDot> {
       onExit: (_) => setState(() => _hover = false),
       child: GestureDetector(
         onTap: widget.onTap,
-        child: AnimatedScale(
-          duration: kMicroMotion,
-          curve: kCurveM3,
-          scale: _hover ? 1.15 : 1,
-          child: Container(
-            width: 18,
-            height: 18,
-            decoration: BoxDecoration(
-              color: widget.color,
-              shape: BoxShape.circle,
-              border: Border.all(
-                color: widget.selected
-                    ? cs.primary
-                    : _hover
-                    ? cs.onSurfaceVariant
-                    : cs.outlineVariant,
-                width: widget.selected ? 2 : 1,
-              ),
+        child: Container(
+          width: 18,
+          height: 18,
+          decoration: BoxDecoration(
+            color: widget.color,
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: widget.selected
+                  ? cs.primary
+                  : _hover
+                  ? cs.onSurfaceVariant
+                  : cs.outlineVariant,
+              width: widget.selected ? 2 : 1,
             ),
           ),
         ),

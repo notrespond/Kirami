@@ -225,7 +225,10 @@ class BiliLiveService {
       }
     }
     return LivePlayInfo(
-      roomId: asInt(roomInfo['room_id'], fallback: roomId),
+      roomId: asInt(
+        data['room_id'],
+        fallback: asInt(roomInfo['room_id'], fallback: roomId),
+      ),
       liveStatus: asInt(data['live_status'], fallback: 1),
       areaId: asInt(roomInfo['area_id']),
       parentAreaId: asInt(roomInfo['parent_area_id']),
@@ -235,23 +238,84 @@ class BiliLiveService {
     );
   }
 
+  /// Low-frequency fallback for title, area, live status, cumulative watched
+  /// count, like count and real-time room viewer count.
+  ///
+  /// `getInfoByRoom` supplies watched/likes/title/area but does not expose a
+  /// real-time viewer count (`room_info.online` there is legacy popularity and
+  /// is ignored). `getRoomBaseInfo.online` matches the web recommendation
+  /// list's live `online` value, so it seeds the initial online viewers.
+  Future<LiveRoomInfoSnapshot> roomInfo(int roomId) async {
+    final data = await _get(
+      ApiConstants.liveRoomInfo,
+      query: {'room_id': roomId, 'web_location': '444.8'},
+    );
+    final base = LiveRoomInfoSnapshot.fromJson(data);
+    try {
+      final baseData = await _get(
+        ApiConstants.liveRoomBaseInfo,
+        query: {
+          'req_biz': 'web_room_componet',
+          'room_ids': roomId,
+        },
+      );
+      final byRoomIds = baseData['by_room_ids'];
+      Map<String, dynamic>? roomMap;
+      if (byRoomIds is Map) {
+        for (final entry in byRoomIds.entries) {
+          if (entry.key.toString() == '$roomId' && entry.value is Map) {
+            roomMap = Map<String, dynamic>.from(entry.value as Map);
+            break;
+          }
+        }
+      }
+      if (roomMap != null) {
+        final online = asInt(roomMap['online']);
+        if (online > 0) {
+          return base.copyWith(
+            onlineCount: online,
+            onlineCountText: formatCount(online),
+          );
+        }
+      }
+    } catch (_) {
+      // Best-effort initial online count; WS ONLINE_RANK_COUNT remains primary.
+    }
+    // If getInfoByRoom already carried an explicit online viewer count, keep it.
+    return base;
+  }
+
+  /// Room-available emote packages: universal inline emoji, official big
+  /// stickers and room/fan-club exclusives.
+  Future<LiveEmoteCatalog> liveEmotes(int roomId) async {
+    final data = await _get(
+      ApiConstants.liveEmoticons,
+      query: {'platform': 'pc', 'room_id': roomId},
+    );
+    return LiveEmoteCatalog.fromApiData(data, roomId);
+  }
+
   Future<LiveDanmakuInfo> danmakuInfo(int roomId) async {
+    await client.initialize();
     final data = await _get(
       ApiConstants.liveDanmakuInfo,
       signed: true,
       query: {'id': roomId, 'type': 0, 'web_location': '444.8'},
     );
     final hosts = <LiveDanmakuHost>[];
+    final seenHosts = <String>{};
     final rawHosts = data['host_list'];
     if (rawHosts is List) {
       for (final item in rawHosts) {
         if (item is Map) {
           final host = item['host']?.toString() ?? '';
           if (host.isEmpty) continue;
+          final wssPort = asInt(item['wss_port'], fallback: 443);
+          if (!seenHosts.add('$host:$wssPort')) continue;
           hosts.add(
             LiveDanmakuHost(
               host: host,
-              wssPort: asInt(item['wss_port'], fallback: 443),
+              wssPort: wssPort,
             ),
           );
         }
@@ -263,32 +327,41 @@ class BiliLiveService {
     );
   }
 
-  /// Sends a live-room chat danmaku through the legacy web endpoint.
+  /// Sends a live-room chat danmaku or standalone sticker through `/msg/send`.
   ///
-  /// The endpoint expects a form body and both `csrf` and `csrf_token`; the
-  /// value is the login `bili_jct` cookie. Live risk-control rejections come
-  /// back as a non-zero `code` with a user-facing `message`.
-  Future<void> sendDanmaku({
+  /// [dmType] is `0` for normal text (including inline text emoji tokens) and
+  /// `1` for a standalone emote, where [message] must be the item's
+  /// `emoticon_unique` rather than its display name. The endpoint expects a
+  /// form body and both `csrf` and `csrf_token` from the login `bili_jct`
+  /// cookie. Live risk-control rejections come back as a non-zero `code` with
+  /// a user-facing `message`.
+  Future<LiveDanmakuSendResult> sendDanmaku({
     required int roomId,
     required String message,
+    int dmType = 0,
   }) async {
     final text = message.trim();
     if (roomId <= 0) throw StateError('直播间尚未就绪');
     if (text.isEmpty) throw StateError('弹幕内容不能为空');
+    if (dmType != 0 && dmType != 1) {
+      throw ArgumentError.value(dmType, 'dmType', 'unsupported live dm type');
+    }
     final csrf = await client.cookies.read('bili_jct');
     if (csrf == null || csrf.isEmpty) {
       throw StateError('请先登录后再发送弹幕');
     }
+    final rnd = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final response = await client.dio.post<Map<String, dynamic>>(
       '${ApiConstants.liveBase}${ApiConstants.liveMsgSend}',
       data: {
         'roomid': roomId,
         'msg': text,
+        'dm_type': dmType,
         'color': 16777215,
         'fontsize': 25,
         'mode': 1,
         'bubble': 0,
-        'rnd': DateTime.now().millisecondsSinceEpoch,
+        'rnd': rnd,
         'csrf': csrf,
         'csrf_token': csrf,
       },
@@ -302,7 +375,7 @@ class BiliLiveService {
       throw const FormatException('直播弹幕接口响应格式错误');
     }
     final code = body['code'] as int;
-    if (code == 0) return;
+    if (code == 0) return LiveDanmakuSendResult(rnd: rnd);
     final detail = body['message']?.toString().trim() ?? '';
     throw BiliApiException(
       code,

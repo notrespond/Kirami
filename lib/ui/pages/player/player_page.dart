@@ -5,6 +5,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../../core/asr/local_asr_subtitle_controller.dart';
 import '../../../core/content/bili_emote_parser.dart';
 import '../../../core/widgets/pili_loader.dart';
 import '../../../core/widgets/pili_player_top_bar.dart';
@@ -19,6 +20,7 @@ import '../../../core/content/content_text.dart';
 import '../../widgets/external_link_popconfirm.dart';
 import '../../../core/content/watch_keys.dart';
 import '../../../core/player/active_player_registry.dart';
+import '../../../core/player/playback_session_controller.dart';
 import '../../../core/player/player_hold_boost_controller.dart';
 import '../../../core/player/player_session.dart';
 import '../../../core/player/player_volume_persistence.dart';
@@ -27,14 +29,18 @@ import '../../../providers/player_volume_provider.dart';
 import '../../../core/player/quality_policy.dart';
 import '../../../core/player/shader_service.dart';
 import '../../../core/player/video_link.dart';
+import '../../../core/router/app_route_observer.dart';
 import '../../../core/widgets/pili_context_menu.dart';
 import '../../../core/widgets/pili_text_context_menu.dart';
 import '../../../core/widgets/pili_popover_menu.dart';
 import '../../../core/widgets/pili_stats_overlay.dart';
 import '../../../core/window/desktop_window.dart';
 import '../../../core/window/player_fullscreen_controller.dart';
+import '../../../models/app_settings.dart';
 import '../../../models/danmaku_comment.dart';
+import '../../../models/danmaku_style.dart';
 import '../../../models/player_route_preview.dart';
+import '../../../models/shortcut_bindings.dart';
 import '../../../models/video_detail.dart';
 import '../../../providers/account_provider.dart';
 import '../../../providers/app_providers.dart';
@@ -43,18 +49,20 @@ import '../../../providers/content_providers.dart';
 import '../../../providers/cover_theme_provider.dart';
 import '../../../providers/download_provider.dart';
 import '../../../providers/history_provider.dart';
-import '../../../providers/mini_pip_provider.dart';
+import '../../../providers/local_asr_provider.dart';
 import '../../../providers/player_providers.dart';
-import '../../../providers/preview_playback_provider.dart';
+import '../../../providers/recent_video_provider.dart';
 import '../../../providers/watch_later_provider.dart';
 import '../../../providers/watched_episodes_provider.dart';
 import '../../../utils/first_frame_profiler.dart';
 import '../../../utils/keyboard_focus.dart';
 import '../../../widgets/resize_throttle_boundary.dart';
+import '../../widgets/bili_subtitle_overlay.dart';
 import '../../widgets/bili_network_image.dart';
 import '../../widgets/comment_cloud_link_cards.dart';
 import '../../widgets/content_state.dart';
 import '../../widgets/danmaku_hover_card.dart';
+import '../../widgets/danmaku_mask_clipper.dart';
 import '../../widgets/download_manager_modal.dart';
 import '../../widgets/kirami_chrome_fade.dart';
 import '../../widgets/bili_motion.dart' show kDockHide, kDockWake, kCurveM3;
@@ -93,8 +101,9 @@ class PlayerPage extends ConsumerStatefulWidget {
   ConsumerState<PlayerPage> createState() => _PlayerPageState();
 }
 
-class _PlayerPageState extends ConsumerState<PlayerPage> {
+class _PlayerPageState extends ConsumerState<PlayerPage> with RouteAware {
   final _contentKey = GlobalKey<_PlayerContentState>();
+  PageRoute<dynamic>? _observedRoute;
   PlayerSession? _session;
   String? _sessionBvid;
   int? _sessionCid;
@@ -104,14 +113,22 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
   late final PlayerFullscreenController _fullscreenController;
   late final CoverThemeController _coverTheme;
   late final HistoryController _history;
+  late final RecentVideoController _recentVideos;
+  late final PlaybackSessionController _playback;
   late final String _coverOwner;
   late final AppSettingsController _settingsController;
+  late final LocalAsrController _localAsr;
   DateTime _lastHistoryWrite = DateTime.fromMillisecondsSinceEpoch(0);
+  String? _recordedRecentBvid;
+  int? _recordedRecentCid;
+  String? _recordedRecentTitle;
   bool _completionHandled = false;
   bool _lastSessionPlaying = false;
   bool _lastSessionCompleted = false;
   int? _lastSessionCid;
   bool _resumeToastShownForSession = false;
+  bool _enteringPip = false;
+  final Object _pipToken = Object();
   Timer? _historyTimer;
   Timer? _coverTimer;
   Timer? _danmakuSaveTimer;
@@ -134,6 +151,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
     _coverOwner = 'player-${identityHashCode(this)}';
     _coverTheme = ref.read(coverThemeProvider.notifier);
     _history = ref.read(historyProvider.notifier);
+    _recentVideos = ref.read(recentVideoProvider.notifier);
+    _playback = ref.read(playbackSessionProvider);
     _immersive = ref.read(immersivePlayerProvider.notifier);
     _window = ref.read(desktopWindowProvider);
     _fullscreenController = PlayerFullscreenController(
@@ -148,6 +167,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
           : const Color(0xFF0B0B0E),
     )..attach();
     _settingsController = ref.read(appSettingsProvider.notifier);
+    _localAsr = ref.read(localAsrControllerProvider);
+    unawaited(_localAsr.manager.refreshLocalState());
     _historyTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       if (mounted) _recordHistory();
     });
@@ -164,7 +185,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final animation = ModalRoute.of(context)?.animation;
+    final route = ModalRoute.of(context);
+    if (route is PageRoute<dynamic> && !identical(route, _observedRoute)) {
+      if (_observedRoute != null) appRouteObserver.unsubscribe(this);
+      _observedRoute = route;
+      appRouteObserver.subscribe(this, route);
+    }
+    final animation = route?.animation;
     if (animation == null) {
       if (!_probeRouteEndMarked) {
         _probeRouteEndMarked = true;
@@ -191,6 +218,24 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
   }
 
   @override
+  void didPushNext() {
+    // Entering PiP navigates away while keeping the stream alive; it must not
+    // be treated as a page covering and pausing the player.
+    if (_enteringPip) return;
+    // Another page (e.g. search opened from a comment keyword) covers the
+    // player: pause playback immediately instead of leaving audio running.
+    _session?.suspendForCover();
+  }
+
+  @override
+  void didPopNext() {
+    // Back on the player. If the shared engine was taken by another video
+    // opened from search, resumeAfterCover reacquires it and reopens the
+    // stream at the saved position so playback works again.
+    unawaited(_session?.resumeAfterCover());
+  }
+
+  @override
   void didUpdateWidget(covariant PlayerPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.bvid != widget.bvid || oldWidget.cid != widget.cid) {
@@ -201,24 +246,265 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
   void _resetSession() {
     unawaited(_volumePersistence.flush());
     _recordHistory(force: true);
+    final recentSnapshot = _captureRecentVideoSnapshot(_session);
+    final recentVideos = _recentVideos;
+    if (recentSnapshot != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        recentVideos.updateSnapshot(
+          bvid: recentSnapshot.bvid,
+          aid: recentSnapshot.aid,
+          cid: recentSnapshot.cid,
+          title: recentSnapshot.title,
+          ownerName: recentSnapshot.ownerName,
+          ownerAvatar: recentSnapshot.ownerAvatar,
+          ownerMid: recentSnapshot.ownerMid,
+          position: recentSnapshot.position,
+          duration: recentSnapshot.duration,
+          completed: recentSnapshot.completed,
+        );
+      });
+    }
     _relatedPrefetchSub?.close();
     _relatedPrefetchSub = null;
     final session = _session;
     if (session != null) {
       session.removeListener(_onSessionChanged);
+      session.onLocalCaptionReset = null;
+      unawaited(_localAsr.disable(owner: session));
       if (identical(ActivePlayerRegistry.session, session)) {
         ActivePlayerRegistry.session = null;
       }
+      ref.read(playbackSessionProvider).detachVideoSession(session);
       session.dispose();
     }
     _session = null;
     _sessionBvid = null;
     _sessionCid = null;
+    _recordedRecentBvid = null;
+    _recordedRecentCid = null;
+    _recordedRecentTitle = null;
     _completionHandled = false;
     _lastSessionPlaying = false;
     _lastSessionCompleted = false;
     _lastSessionCid = null;
     _resumeToastShownForSession = false;
+  }
+
+  void _applySettingsToSession(PlayerSession session, AppSettings settings) {
+    session
+      ..filter = settings.filter
+      ..mergeDuplicateDanmaku = settings.danmakuMergeDuplicates
+      ..danmakuOption = session.danmakuOption.copyWith(
+        opacity: settings.danmakuOpacity,
+        area: settings.danmakuArea,
+        safeArea: settings.danmakuSafeArea,
+        fontSize: settings.danmakuFontSize,
+        strokeWidth: danmakuStrokeWidthForFontSize(settings.danmakuFontSize),
+        shadowBlurRadius: settings.danmakuPerformanceMode
+            ? 0
+            : PlayerSession.defaultDanmakuShadowBlurRadius,
+      )
+      ..sendMode = settings.danmakuSendMode
+      ..sendColor = Color(0xFF000000 | settings.danmakuSendColor);
+    session.subtitles.applyPreferences(
+      fontSize: settings.biliSubtitleFontSize,
+      bgOpacity: settings.biliSubtitleBgOpacity,
+      preferredLang: settings.biliSubtitlePreferredLang,
+    );
+    if (session.danmakuSmartMask != settings.danmakuSmartMask) {
+      session.setDanmakuSmartMask(
+        settings.danmakuSmartMask,
+        notifyCallback: false,
+      );
+    }
+    if (session.danmakuSmartMaskFeather != settings.danmakuSmartMaskFeather) {
+      session.setDanmakuSmartMaskFeather(
+        settings.danmakuSmartMaskFeather,
+        notifyCallback: false,
+      );
+    }
+  }
+
+  void _bindSessionCallbacks(PlayerSession session) {
+    session.subtitles.onPreferencesChanged =
+        ({double? fontSize, double? bgOpacity, String? preferredLang}) {
+          unawaited(
+            _settingsController.setBiliSubtitlePreferences(
+              fontSize: fontSize,
+              bgOpacity: bgOpacity,
+              preferredLang: preferredLang,
+            ),
+          );
+        };
+    session.onDanmakuOptionChanged = _scheduleDanmakuSave;
+    session.onDanmakuMergeDuplicatesChanged = (value) {
+      unawaited(_settingsController.setDanmakuMergeDuplicates(value));
+    };
+    session.onDanmakuPerformanceModeChanged = (value) {
+      unawaited(_settingsController.setDanmakuPerformanceMode(value));
+    };
+    session.onDanmakuSmartMaskChanged = (value) {
+      unawaited(_settingsController.setDanmakuSmartMask(value));
+    };
+    session.onDanmakuSmartMaskFeatherChanged = (value) {
+      unawaited(_settingsController.setDanmakuSmartMaskFeather(value));
+    };
+    session.onAudioNormalizationChanged = (value) {
+      unawaited(_settingsController.setAudioNormalizationEnabled(value));
+    };
+    session.onAudioNormalizationTargetChanged = (target) {
+      unawaited(_settingsController.setAudioNormalizationTarget(target));
+    };
+    session.onHardwareDecodingChanged = (value) {
+      unawaited(_settingsController.setHardwareDecoding(value));
+    };
+    session.onDanmakuSendChanged = (mode, color) {
+      unawaited(_settingsController.setDanmakuSendMode(mode));
+      unawaited(_settingsController.setDanmakuSendColor(color));
+    };
+    session.onShaderProfileChanged = (profile) {
+      unawaited(
+        ref.read(appSettingsProvider.notifier).setShaderProfile(profile),
+      );
+    };
+    session.onShaderTierChanged = (tier) {
+      unawaited(ref.read(appSettingsProvider.notifier).setShaderTier(tier));
+    };
+    session.onForceUpscaleChanged = (value) {
+      unawaited(ref.read(appSettingsProvider.notifier).setForceUpscale(value));
+    };
+    session.onVolumeUserChanged = (volume, muted, immediate) {
+      _volumePersistence.schedule(
+        volume: volume,
+        muted: muted,
+        immediate: immediate,
+      );
+    };
+    session.onQualityChanged = (qn) {
+      unawaited(_settingsController.setLastVideoQualityQn(qn));
+    };
+    session.onFilterChanged = (filter) {
+      unawaited(
+        ref.read(appSettingsProvider.notifier).setDanmakuFilter(filter),
+      );
+    };
+    session.onResolveResumePosition = _resolveAutoResumePosition;
+    session.onLocalCaptionReset = (reason) {
+      _localAsr.resetForMediaChange(owner: session, reason: reason);
+    };
+  }
+
+  void _syncLocalAsr(PlayerSession session) {
+    _localAsr.setMediaTitle(session.video?.title);
+    _localAsr.syncSession(
+      owner: session,
+      playing: session.playing,
+      muted: session.muted,
+      volume: session.volume,
+      pipActive: session.pipActive || _enteringPip,
+    );
+  }
+
+  void _adoptExistingSession(
+    PlayerSession session,
+    String parsed,
+    AppSettings settings,
+  ) {
+    _session = session;
+    _sessionBvid = parsed;
+    _sessionCid = widget.cid;
+    _activeVolumeKey = PlayerVolumeKeys.video(parsed);
+    _completionHandled = false;
+    _lastSessionPlaying = session.playing;
+    _lastSessionCompleted = session.completed;
+    _lastSessionCid = session.currentCid;
+    _resumeToastShownForSession = true;
+    _recordedRecentBvid = null;
+    _recordedRecentCid = null;
+    _recordedRecentTitle = null;
+    // Flip the session out of PiP synchronously so the rebuilt stage attaches
+    // danmaku/mask immediately; shader re-apply continues asynchronously.
+    unawaited(session.exitPipMode());
+    _applySettingsToSession(session, settings);
+    _bindSessionCallbacks(session);
+    session.addListener(_onSessionChanged);
+    ActivePlayerRegistry.session = session;
+    ActivePlayerRegistry.lastBvid = parsed;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !identical(_session, session)) return;
+      _playback.restoreVideoToPage(session);
+      _playback.registerPagePipStarter(_pipToken, _startPip);
+    });
+  }
+
+  ({
+    String bvid,
+    int aid,
+    int? cid,
+    String title,
+    String ownerName,
+    String ownerAvatar,
+    int ownerMid,
+    Duration? position,
+    Duration duration,
+    bool? completed,
+  })?
+  _captureRecentVideoSnapshot(PlayerSession? session) {
+    final video = session?.video;
+    if (session == null || video == null) return null;
+    final cid = session.currentCid ?? video.cid;
+    final ready = session.ready;
+    return (
+      bvid: video.bvid,
+      aid: video.aid,
+      cid: cid > 0 ? cid : null,
+      title: video.title,
+      ownerName: video.ownerName,
+      ownerAvatar: video.ownerFace,
+      ownerMid: video.ownerMid,
+      position: ready ? session.position : null,
+      duration: session.duration > Duration.zero
+          ? session.duration
+          : video.duration,
+      completed: ready ? session.completed : null,
+    );
+  }
+
+  void _syncRecentVideoMetadata(PlayerSession session) {
+    final video = session.video;
+    if (video == null) return;
+    final cid = session.currentCid ?? video.cid;
+    if (video.bvid == _recordedRecentBvid &&
+        cid == _recordedRecentCid &&
+        video.title == _recordedRecentTitle) {
+      return;
+    }
+    _recordedRecentBvid = video.bvid;
+    _recordedRecentCid = cid;
+    _recordedRecentTitle = video.title;
+    final recentVideos = _recentVideos;
+    final bvid = video.bvid;
+    final aid = video.aid;
+    final validCid = cid > 0 ? cid : null;
+    final title = video.title;
+    final ownerName = video.ownerName;
+    final ownerAvatar = video.ownerFace;
+    final ownerMid = video.ownerMid;
+    final duration = session.duration > Duration.zero
+        ? session.duration
+        : video.duration;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      recentVideos.updateSnapshot(
+        bvid: bvid,
+        aid: aid,
+        cid: validCid,
+        title: title,
+        ownerName: ownerName,
+        ownerAvatar: ownerAvatar,
+        ownerMid: ownerMid,
+        duration: duration,
+      );
+    });
   }
 
   ({
@@ -256,6 +542,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
 
   @override
   void dispose() {
+    appRouteObserver.unsubscribe(this);
+    _observedRoute = null;
     _fullscreenController.dispose();
     _probeRouteAnimation?.removeStatusListener(_onProbeRouteStatus);
     _probeRouteAnimation = null;
@@ -272,22 +560,55 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
     final coverTheme = _coverTheme;
     final settingsController = _settingsController;
     final history = _history;
+    final recentVideos = _recentVideos;
     final wasExiting = _isExiting;
     final session = _session;
-    final historySnapshot = !wasExiting
+    final keptForPip = _playback.isPipSession(session);
+    final historySnapshot = !wasExiting && !keptForPip
         ? _captureHistorySnapshot(session)
         : null;
-    if (session != null) session.removeListener(_onSessionChanged);
+    final recentSnapshot = !wasExiting && !keptForPip
+        ? _captureRecentVideoSnapshot(session)
+        : null;
+    if (session != null) {
+      session.removeListener(_onSessionChanged);
+      session.onLocalCaptionReset = null;
+      unawaited(_localAsr.disable(owner: session));
+    }
+    if (keptForPip) {
+      // The detail page UI (comments, recommendations, cover, emote panels)
+      // disposes normally; only the lightweight playback session lives on in
+      // PlaybackSessionController for the mini window.
+      _playback.clearPagePipStarter(_pipToken);
+      _session = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (pending != null) {
+          unawaited(
+            settingsController.setDanmakuPreferences(
+              opacity: pending.opacity,
+              area: pending.area,
+              safeArea: pending.safeArea,
+              fontSize: pending.fontSize,
+            ),
+          );
+        }
+        if (wasFullscreen) immersive.setValue(false);
+        coverTheme.clear(_coverOwner);
+      });
+      super.dispose();
+      return;
+    }
     if (identical(ActivePlayerRegistry.session, session)) {
       ActivePlayerRegistry.session = null;
     }
     session?.dispose();
     _session = null;
-    if (!wasExiting) {
-      // Unexpected teardown (no `_exitPlayer`): Riverpod forbids notifier
-      // writes during dispose, so finish the cleanup after this frame without
-      // retaining the disposed session.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
+    // Riverpod forbids notifier writes during dispose: clear the controller
+    // entry after this frame without retaining the disposed session.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _playback.clearPagePipStarter(_pipToken);
+      if (session != null) _playback.detachVideoSession(session);
+      if (!wasExiting) {
         if (pending != null) {
           unawaited(
             settingsController.setDanmakuPreferences(
@@ -319,10 +640,26 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
                 .catchError((Object _) {}),
           );
         }
+        if (recentSnapshot != null) {
+          recentVideos.updateSnapshot(
+            bvid: recentSnapshot.bvid,
+            aid: recentSnapshot.aid,
+            cid: recentSnapshot.cid,
+            title: recentSnapshot.title,
+            ownerName: recentSnapshot.ownerName,
+            ownerAvatar: recentSnapshot.ownerAvatar,
+            ownerMid: recentSnapshot.ownerMid,
+            position: recentSnapshot.position,
+            duration: recentSnapshot.duration,
+            completed: recentSnapshot.completed,
+          );
+        }
         if (wasFullscreen) immersive.setValue(false);
         coverTheme.clear(_coverOwner);
-      });
-    }
+      } else {
+        coverTheme.clear(_coverOwner);
+      }
+    });
     super.dispose();
   }
 
@@ -451,6 +788,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
   }
 
   void _onSessionChanged() {
+    final changedSession = _session;
+    if (changedSession != null) _syncLocalAsr(changedSession);
     if (_isExiting) return;
     final session = _session;
     if (session == null) return;
@@ -466,6 +805,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
     _recordHistory(
       force: pausedTransition || completedTransition || cidTransition,
     );
+    _syncRecentVideoMetadata(session);
     final resumed = session.resumedFromPosition;
     if (session.ready &&
         resumed != null &&
@@ -536,6 +876,40 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
 
   bool _isExiting = false;
 
+  Future<void> _startPip() async {
+    if (_enteringPip || _isExiting) return;
+    final session = _session;
+    if (session == null || session.isClosed) return;
+    _enteringPip = true;
+    _localAsr.onPipEntered(owner: session);
+    try {
+      _contentKey.currentState?.cancelHoldBoost();
+      if (_fullscreen) {
+        await _fullscreenController.exit();
+        if (!mounted) return;
+      }
+      unawaited(_volumePersistence.flush());
+      _flushPendingDanmaku();
+      _recordHistory(force: true);
+      _coverTheme.clear(_coverOwner);
+      await _playback.enterVideoPip(
+        title: session.video?.title ?? widget.preview?.title ?? '',
+        coverUrl: session.video?.pic ?? '',
+      );
+      if (!mounted) return;
+      if (!_playback.isPipSession(session)) {
+        _enteringPip = false;
+        return;
+      }
+      context.go('/');
+    } catch (_) {
+      _enteringPip = false;
+      if (mounted) {
+        PiliToast.show(context, '无法开启小窗', icon: Icons.error_outline_rounded);
+      }
+    }
+  }
+
   void _flushPendingDanmaku() {
     final pending = _pendingDanmakuOption;
     if (pending == null) return;
@@ -561,6 +935,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
     _contentKey.currentState?.cancelHoldBoost();
     _isExiting = true;
     final session = _session;
+    unawaited(_localAsr.disable(owner: session));
     // Flush a volume change that may still be inside the 200 ms debounce
     // window, then start the fade/pause before any transition work.
     unawaited(_volumePersistence.flush());
@@ -576,6 +951,21 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
     }
     if (!mounted) return;
     _recordHistory(force: true);
+    final recentSnapshot = _captureRecentVideoSnapshot(session);
+    if (recentSnapshot != null) {
+      _recentVideos.updateSnapshot(
+        bvid: recentSnapshot.bvid,
+        aid: recentSnapshot.aid,
+        cid: recentSnapshot.cid,
+        title: recentSnapshot.title,
+        ownerName: recentSnapshot.ownerName,
+        ownerAvatar: recentSnapshot.ownerAvatar,
+        ownerMid: recentSnapshot.ownerMid,
+        position: recentSnapshot.position,
+        duration: recentSnapshot.duration,
+        completed: recentSnapshot.completed,
+      );
+    }
     popPlayerRoute(context);
   }
 
@@ -660,12 +1050,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
         ),
       );
     }
-    if (_sessionBvid != parsed || _sessionCid != widget.cid) _resetSession();
     ref.watch(historyCloudSyncProvider);
     final immersive = ref.watch(immersivePlayerProvider);
     final monitor = ref.watch(monitorModeProvider);
     final settings = ref.watch(appSettingsProvider);
     _fullscreen = immersive;
+    final existingSession = _playback.videoSessionFor(parsed, widget.cid);
+    if (existingSession != null) {
+      if (!identical(_session, existingSession)) {
+        _adoptExistingSession(existingSession, parsed, settings);
+      }
+    } else if (_sessionBvid != parsed || _sessionCid != widget.cid) {
+      _resetSession();
+    }
     ref.listen(appSettingsProvider, (previous, next) {
       final session = _session;
       if (session == null || identical(previous, next)) return;
@@ -684,6 +1081,40 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
       if (previous?.danmakuPerformanceMode != next.danmakuPerformanceMode &&
           session.danmakuPerformanceMode != next.danmakuPerformanceMode) {
         session.setDanmakuPerformanceMode(next.danmakuPerformanceMode);
+      }
+      if (previous?.danmakuSmartMask != next.danmakuSmartMask &&
+          session.danmakuSmartMask != next.danmakuSmartMask) {
+        session.setDanmakuSmartMask(
+          next.danmakuSmartMask,
+          notifyCallback: false,
+        );
+      }
+      if (previous?.danmakuSmartMaskFeather != next.danmakuSmartMaskFeather &&
+          session.danmakuSmartMaskFeather != next.danmakuSmartMaskFeather) {
+        session.setDanmakuSmartMaskFeather(
+          next.danmakuSmartMaskFeather,
+          notifyCallback: false,
+        );
+      }
+      if (previous?.audioNormalizationEnabled !=
+              next.audioNormalizationEnabled ||
+          previous?.audioNormalizationTarget != next.audioNormalizationTarget) {
+        unawaited(
+          session.updateAudioNormalization(
+            enabled: next.audioNormalizationEnabled,
+            target: next.audioNormalizationTarget,
+          ),
+        );
+      }
+      if (previous?.biliSubtitleFontSize != next.biliSubtitleFontSize ||
+          previous?.biliSubtitleBgOpacity != next.biliSubtitleBgOpacity ||
+          previous?.biliSubtitlePreferredLang !=
+              next.biliSubtitlePreferredLang) {
+        session.subtitles.applyPreferences(
+          fontSize: next.biliSubtitleFontSize,
+          bgOpacity: next.biliSubtitleBgOpacity,
+          preferredLang: next.biliSubtitlePreferredLang,
+        );
       }
       final pipelineChanged =
           previous?.shaderProfile != next.shaderProfile ||
@@ -720,11 +1151,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
           final rememberedQuality = settings.lastVideoQualityQn;
           final volumeKey = PlayerVolumeKeys.video(parsed);
           _activeVolumeKey = volumeKey;
-          final volumeEntry = ref.read(playerVolumesProvider.notifier).resolve(
-            volumeKey,
-            fallbackVolume: settings.playerVolume,
-            fallbackMuted: settings.playerMuted,
-          );
+          final volumeEntry = ref
+              .read(playerVolumesProvider.notifier)
+              .resolve(
+                volumeKey,
+                fallbackVolume: settings.playerVolume,
+                fallbackMuted: settings.playerMuted,
+              );
           final session = PlayerSession(service: value);
           // Enhancement is session-local by design: every entry starts off,
           // and a manual pick in this session stays until the page closes.
@@ -737,8 +1170,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
             ..outputDriver = settings.outputDriver
             ..hardwareDecoding = settings.hardwareDecoding
             ..volume = volumeEntry.muted ? 0 : volumeEntry.volume
-            ..lastNonZeroVolume = volumeEntry.volume > 0 ? volumeEntry.volume : 80
+            ..lastNonZeroVolume = volumeEntry.volume > 0
+                ? volumeEntry.volume
+                : 80
             ..muted = volumeEntry.muted
+            ..audioNormalizationEnabled = settings.audioNormalizationEnabled
+            ..audioNormalizationTarget = settings.audioNormalizationTarget;
+          session.subtitles.applyPreferences(
+            fontSize: settings.biliSubtitleFontSize,
+            bgOpacity: settings.biliSubtitleBgOpacity,
+            preferredLang: settings.biliSubtitlePreferredLang,
+          );
+          session
             ..preferredQn = rememberedQuality ?? tierQn
             ..fallbackQn = tierQn
             ..rememberedQualityQn = rememberedQuality
@@ -749,53 +1192,24 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
               area: settings.danmakuArea,
               safeArea: settings.danmakuSafeArea,
               fontSize: settings.danmakuFontSize,
+              strokeWidth: danmakuStrokeWidthForFontSize(
+                settings.danmakuFontSize,
+              ),
               shadowBlurRadius: settings.danmakuPerformanceMode
                   ? 0
                   : PlayerSession.defaultDanmakuShadowBlurRadius,
             )
             ..sendMode = settings.danmakuSendMode
             ..sendColor = Color(0xFF000000 | settings.danmakuSendColor);
-          session.onDanmakuOptionChanged = _scheduleDanmakuSave;
-          session.onDanmakuMergeDuplicatesChanged = (value) {
-            unawaited(_settingsController.setDanmakuMergeDuplicates(value));
-          };
-          session.onDanmakuPerformanceModeChanged = (value) {
-            unawaited(_settingsController.setDanmakuPerformanceMode(value));
-          };
-          session.onDanmakuSendChanged = (mode, color) {
-            unawaited(_settingsController.setDanmakuSendMode(mode));
-            unawaited(_settingsController.setDanmakuSendColor(color));
-          };
-          session.onShaderProfileChanged = (profile) {
-            unawaited(
-              ref.read(appSettingsProvider.notifier).setShaderProfile(profile),
-            );
-          };
-          session.onShaderTierChanged = (tier) {
-            unawaited(
-              ref.read(appSettingsProvider.notifier).setShaderTier(tier),
-            );
-          };
-          session.onForceUpscaleChanged = (value) {
-            unawaited(
-              ref.read(appSettingsProvider.notifier).setForceUpscale(value),
-            );
-          };
-          session.onVolumeUserChanged = (volume, muted, immediate) {
-            _volumePersistence.schedule(
-              volume: volume,
-              muted: muted,
-              immediate: immediate,
-            );
-          };
-          session.onQualityChanged = (qn) {
-            unawaited(_settingsController.setLastVideoQualityQn(qn));
-          };
-          session.onFilterChanged = (filter) {
-            unawaited(
-              ref.read(appSettingsProvider.notifier).setDanmakuFilter(filter),
-            );
-          };
+          session.setDanmakuSmartMask(
+            settings.danmakuSmartMask,
+            notifyCallback: false,
+          );
+          session.setDanmakuSmartMaskFeather(
+            settings.danmakuSmartMaskFeather,
+            notifyCallback: false,
+          );
+          _bindSessionCallbacks(session);
           _session = session;
           _completionHandled = false;
           _lastSessionPlaying = false;
@@ -803,11 +1217,60 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
           _lastSessionCid = null;
           _resumeToastShownForSession = false;
           session.initialPosition = widget.initialPosition;
-          session.onResolveResumePosition = _resolveAutoResumePosition;
           session.addListener(_onSessionChanged);
           ActivePlayerRegistry.session = session;
           ActivePlayerRegistry.lastBvid = parsed;
-          session.load(parsed, cid: widget.cid);
+          final openPreview = widget.preview;
+          final openCid = widget.cid;
+          final openInitialPosition = widget.initialPosition;
+          final recentVideos = _recentVideos;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || !identical(_session, session) || session.isClosed) {
+              return;
+            }
+            // Serialize prior-session teardown before this video may acquire
+            // the shared engine; session.load() starts metadata fetches while
+            // PlayerSession._ensurePlayer awaits the transition gate.
+            final transition = _playback.prepareForNewVideo(parsed, openCid);
+            final epoch = _playback.transitionEpoch;
+            session.bindPlaybackTransition(
+              gate: transition,
+              isCurrent: () => _playback.isTransitionCurrent(epoch),
+            );
+            unawaited(session.load(parsed, cid: openCid));
+            unawaited(
+              transition.then((ready) {
+                if (!ready ||
+                    !mounted ||
+                    !identical(_session, session) ||
+                    session.isClosed ||
+                    !_playback.isTransitionCurrent(epoch)) {
+                  return;
+                }
+                _playback.registerVideoSession(
+                  session,
+                  bvid: parsed,
+                  cid: openCid,
+                  title: openPreview?.title ?? '',
+                );
+                _playback.registerPagePipStarter(_pipToken, _startPip);
+              }),
+            );
+          });
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            recentVideos.recordOpen(
+              bvid: parsed,
+              aid: openPreview?.aid ?? 0,
+              cid: openCid,
+              title: openPreview?.title ?? '',
+              ownerName: openPreview?.upName ?? '',
+              ownerAvatar: openPreview?.upAvatar ?? '',
+              ownerMid: openPreview?.upMid ?? 0,
+              initialPosition: openInitialPosition > Duration.zero
+                  ? openInitialPosition
+                  : null,
+            );
+          });
         }
         final video = _session!.video;
         if (_session!.ready && video != null) _prefetchRelated(video.bvid);
@@ -832,8 +1295,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
                   preview: widget.preview,
                   immersive: immersive,
                   monitor: monitor,
+                  localAsr: _localAsr,
+                  localAsrThreads: settings.offlineAsrThreads,
                   onToggleFullscreen: _toggleFullscreen,
                   onExit: _handleBackRequest,
+                  onStartPip: () => unawaited(_startPip()),
                 ),
               ),
             ),
@@ -877,16 +1343,22 @@ class _PlayerContent extends StatefulWidget {
     required this.preview,
     required this.immersive,
     required this.monitor,
+    required this.localAsr,
+    required this.localAsrThreads,
     required this.onToggleFullscreen,
     required this.onExit,
+    required this.onStartPip,
   });
 
   final PlayerSession session;
   final PlayerRoutePreview? preview;
   final bool immersive;
   final bool monitor;
+  final LocalAsrController localAsr;
+  final int localAsrThreads;
   final VoidCallback onToggleFullscreen;
   final VoidCallback onExit;
+  final VoidCallback onStartPip;
 
   @override
   State<_PlayerContent> createState() => _PlayerContentState();
@@ -976,9 +1448,12 @@ class _PlayerContentState extends State<_PlayerContent> {
     final stage = _VideoStage(
       key: _stageKey,
       session: session,
+      localAsr: widget.localAsr,
+      localAsrThreads: widget.localAsrThreads,
       isFullscreen: widget.immersive,
       onToggleFullscreen: widget.onToggleFullscreen,
       onExit: widget.onExit,
+      onStartPip: widget.onStartPip,
       borderRadius: widget.immersive || widget.monitor ? 0 : 16,
     );
     if (widget.immersive || widget.monitor) {
@@ -1108,16 +1583,22 @@ class _VideoStage extends ConsumerStatefulWidget {
   const _VideoStage({
     super.key,
     required this.session,
+    required this.localAsr,
+    required this.localAsrThreads,
     required this.isFullscreen,
     required this.onToggleFullscreen,
     required this.onExit,
+    required this.onStartPip,
     this.borderRadius = 16,
   });
 
   final PlayerSession session;
+  final LocalAsrController localAsr;
+  final int localAsrThreads;
   final bool isFullscreen;
   final VoidCallback onToggleFullscreen;
   final VoidCallback onExit;
+  final VoidCallback onStartPip;
   final double borderRadius;
 
   @override
@@ -1149,6 +1630,13 @@ class _VideoStageState extends ConsumerState<_VideoStage>
       applyRate: (rate) => unawaited(widget.session.setRate(rate)),
       onShortSeek: () => _seekBy(5),
       canBoost: _canHoldBoost,
+      keyMatcher: (key) => ref
+          .read(appSettingsProvider)
+          .shortcuts
+          .isHoldBoostKey(
+            key,
+            allowNumpad6Fallback: !widget.session.isInteractiveAtDecision,
+          ),
     );
     _lastBoostWatchCid = widget.session.currentCid;
     _lastSessionCompleted = widget.session.completed;
@@ -1490,9 +1978,8 @@ class _VideoStageState extends ConsumerState<_VideoStage>
     );
   }
 
-  KeyEventResult _handleEarlyKey(KeyEvent event) => _handleGlobalKey(event)
-      ? KeyEventResult.handled
-      : KeyEventResult.ignored;
+  KeyEventResult _handleEarlyKey(KeyEvent event) =>
+      _handleGlobalKey(event) ? KeyEventResult.handled : KeyEventResult.ignored;
 
   bool _handleHardwareKey(KeyEvent event) {
     if (FocusManager.instance.primaryFocus != null) return false;
@@ -1533,54 +2020,108 @@ class _VideoStageState extends ConsumerState<_VideoStage>
       return false;
     }
 
-    if (HardwareKeyboard.instance.isControlPressed &&
-        HardwareKeyboard.instance.isShiftPressed &&
-        key == LogicalKeyboardKey.keyD) {
-      if (down) _toggleStats();
-      return true;
+    if (ref.read(shortcutRecordingActiveProvider)) {
+      cancelBoostIfActive();
+      return false;
     }
-    // Volume: long-press repeats while every phase is consumed so the comment
-    // list never scrolls or traps focus.
-    if (key == LogicalKeyboardKey.arrowUp) {
-      if (down || repeat) _adjustVolume(5);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.arrowDown) {
-      if (down || repeat) _adjustVolume(-5);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.arrowLeft) {
-      if (HardwareKeyboard.instance.isShiftPressed) {
-        if (down) _stepPage(-1);
-      } else if (down || repeat) {
-        _seekBy(-5);
-      }
-      return true;
-    }
+
+    final shortcuts = ref.read(appSettingsProvider).shortcuts;
     final hardware = HardwareKeyboard.instance;
     final hasOtherModifiers =
         hardware.isControlPressed ||
         hardware.isAltPressed ||
         hardware.isMetaPressed;
-    final hasAnyModifier = hasOtherModifiers || hardware.isShiftPressed;
 
-    if (key == LogicalKeyboardKey.arrowRight && hardware.isShiftPressed) {
-      if (hasOtherModifiers) return false;
+    // Esc leaves fullscreen first, then exits through the page's single exit
+    // path (which keeps the frozen-frame, zero-black transition).
+    if (key == LogicalKeyboardKey.escape) {
+      if (down) widget.onExit();
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.toggleStats, event, hardware)) {
+      if (down) _toggleStats();
+      return true;
+    }
+    // Primary custom bindings run before hardcoded secondary fallbacks so user
+    // rebinds always take precedence.
+    if (shortcuts.matches(ShortcutAction.volumeUp, event, hardware)) {
+      if (down || repeat) _adjustVolume(5);
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.volumeDown, event, hardware)) {
+      if (down || repeat) _adjustVolume(-5);
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.seekBackward, event, hardware)) {
+      if (down || repeat) _seekBy(-5);
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.previousItem, event, hardware)) {
+      if (down) _stepPage(-1);
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.nextItem, event, hardware)) {
       cancelBoostIfActive();
       if (down) _stepPage(1);
       return true;
     }
-    final isHoldBoostTarget =
-        PlayerHoldBoostController.isTargetKey(key) &&
-        !(widget.session.isInteractiveAtDecision &&
-            key == LogicalKeyboardKey.numpad6);
+    final isHoldBoostTarget = shortcuts.isHoldBoostKey(
+      key,
+      allowNumpad6Fallback:
+          !widget.session.isInteractiveAtDecision &&
+          !(key == LogicalKeyboardKey.numpad6 &&
+              shortcuts.isKeyBound(key, hardware)),
+    );
     if (isHoldBoostTarget) {
+      final modifiersOk = shortcuts.holdBoostModifiersMatch(key, hardware);
       return _holdBoost.handleKeyEvent(
         event,
         inputFocused: false,
         blocked: false,
-        hasModifiers: hasAnyModifier && !_holdBoost.isRightKeyDown,
+        hasModifiers: !modifiersOk && !_holdBoost.isRightKeyDown,
       );
+    }
+    if (shortcuts.matches(ShortcutAction.togglePlay, event, hardware)) {
+      if (down) _togglePlayback();
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.toggleMute, event, hardware)) {
+      if (down) _toggleMute();
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.toggleFullscreen, event, hardware)) {
+      if (down) widget.onToggleFullscreen();
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.toggleMonitor, event, hardware)) {
+      if (down) _toggleMonitor();
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.stepFrameBack, event, hardware)) {
+      if (down) unawaited(_stepFrame(-1));
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.stepFrameForward, event, hardware)) {
+      if (down) unawaited(_stepFrame(1));
+      return true;
+    }
+    // Conflict-free secondary / hardware fallbacks.
+    if (key == LogicalKeyboardKey.mediaPlayPause) {
+      if (down) _togglePlayback();
+      return true;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft &&
+        hardware.isShiftPressed &&
+        !hasOtherModifiers) {
+      if (down) _stepPage(-1);
+      return true;
+    }
+    if (key == LogicalKeyboardKey.arrowRight &&
+        hardware.isShiftPressed &&
+        !hasOtherModifiers) {
+      cancelBoostIfActive();
+      if (down) _stepPage(1);
+      return true;
     }
     if (key == LogicalKeyboardKey.pageUp) {
       if (down) _stepPage(-1);
@@ -1588,45 +2129,6 @@ class _VideoStageState extends ConsumerState<_VideoStage>
     }
     if (key == LogicalKeyboardKey.pageDown) {
       if (down) _stepPage(1);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.space ||
-        key == LogicalKeyboardKey.mediaPlayPause) {
-      if (down) _togglePlayback();
-      return true;
-    }
-    if (key == LogicalKeyboardKey.keyM) {
-      if (down) _toggleMute();
-      return true;
-    }
-    if (key == LogicalKeyboardKey.keyF) {
-      if (down) widget.onToggleFullscreen();
-      return true;
-    }
-    // Esc leaves fullscreen first, then exits through the page's single exit
-    // path (which keeps the frozen-frame, zero-black transition).
-    if (key == LogicalKeyboardKey.escape) {
-      if (down) widget.onExit();
-      return true;
-    }
-    if (key == LogicalKeyboardKey.keyW) {
-      if (down) _toggleMonitor();
-      return true;
-    }
-    if (key == LogicalKeyboardKey.bracketLeft) {
-      if (down) _stepPage(-1);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.bracketRight) {
-      if (down) _stepPage(1);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.comma) {
-      if (down) unawaited(_stepFrame(-1));
-      return true;
-    }
-    if (key == LogicalKeyboardKey.period) {
-      if (down) unawaited(_stepFrame(1));
       return true;
     }
     final interactiveIdx = _interactiveDigitIndex(key);
@@ -1730,25 +2232,6 @@ class _VideoStageState extends ConsumerState<_VideoStage>
     ref.read(monitorModeProvider.notifier).toggle();
   }
 
-  Future<void> _startPip() async {
-    final video = widget.session.video;
-    if (video == null) return;
-    try {
-      final service = await ref.read(playbackServiceProvider.future);
-      await ref
-          .read(previewPlaybackProvider)
-          .open(service, video.bvid, pin: true);
-      if (!mounted) return;
-      ref
-          .read(miniPipProvider.notifier)
-          .open(bvid: video.bvid, title: video.title);
-      context.go('/');
-    } catch (_) {
-      if (!mounted) return;
-      _showOsd('无法开启小窗', Icons.error_outline_rounded);
-    }
-  }
-
   Widget _buildDanmakuHoverCard() {
     final item = _hoveredDanmaku!;
     final comment = item.content.extra;
@@ -1832,10 +2315,7 @@ class _VideoStageState extends ConsumerState<_VideoStage>
                       child: LayoutBuilder(
                         builder: (context, constraints) {
                           session.setRenderViewport(
-                            Size(
-                              constraints.maxWidth,
-                              constraints.maxHeight,
-                            ),
+                            Size(constraints.maxWidth, constraints.maxHeight),
                             MediaQuery.devicePixelRatioOf(context),
                           );
                           session.setDisplayPhysicalSize(
@@ -1850,38 +2330,53 @@ class _VideoStageState extends ConsumerState<_VideoStage>
                       ),
                     ),
                   if (ready)
-                    ResizeThrottleBoundary(
-                      throttleInterval: null,
-                      child: RepaintBoundary(
-                        child: DanmakuScreen<DanmakuComment>(
-                          key: ValueKey(session),
-                          option: session.danmakuOption,
-                          createdController:
-                              session.attachDanmakuController,
+                    Positioned.fill(
+                      child: DanmakuMaskClipLayer(
+                        enabled: session.danmakuSmartMask,
+                        feather: session.danmakuSmartMaskFeather,
+                        frameListenable: session.danmakuMask.currentFrame,
+                        sourceWidth: session.sourceWidth,
+                        sourceHeight: session.sourceHeight,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            ResizeThrottleBoundary(
+                              throttleInterval: null,
+                              child: RepaintBoundary(
+                                child: LayoutBuilder(
+                                  builder: (context, constraints) {
+                                    final videoRect = computeContainedVideoRect(
+                                      Size(
+                                        constraints.maxWidth,
+                                        constraints.maxHeight,
+                                      ),
+                                      session.sourceWidth,
+                                      session.sourceHeight,
+                                    );
+                                    return DanmakuScreen<DanmakuComment>(
+                                      key: ValueKey(session),
+                                      option: session.danmakuOption,
+                                      videoRect: videoRect,
+                                      createdController:
+                                          session.attachDanmakuController,
+                                    );
+                                  },
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
                   if (ready)
                     Positioned.fill(
-                      child: IgnorePointer(
-                        child: Stack(
-                          clipBehavior: Clip.hardEdge,
-                          children: [
-                            for (final item in session.highLikeDanmaku)
-                              Positioned(
-                                left: item.xPosition + item.width - 4,
-                                top: item.yPosition + item.height - 3,
-                                child: _HighLikeDanmakuBadge(
-                                  likes:
-                                      session
-                                          .likeInfoFor(
-                                            item.content.extra!.dmid,
-                                          )
-                                          ?.likes ??
-                                      0,
-                                ),
-                              ),
-                          ],
+                      child: ListenableBuilder(
+                        listenable: widget.localAsr,
+                        builder: (context, _) => BiliSubtitleOverlay(
+                          controller: widget.localAsr.isOwnerSelected(session)
+                              ? widget.localAsr
+                              : session.subtitles,
+                          controlsVisible: controlsVisible,
                         ),
                       ),
                     ),
@@ -1902,18 +2397,15 @@ class _VideoStageState extends ConsumerState<_VideoStage>
                               onSecondaryTapDown: _showCanvasMenu,
                             ),
                           ),
-                          if (_hoveredDanmaku != null)
-                            _buildDanmakuHoverCard(),
+                          if (_hoveredDanmaku != null) _buildDanmakuHoverCard(),
                         ],
                       ),
                     ),
                   PlayerStageLoadingOverlay(
-                    active:
-                        !session.firstFrameReady && session.error == null,
+                    active: !session.firstFrameReady && session.error == null,
                     firstFrameReady: session.firstFrameReady,
                     player: session.mpvPlayer,
-                    phaseText:
-                        session.video == null || session.stream == null
+                    phaseText: session.video == null || session.stream == null
                         ? '\u6b63\u5728\u89e3\u6790\u64ad\u653e\u5730\u5740...'
                         : '\u6b63\u5728\u7f13\u51b2\u9996\u5e27...',
                   ),
@@ -1963,9 +2455,7 @@ class _VideoStageState extends ConsumerState<_VideoStage>
                           child: AnimatedOpacity(
                             key: const Key('player-controls-opacity'),
                             opacity: controlsVisible ? 1 : 0,
-                            duration: controlsVisible
-                                ? kDockWake
-                                : kDockHide,
+                            duration: controlsVisible ? kDockWake : kDockHide,
                             curve: kCurveM3,
                             child: FloatingGlassPlayerDock(
                               session: session,
@@ -1976,8 +2466,11 @@ class _VideoStageState extends ConsumerState<_VideoStage>
                               onToggleFullscreen: widget.onToggleFullscreen,
                               onTogglePlayback: _togglePlayback,
                               onStepFrame: _stepFrame,
-                              onStartPip: _startPip,
+                              onStartPip: widget.onStartPip,
                               onFeedback: _showOsd,
+                              localAsrController: widget.localAsr,
+                              localAsrPluginManager: widget.localAsr.manager,
+                              localAsrThreads: widget.localAsrThreads,
                             ),
                           ),
                         ),
@@ -1999,10 +2492,7 @@ class _VideoStageState extends ConsumerState<_VideoStage>
                               gradient: LinearGradient(
                                 begin: Alignment.topCenter,
                                 end: Alignment.bottomCenter,
-                                colors: [
-                                  Color(0xC9000000),
-                                  Colors.transparent,
-                                ],
+                                colors: [Color(0xC9000000), Colors.transparent],
                               ),
                             ),
                             child: PiliPlayerTopBar(
@@ -2038,38 +2528,6 @@ class _VideoStageState extends ConsumerState<_VideoStage>
       ),
     );
   }
-}
-
-class _HighLikeDanmakuBadge extends StatelessWidget {
-  const _HighLikeDanmakuBadge({required this.likes});
-
-  final int likes;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    height: 16,
-    padding: const EdgeInsets.symmetric(horizontal: 5),
-    decoration: BoxDecoration(
-      color: Colors.white.withValues(alpha: 0.16),
-      borderRadius: BorderRadius.circular(999),
-      border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
-    ),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        const Icon(Icons.thumb_up_rounded, size: 9, color: Colors.white70),
-        const SizedBox(width: 2),
-        Text(
-          '$likes',
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 8.5,
-            fontFeatures: [FontFeature.tabularFigures()],
-          ),
-        ),
-      ],
-    ),
-  );
 }
 
 /// Displays video title, metadata, action bar, description, and cloud link

@@ -265,6 +265,16 @@ void main() {
     expect(find.text('测试收藏'), findsOneWidget);
     expect(find.text('空收藏夹'), findsOneWidget);
     expect(find.byIcon(Icons.folder_open_rounded), findsOneWidget);
+    final folderSurface = find.byKey(const Key('favorite-folder-hover-frame-11'));
+    expect(folderSurface, findsOneWidget);
+    final folderBox = tester.widget<AnimatedContainer>(folderSurface);
+    expect(folderBox.foregroundDecoration, isNull);
+    expect((folderBox.decoration! as BoxDecoration).border, isNotNull);
+    await mouse.moveTo(tester.getCenter(folderSurface));
+    await tester.pumpAndSettle();
+    final hoveredFolderBox = tester.widget<AnimatedContainer>(folderSurface);
+    expect(hoveredFolderBox.transform!.entry(1, 3), -2);
+    expect(hoveredFolderBox.decoration, isNotNull);
 
     await tester.tap(find.byKey(const Key('favorite-folder-menu-11')));
     await tester.pumpAndSettle();
@@ -290,6 +300,19 @@ void main() {
     expect(
       find.byKey(const Key('profile-bangumi-menu-112827')),
       findsOneWidget,
+    );
+    final bangumiSurface = find.byKey(
+      const Key('profile-bangumi-hover-frame-112827'),
+    );
+    expect(bangumiSurface, findsOneWidget);
+    final bangumiBox = tester.widget<AnimatedContainer>(bangumiSurface);
+    expect(bangumiBox.foregroundDecoration, isNull);
+    expect((bangumiBox.decoration! as BoxDecoration).border, isNotNull);
+    await mouse.moveTo(tester.getCenter(bangumiSurface));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<AnimatedContainer>(bangumiSurface).transform!.entry(1, 3),
+      -2,
     );
 
     await tester.enterText(

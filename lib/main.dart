@@ -4,10 +4,10 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'app.dart';
-import 'core/player/player_engine.dart';
 import 'core/storage/app_storage.dart';
 import 'core/update/app_version.dart';
 import 'core/storage/image_cache.dart';
+import 'core/storage/mini_pip_preferences_store.dart';
 import 'core/storage/player_volume_store.dart';
 import 'core/storage/profile_preferences_store.dart';
 import 'core/storage/settings_store.dart';
@@ -16,6 +16,7 @@ import 'models/app_settings.dart';
 import 'models/profile_preferences.dart';
 import 'providers/app_providers.dart';
 import 'providers/app_settings_provider.dart';
+import 'providers/mini_pip_provider.dart';
 import 'providers/player_volume_provider.dart';
 import 'providers/profile_preferences_provider.dart';
 import 'providers/update_provider.dart';
@@ -37,8 +38,8 @@ Future<void> main() async {
 
   WidgetsFlutterBinding.ensureInitialized();
   PaintingBinding.instance.imageCache
-    ..maximumSize = 600
-    ..maximumSizeBytes = 128 * 1024 * 1024;
+    ..maximumSize = 300
+    ..maximumSizeBytes = 64 * 1024 * 1024;
   MemoryProbe.ensureRegistered();
   trace('binding');
   WindowResizeController.instance.initialize();
@@ -70,6 +71,8 @@ Future<void> main() async {
   final store = SettingsStore();
   final profilePreferencesStore = ProfilePreferencesStore();
   final playerVolumeStore = PlayerVolumeStore();
+  final miniPipStore = MiniPipPreferencesStore();
+  final miniPipWidthFuture = miniPipStore.loadWidth();
   // Start the asynchronous settings read before the window's frameless style
   // transition. The first native title-bar call costs ~120 ms of one-time DWM
   // setup; the file read runs on the IO thread meanwhile, so its latency is
@@ -107,6 +110,12 @@ Future<void> main() async {
     debugPrint('读取独立音量记录失败，使用默认值：$error');
     initialVolumes = const {};
   }
+  double miniPipWidth;
+  try {
+    miniPipWidth = await miniPipWidthFuture ?? MiniPipState.defaultWidth;
+  } catch (_) {
+    miniPipWidth = MiniPipState.defaultWidth;
+  }
   trace('settings');
   // Read the executable's real version resource (synced from pubspec by the
   // Flutter build). A failure stays "unknown" instead of inventing a number.
@@ -130,6 +139,8 @@ Future<void> main() async {
         ),
         playerVolumeStoreProvider.overrideWithValue(playerVolumeStore),
         initialPlayerVolumesProvider.overrideWithValue(initialVolumes),
+        miniPipPreferencesStoreProvider.overrideWithValue(miniPipStore),
+        initialMiniPipWidthProvider.overrideWithValue(miniPipWidth),
         appVersionProvider.overrideWithValue(appVersion),
       ],
       child: const BiliPureApp(),
@@ -140,6 +151,5 @@ Future<void> main() async {
     trace('first-frame');
     desktop.show();
     trace('window-show');
-    unawaited(PlayerEngine.warmUp());
   });
 }

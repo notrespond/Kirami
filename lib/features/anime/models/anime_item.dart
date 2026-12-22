@@ -93,7 +93,7 @@ class AnimeIndexPage {
   final bool hasMore;
 }
 
-/// A hit returned by a Kirami source's search.
+/// A hit returned by a PiliPala source's search.
 class AnimeSearchHit {
   const AnimeSearchHit({
     required this.sourceId,

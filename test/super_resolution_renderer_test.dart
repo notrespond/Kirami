@@ -1,5 +1,48 @@
+import 'dart:ui' show Rect;
+
 import 'package:bilipure/core/player/super_resolution_renderer.dart';
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
+
+class _DummyPlayer implements Player {
+  @override
+  PlatformPlayer? get platform => null;
+
+  @override
+  Future<int> get handle => Future<int>.error(UnimplementedError());
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeVideoController implements VideoController {
+  @override
+  final Player player = _DummyPlayer();
+
+  @override
+  final ValueNotifier<Rect?> rect = ValueNotifier<Rect?>(null);
+
+  @override
+  final ValueNotifier<int?> renderedTextureId = ValueNotifier<int?>(null);
+
+  final List<({int? width, int? height})> setSizeCalls =
+      <({int? width, int? height})>[];
+
+  @override
+  Future<void> setSize({int? width, int? height}) async {
+    setSizeCalls.add((width: width, height: height));
+    if (width != null && height != null) {
+      rect.value = Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble());
+    } else {
+      rect.value = const Rect.fromLTWH(0, 0, 1920, 1080);
+    }
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 void main() {
   group('superResolutionTargetSize', () {
@@ -155,6 +198,87 @@ void main() {
         forcedSuperResolutionTargetSize(sourceWidth: 0, sourceHeight: 1080),
         isNull,
       );
+    });
+  });
+
+  group('PiP output size lock', () {
+    test(
+      'keeps the small PiP size after 1080p and 4K videoParams overrides',
+      () async {
+        final controller = _FakeVideoController();
+        final corrections = <(int, int)>[];
+        final renderer = SuperResolutionRenderer(
+          videoController: controller,
+          pipNativeSizeSetter: (width, height) async {
+            corrections.add((width, height));
+            controller.rect.value = Rect.fromLTWH(
+              0,
+              0,
+              width.toDouble(),
+              height.toDouble(),
+            );
+          },
+        );
+
+        renderer.suspendForPip();
+        await renderer.applyPipSize(width: 378, height: 210);
+        expect(controller.setSizeCalls, [(width: 378, height: 210)]);
+        expect(corrections, isEmpty);
+
+        // Standalone PiP: videoParams arrives after entering PiP and
+        // media_kit's NativeVideoController resets the output to 1080p.
+        renderer.update(enabled: false, sourceWidth: 1920, sourceHeight: 1080);
+        controller.rect.value = const Rect.fromLTWH(0, 0, 1920, 1080);
+        await pumpEventQueue();
+        expect(controller.rect.value, const Rect.fromLTWH(0, 0, 378, 210));
+        expect(corrections, [(378, 210)]);
+
+        // Quality switch during PiP: a 4K source must also be pulled back.
+        renderer.update(enabled: false, sourceWidth: 3840, sourceHeight: 2160);
+        controller.rect.value = const Rect.fromLTWH(0, 0, 3840, 2160);
+        await pumpEventQueue();
+        expect(controller.rect.value, const Rect.fromLTWH(0, 0, 378, 210));
+        expect(corrections, [(378, 210), (378, 210)]);
+
+        // Repeated apply/update calls with an already-correct output are no-ops
+        // (equality guard prevents redundant Resize loops).
+        final setSizeCount = controller.setSizeCalls.length;
+        final correctionCount = corrections.length;
+        controller.rect.value = const Rect.fromLTWH(0, 0, 378, 210);
+        await renderer.applyPipSize(width: 378, height: 210);
+        renderer.update(enabled: false, sourceWidth: 3840, sourceHeight: 2160);
+        await pumpEventQueue();
+        expect(controller.setSizeCalls.length, setSizeCount);
+        expect(corrections.length, correctionCount);
+        renderer.dispose();
+      },
+    );
+
+    test('does not retry the same mismatched output in a loop', () async {
+      final controller = _FakeVideoController();
+      var corrections = 0;
+      final renderer = SuperResolutionRenderer(
+        videoController: controller,
+        pipNativeSizeSetter: (width, height) async {
+          corrections++;
+          // Leave the mismatched rect in place to simulate a no-op/failed
+          // native correction; the renderer must not keep re-issuing Resize.
+        },
+      );
+
+      renderer.suspendForPip();
+      await renderer.applyPipSize(width: 378, height: 210);
+      renderer.update(enabled: false, sourceWidth: 1920, sourceHeight: 1080);
+      controller.rect.value = const Rect.fromLTWH(0, 0, 1920, 1080);
+      await pumpEventQueue();
+      expect(corrections, 1);
+
+      // Repeated notifications for the same unchanged source/mismatch must
+      // not trigger another Resize attempt.
+      renderer.update(enabled: false, sourceWidth: 1920, sourceHeight: 1080);
+      await pumpEventQueue();
+      expect(corrections, 1);
+      renderer.dispose();
     });
   });
 

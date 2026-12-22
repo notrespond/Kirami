@@ -54,7 +54,9 @@ jobs:
 
       - name: Fetch runtime tools and compile folder picker
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File scripts\fetch_tools.ps1
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts\fetch_tools.ps1
+          powershell -ExecutionPolicy Bypass -File scripts\prepare_libmpv.ps1
 
       - name: Install Inno Setup
         shell: pwsh

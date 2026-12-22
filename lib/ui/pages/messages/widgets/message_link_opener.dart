@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../../core/content/bili_emote_parser.dart';
 import '../../../../core/webview/in_app_link_policy.dart';
+import '../../../../features/anime/pgc_navigation.dart';
 import '../../bangumi/bangumi_webview_page.dart';
 
 enum MessageLinkTargetKind { route, external }
@@ -74,6 +76,20 @@ MessageLinkResolution? resolveMessageLink(String rawUrl, {String? title}) {
     }
   }
 
+  if (host == 'search.bilibili.com') {
+    // Search pages always go through the native search engine, even without
+    // a keyword, instead of the built-in webview.
+    final keyword = (normalized.queryParameters['keyword'] ??
+            normalized.queryParameters['q'] ??
+            '')
+        .trim();
+    return MessageLinkResolution.route(
+      keyword.isEmpty
+          ? '/search'
+          : Uri(path: '/search', queryParameters: {'q': keyword}).toString(),
+    );
+  }
+
   if (isSupportedBuiltInWebUri(normalized)) {
     final cleanTitle = title?.trim();
     return MessageLinkResolution.route(
@@ -95,6 +111,34 @@ Future<void> openMessageLink(
   String rawUrl, {
   String? title,
 }) async {
+  // Prefer the native anime player for Bilibili PGC ss/ep links, and the
+  // native search page for Bilibili search links (never the built-in webview).
+  final rawUri = Uri.tryParse(rawUrl.trim());
+  final rawHost = rawUri?.host.toLowerCase() ?? '';
+  final isBiliHost = rawHost == 'bilibili.com' ||
+      rawHost.endsWith('.bilibili.com') ||
+      rawHost == 'b23.tv' ||
+      rawHost.endsWith('.b23.tv');
+  final router = GoRouter.maybeOf(context);
+  if (isBiliHost && router != null) {
+    final pgc = parsePgcTarget(rawUrl);
+    if (pgc != null && pgc.isValid) {
+      openPgcFromUrl(context, rawUrl, title: title ?? '');
+      return;
+    }
+    if (rawHost == 'search.bilibili.com') {
+      final searchKeyword = BiliEmoteParser.biliSearchKeywordFromUrl(rawUrl);
+      router.push(
+        searchKeyword == null
+            ? '/search'
+            : Uri(
+                path: '/search',
+                queryParameters: {'q': searchKeyword},
+              ).toString(),
+      );
+      return;
+    }
+  }
   final resolution = resolveMessageLink(rawUrl, title: title);
   if (resolution == null) return;
   if (resolution.kind == MessageLinkTargetKind.external) {
@@ -104,13 +148,20 @@ Future<void> openMessageLink(
   }
 
   final location = resolution.location!;
-  final router = GoRouter.maybeOf(context);
   if (router != null) {
     router.push(location);
     return;
   }
 
   final routeUri = Uri.parse(location);
+  if (routeUri.path == '/search') {
+    // Without a router, still land on the native searchable route first; if
+    // there is no app shell to consume it, fall back to the external browser
+    // instead of the built-in webview.
+    final parsed = Uri.tryParse(rawUrl.trim());
+    if (parsed != null) await launchExternalBrowserUri(parsed);
+    return;
+  }
   if (routeUri.path == '/webview') {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(

@@ -97,7 +97,11 @@ class PiliSegmentedControl<T> extends StatelessWidget {
       final painter = TextPainter(
         text: TextSpan(
           text: label(value),
-          style: style.copyWith(fontSize: 12.5, fontWeight: FontWeight.w500),
+          style: style.copyWith(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w500,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
         ),
         maxLines: 1,
         textDirection: textDirection,
@@ -106,7 +110,7 @@ class PiliSegmentedControl<T> extends StatelessWidget {
       widest = widest < painter.width ? painter.width : widest;
       painter.dispose();
     }
-    return (widest + 20).clamp(44.0, 160.0);
+    return (widest + 14).clamp(42.0, 160.0);
   }
 }
 
@@ -156,6 +160,7 @@ class _PiliSegmentState extends State<_PiliSegment> {
             fontSize: 12.5,
             fontWeight: FontWeight.w500,
             color: color,
+            fontFeatures: const [FontFeature.tabularFigures()],
           ),
           child: Center(child: Text(widget.label, maxLines: 1)),
         ),

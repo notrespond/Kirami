@@ -44,6 +44,15 @@ abstract interface class ProfileService {
     CancelToken? cancelToken,
   });
 
+  Future<ProfileRelationPage> followingsSearch({
+    required int vmid,
+    required String name,
+    int page = 1,
+    int pageSize = 30,
+    String orderType = '',
+    CancelToken? cancelToken,
+  });
+
   Future<ProfileRelationPage> fans({
     required int vmid,
     int page = 1,
@@ -53,11 +62,19 @@ abstract interface class ProfileService {
 
   Future<List<ProfileRelationTag>> relationTags({CancelToken? cancelToken});
 
+  Future<void> updateRelationTags({
+    required int mid,
+    required List<int> tagIds,
+    CancelToken? cancelToken,
+  });
+
   Future<void> modifyRelation({
     required int mid,
     required int act,
     CancelToken? cancelToken,
   });
+
+  Future<void> followBangumi(int seasonId, {CancelToken? cancelToken});
 
   Future<void> setBangumiStatus({
     required int seasonId,
@@ -541,6 +558,53 @@ class BiliProfileService implements ProfileService {
   }
 
   @override
+  Future<ProfileRelationPage> followingsSearch({
+    required int vmid,
+    required String name,
+    int page = 1,
+    int pageSize = 30,
+    String orderType = '',
+    CancelToken? cancelToken,
+  }) async {
+    final keyword = name.trim();
+    if (keyword.isEmpty) {
+      return const ProfileRelationPage(
+        items: <ProfileRelationUser>[],
+        total: 0,
+        hasMore: false,
+      );
+    }
+    final value = await client.getDataValue(
+      ApiConstants.relationFollowingsSearch,
+      parameters: {
+        'vmid': vmid,
+        'name': keyword,
+        'pn': page,
+        'ps': pageSize,
+        'order': 'desc',
+        'order_type': orderType,
+      },
+      headers: {
+        'Referer': 'https://space.bilibili.com/$vmid/fans/follow',
+        'Origin': 'https://space.bilibili.com',
+      },
+      cancelToken: cancelToken,
+    );
+    if (value is! Map) {
+      return const ProfileRelationPage(
+        items: <ProfileRelationUser>[],
+        total: 0,
+        hasMore: false,
+      );
+    }
+    return _relationPage(
+      Map<String, dynamic>.from(value),
+      page: page,
+      pageSize: pageSize,
+    );
+  }
+
+  @override
   Future<ProfileRelationPage> fans({
     required int vmid,
     int page = 1,
@@ -646,6 +710,25 @@ class BiliProfileService implements ProfileService {
   }
 
   @override
+  Future<void> updateRelationTags({
+    required int mid,
+    required List<int> tagIds,
+    CancelToken? cancelToken,
+  }) async {
+    final csrf = await _csrf();
+    final normalized = tagIds.where((id) => id != 0).toSet().toList();
+    await client.postForm(
+      ApiConstants.relationTagAddUsers,
+      parameters: {
+        'fids': '$mid',
+        'tagids': normalized.isEmpty ? '0' : normalized.join(','),
+        'csrf': csrf,
+      },
+      cancelToken: cancelToken,
+    );
+  }
+
+  @override
   Future<void> modifyRelation({
     required int mid,
     required int act,
@@ -657,6 +740,21 @@ class BiliProfileService implements ProfileService {
       parameters: {'fid': mid, 'act': act, 're_src': 11, 'csrf': csrf},
       cancelToken: cancelToken,
     );
+  }
+
+  @override
+  Future<void> followBangumi(int seasonId, {CancelToken? cancelToken}) async {
+    final csrf = await _csrf();
+    try {
+      await client.postForm(
+        ApiConstants.bangumiFollowAdd,
+        parameters: {'season_id': seasonId, 'csrf': csrf},
+        cancelToken: cancelToken,
+      );
+    } on BiliApiException catch (error) {
+      // -304 木有改动: already followed on the server.
+      if (error.code != -304) rethrow;
+    }
   }
 
   @override

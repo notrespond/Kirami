@@ -97,32 +97,34 @@ class _FakeDynamicService extends BiliDynamicService {
 }
 
 class _FakeLiveService extends BiliLiveService {
-  _FakeLiveService({this.count = 3})
+  _FakeLiveService({this.count = 3, this.customRooms})
     : super(BiliDioClient(cookies: CookieService(CookieJar())));
 
   final int count;
+  final List<LiveRoom>? customRooms;
 
   @override
   Future<LiveRoomPage> rooms({int page = 1, int pageSize = 20}) async {
-    return LiveRoomPage(
-      rooms: List.generate(
-        count,
-        (index) => LiveRoom(
-          roomId: index + 1,
-          uid: index + 1,
-          title: '测试直播间$index',
-          coverUrl: '',
-          ownerName: '主播$index',
-          ownerFace: '',
-          areaName: '游戏',
-          areaId: 1,
-          parentAreaId: 1,
-          online: 1234 + index,
-          live: true,
-        ),
-      ),
-      hasMore: false,
-    );
+    final list =
+        customRooms ??
+        List.generate(
+          count,
+          (index) => LiveRoom(
+            roomId: index + 1,
+            uid: index + 1,
+            title: '测试直播间$index',
+            coverUrl: '',
+            ownerName: '主播$index',
+            ownerFace: '',
+            areaName: index.isEven ? 'CS2' : '虚拟主播',
+            parentAreaName: index.isEven ? '网游' : '虚拟主播',
+            areaId: index.isEven ? 86 : 371,
+            parentAreaId: index.isEven ? 2 : 9,
+            online: 1234 + index,
+            live: true,
+          ),
+        );
+    return LiveRoomPage(rooms: list, hasMore: false);
   }
 
   @override
@@ -215,14 +217,14 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('live grid renders real-shaped rooms without overflow', (
+  testWidgets('live page uses sticky header, frameless followed cards, and expands on overflow', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(900, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    final service = _FakeLiveService();
+    final service = _FakeLiveService(count: 8);
     addTearDown(service.client.close);
     final followed = List.generate(
       12,
@@ -233,10 +235,10 @@ void main() {
         coverUrl: '',
         ownerName: '关注主播$index',
         ownerFace: '',
-        areaName: '虚拟主播',
-        parentAreaName: '虚拟主播',
-        areaId: 9,
-        parentAreaId: 9,
+        areaName: index == 0 ? 'CS2' : '虚拟主播',
+        parentAreaName: index == 0 ? '网游' : '虚拟主播',
+        areaId: index == 0 ? 86 : 371,
+        parentAreaId: index == 0 ? 2 : 9,
         online: 100 + index,
         live: true,
       ),
@@ -253,61 +255,156 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
+
+    // Sticky top header + area capsules sit at the very top; 1+4 Bento wall is gone.
     expect(find.text('直播中心'), findsOneWidget);
-    // The followed strip sits above the hero and lists every live follow.
-    expect(find.text('正在直播的关注主播 (12)'), findsOneWidget);
-    expect(find.text('展开全部 (12)'), findsOneWidget);
-    // The controls sit on the card's outer padding and the collapsed chips
-    // get a 32px row with a right-edge fade.
-    final strip = find.byKey(const Key('followed-live-strip'));
-    final stripRect = tester.getRect(strip);
-    final expandRect = tester.getRect(
-      find.byKey(const Key('followed-live-expand')),
-    );
-    expect(expandRect.right, closeTo(stripRect.right - 14, 0.5));
-    expect(
-      tester
-          .getSize(
-            find.descendant(of: strip, matching: find.byType(ShaderMask)),
-          )
-          .height,
-      32,
-    );
-    // The hero stage is capped at 360px even on a wide viewport.
-    final hero = tester.getSize(find.byKey(const Key('live-hero-stage')));
-    expect(hero.height, lessThanOrEqualTo(360));
-    // Expanded mode wraps every followed chip instead of truncating.
-    await tester.tap(find.text('展开全部 (12)'));
+    expect(find.byKey(const Key('live-sticky-header')), findsOneWidget);
+    expect(find.byKey(const Key('live-area-all')), findsOneWidget);
+    expect(find.byKey(const Key('live-area-online')), findsOneWidget);
+    expect(find.byKey(const Key('live-hero-stage')), findsNothing);
+    expect(find.byType(BackdropFilter), findsNothing);
+
+    // Followed strip is frameless, shows count badge & real secondary area name.
+    expect(find.text('关注在播'), findsOneWidget);
+    expect(find.text('12'), findsOneWidget);
+    expect(find.text('关注主播0 · CS2'), findsOneWidget);
+    expect(find.textContaining('手游直播'), findsNothing);
+    expect(find.byKey(const Key('followed-live-prev')), findsOneWidget);
+    expect(find.byKey(const Key('followed-live-next')), findsOneWidget);
+    expect(find.byKey(const Key('followed-live-expand')), findsOneWidget);
+
+    final cards = <Finder>[
+      for (var index = 0; index < 12; index++)
+        find.byKey(ValueKey('followed-live-card-${100 + index}')),
+    ];
+    for (final card in cards) {
+      expect(card, findsOneWidget);
+    }
+    final collapsedTops = {
+      for (final card in cards) tester.getTopLeft(card).dy.round(),
+    };
+    expect(collapsedTops.length, 1, reason: 'collapsed cards must share one row');
+
+    // Expand toggles into multi-row grid while anchoring the first row.
+    final topBeforeExpand = tester.getTopLeft(cards.first).dy;
+    await tester.tap(find.byKey(const Key('followed-live-expand')));
     await tester.pump(const Duration(milliseconds: 250));
     expect(find.text('收起'), findsOneWidget);
+    final topAfterExpand = tester.getTopLeft(cards.first).dy;
+    expect(topAfterExpand, closeTo(topBeforeExpand, 0.5));
+    final expandedTops = {
+      for (final card in cards) tester.getTopLeft(card).dy.round(),
+    };
+    expect(expandedTops.length, greaterThan(1));
 
-    await tester.drag(find.byType(CustomScrollView), const Offset(0, -620));
-    await tester.pump();
+    // Main header stays pinned during scroll into the main live grid.
+    final headerTopBefore = tester
+        .getTopLeft(find.byKey(const Key('live-sticky-header')))
+        .dy;
+    await tester.scrollUntilVisible(
+      find.byType(LiveRoomCard).first,
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    final headerTopAfter = tester
+        .getTopLeft(find.byKey(const Key('live-sticky-header')))
+        .dy;
+    final scrollOffset = tester
+        .state<ScrollableState>(find.byType(Scrollable).first)
+        .position
+        .pixels;
+    expect(scrollOffset, greaterThan(100));
+    expect(headerTopAfter, closeTo(headerTopBefore, 0.5));
     expect(find.byType(LiveRoomCard), findsAtLeastNWidgets(1));
-    expect(find.text('测试直播间0'), findsWidgets);
     expect(tester.takeException(), isNull);
 
+    // Narrow mobile width renders without overflow.
     tester.view.physicalSize = const Size(360, 800);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('live hero fills a 2x2 focus grid on wide layouts', (
+  testWidgets('live page hides followed arrows when cards fit and deduplicates rooms', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    final service = _FakeLiveService(count: 4);
+    final followed = List.generate(
+      4,
+      (index) => LiveRoom(
+        roomId: 200 + index,
+        uid: 200 + index,
+        title: '关注房间$index',
+        coverUrl: '',
+        ownerName: '关注UP$index',
+        ownerFace: '',
+        areaName: index == 0 ? 'CS2' : '英雄联盟',
+        parentAreaName: '网游',
+        areaId: 86,
+        parentAreaId: 2,
+        online: 5000 + index,
+        live: true,
+      ),
+    );
+    final mainRooms = [
+      // Duplicate of followed[0] (must be excluded on "全部")
+      followed.first,
+      // Duplicate roomId within main list itself (must appear only once)
+      const LiveRoom(
+        roomId: 901,
+        uid: 901,
+        title: '热门网游房间',
+        coverUrl: '',
+        ownerName: '主播A',
+        ownerFace: '',
+        areaName: 'CS2',
+        parentAreaName: '网游',
+        areaId: 86,
+        parentAreaId: 2,
+        online: 71000,
+        live: true,
+      ),
+      const LiveRoom(
+        roomId: 901,
+        uid: 901,
+        title: '热门网游房间',
+        coverUrl: '',
+        ownerName: '主播A',
+        ownerFace: '',
+        areaName: 'CS2',
+        parentAreaName: '网游',
+        areaId: 86,
+        parentAreaId: 2,
+        online: 71000,
+        live: true,
+      ),
+      const LiveRoom(
+        roomId: 902,
+        uid: 902,
+        title: '虚拟主播房间',
+        coverUrl: '',
+        ownerName: '主播B',
+        ownerFace: '',
+        areaName: '虚拟主播',
+        parentAreaName: '虚拟主播',
+        areaId: 371,
+        parentAreaId: 9,
+        online: 155,
+        live: true,
+      ),
+    ];
+    final service = _FakeLiveService(customRooms: mainRooms);
     addTearDown(service.client.close);
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
           liveServiceProvider.overrideWith((ref) async => service),
           accountProvider.overrideWith(_FixtureAccount.new),
-          followedLiveProvider.overrideWith((ref) async => const <LiveRoom>[]),
+          followedLiveProvider.overrideWith((ref) async => followed),
         ],
         child: const MaterialApp(home: Scaffold(body: LivePage())),
       ),
@@ -315,29 +412,35 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
-    // No extra title row above the focus wall.
-    expect(find.text('焦点直播'), findsNothing);
-    for (var roomId = 1; roomId <= 4; roomId++) {
-      expect(find.byKey(Key('live-hero-grid-$roomId')), findsOneWidget);
-    }
-    expect(find.byKey(const Key('live-hero-focus-rail')), findsNothing);
+    // All 4 followed cards fit cleanly in one row on 1440px -> no arrows/expand.
+    expect(find.byKey(const Key('followed-live-prev')), findsNothing);
+    expect(find.byKey(const Key('followed-live-next')), findsNothing);
+    expect(find.byKey(const Key('followed-live-expand')), findsNothing);
 
-    final stage = tester.getRect(find.byKey(const Key('live-hero-stage')));
-    expect(stage.height, closeTo(352, 0.01));
-    // The 2x2 wall is flush with the main preview at top and bottom.
-    expect(
-      tester.getRect(find.byKey(const Key('live-hero-grid-4'))).bottom,
-      closeTo(stage.bottom, 0.01),
+    // Room 200 appears once in followed strip and NOT duplicated in main grid.
+    expect(find.text('关注房间0'), findsOneWidget);
+    // Room 901 appears strictly once despite being duplicated in feed response.
+    expect(find.text('热门网游房间'), findsOneWidget);
+    // Without watched_show data, the card pill labels legacy online as 人气,
+    // never as real-time online viewers or cumulative watched people.
+    expect(find.text('7.1万 人气'), findsOneWidget);
+    expect(find.text('155 人气'), findsOneWidget);
+    expect(find.text('LIVE'), findsNWidgets(2));
+    expect(find.byKey(const Key('live-hero-stage')), findsNothing);
+
+    // Switching area keeps sticky header top fixed and filters out non-matching rooms.
+    final headerRectBefore = tester.getRect(
+      find.byKey(const Key('live-sticky-header')),
     );
-    expect(tester.takeException(), isNull);
-
-    // Narrow layouts lock the right rail to 272px instead of expanding it.
-    tester.view.physicalSize = const Size(900, 800);
+    await tester.tap(find.byKey(const Key('live-area-online')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
-    final rail = find.byKey(const Key('live-hero-focus-rail'));
-    expect(rail, findsOneWidget);
-    expect(tester.getSize(rail).width, 272);
+    final headerRectAfter = tester.getRect(
+      find.byKey(const Key('live-sticky-header')),
+    );
+    expect(headerRectAfter, headerRectBefore);
+    expect(find.text('热门网游房间'), findsOneWidget);
+    expect(find.text('虚拟主播房间'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

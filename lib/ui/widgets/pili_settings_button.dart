@@ -17,6 +17,7 @@ class PiliSettingsButton extends StatelessWidget {
     this.variant = PiliSettingsButtonVariant.secondary,
     this.icon,
     this.busy = false,
+    this.hoverDanger = false,
   });
 
   final String label;
@@ -25,13 +26,23 @@ class PiliSettingsButton extends StatelessWidget {
   final IconData? icon;
   final bool busy;
 
+  /// When true on a [PiliSettingsButtonVariant.secondary] button, hovering
+  /// transitions softly to a low-saturation warning red tint.
+  final bool hoverDanger;
+
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
+    final danger = dark ? const Color(0xFFE07A7A) : const Color(0xFFB84A4A);
     Color background(Set<WidgetState> states) {
       if (onPressed == null) return Colors.transparent;
       final hovered = states.contains(WidgetState.hovered);
+      if (variant == PiliSettingsButtonVariant.secondary &&
+          hoverDanger &&
+          hovered) {
+        return danger.withValues(alpha: dark ? 0.14 : 0.08);
+      }
       return switch (variant) {
         PiliSettingsButtonVariant.secondary =>
           dark
@@ -56,6 +67,11 @@ class PiliSettingsButton extends StatelessWidget {
         return cs.onSurfaceVariant.withValues(alpha: 0.45);
       }
       final hovered = states.contains(WidgetState.hovered);
+      if (variant == PiliSettingsButtonVariant.secondary &&
+          hoverDanger &&
+          hovered) {
+        return danger;
+      }
       return switch (variant) {
         PiliSettingsButtonVariant.secondary =>
           dark
@@ -71,6 +87,12 @@ class PiliSettingsButton extends StatelessWidget {
 
     BorderSide border(Set<WidgetState> states) {
       final hovered = states.contains(WidgetState.hovered);
+      if (onPressed != null &&
+          variant == PiliSettingsButtonVariant.secondary &&
+          hoverDanger &&
+          hovered) {
+        return BorderSide(color: danger.withValues(alpha: dark ? 0.34 : 0.24));
+      }
       return switch (variant) {
         PiliSettingsButtonVariant.secondary => BorderSide(
           color: dark

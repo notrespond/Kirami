@@ -5,7 +5,7 @@ Copyright: Huawei Device Co., Ltd.
 
 HarmonyOS Sans is published by Huawei for free commercial use. Refer to
 Huawei's official font download page and font license/terms for the governing
-terms. This notice records the exact files bundled with Kirami.
+terms. This notice records the exact files bundled with PiliPala.
 
 | File | Weight | SHA-256 |
 |---|---|---|

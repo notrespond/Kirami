@@ -1,4 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+
+import 'matte_popover.dart';
 
 class PiliPopoverMenuItem<T> {
   const PiliPopoverMenuItem({
@@ -74,7 +77,7 @@ class _PiliPopoverMenuState<T> extends State<PiliPopoverMenu<T>>
   late final CurvedAnimation _curve;
   bool _open = false;
   bool _above = false;
-  double _dx = 0;
+  Offset _followerOffset = Offset.zero;
   double _maxHeight = _maxMenuHeight;
 
   @override
@@ -82,13 +85,13 @@ class _PiliPopoverMenuState<T> extends State<PiliPopoverMenu<T>>
     super.initState();
     _controller = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 150),
-      reverseDuration: const Duration(milliseconds: 120),
+      duration: kMattePopoverEnterDuration,
+      reverseDuration: kMattePopoverExitDuration,
     )..addStatusListener(_handleAnimationStatus);
     _curve = CurvedAnimation(
       parent: _controller,
-      curve: Curves.easeOutCubic,
-      reverseCurve: Curves.easeInCubic,
+      curve: kMattePopoverEnterCurve,
+      reverseCurve: kMattePopoverExitCurve,
     );
   }
 
@@ -144,7 +147,17 @@ class _PiliPopoverMenuState<T> extends State<PiliPopoverMenu<T>>
     _maxHeight = available.clamp(120.0, _maxMenuHeight).toDouble();
     final maxLeft = screen.width - widget.width - 8;
     final left = origin.dx.clamp(8.0, maxLeft < 8 ? 8.0 : maxLeft);
-    _dx = left - origin.dx;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final snappedLeft = snapPopoverCoordinate(left, dpr);
+    final verticalAnchor = _above
+        ? origin.dy - widget.offset.dy
+        : origin.dy + target.size.height + widget.offset.dy;
+    final snappedAnchor = snapPopoverCoordinate(verticalAnchor, dpr);
+    _followerOffset = Offset(
+      snappedLeft - origin.dx,
+      snappedAnchor -
+          (_above ? origin.dy : origin.dy + target.size.height),
+    );
     setState(() => _open = true);
     if (!_portal.isShowing) {
       _portal.show();
@@ -201,6 +214,9 @@ class _PiliPopoverMenuState<T> extends State<PiliPopoverMenu<T>>
   Widget _buildOverlay(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final frameInset = snapPopoverCoordinate(7.0, dpr);
+    final shellPadding = (frameInset - 1.0).clamp(0.0, double.infinity);
     final shellColor = dark ? const Color(0xFF1B1B1F) : Colors.white;
     final borderColor = dark
         ? Colors.white.withValues(alpha: 0.10)
@@ -222,12 +238,14 @@ class _PiliPopoverMenuState<T> extends State<PiliPopoverMenu<T>>
           ),
         ],
       ),
-      padding: const EdgeInsets.all(6),
+      padding: EdgeInsets.all(shellPadding),
       child: Material(
         color: Colors.transparent,
         child: ConstrainedBox(
           constraints: BoxConstraints(
-            maxHeight: (_maxHeight - 12).clamp(0.0, double.infinity).toDouble(),
+            maxHeight: (_maxHeight - frameInset * 2)
+                .clamp(0.0, double.infinity)
+                .toDouble(),
           ),
           child: SingleChildScrollView(
             child: Column(
@@ -277,9 +295,9 @@ class _PiliPopoverMenuState<T> extends State<PiliPopoverMenu<T>>
                                 : Colors.transparent,
                             borderRadius: BorderRadius.circular(8),
                           ),
-                          child: Opacity(
-                            opacity: item.opacity,
-                            child: Row(
+                          child: _maybeDimRow(
+                            item.opacity,
+                            Row(
                               children: [
                                 if (item.icon != null) ...[
                                   Icon(
@@ -305,6 +323,9 @@ class _PiliPopoverMenuState<T> extends State<PiliPopoverMenu<T>>
                                     style: TextStyle(
                                       fontSize: 12.5,
                                       fontWeight: FontWeight.w500,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
                                       color: item.selected
                                           ? cs.primary
                                           : item.enabled
@@ -367,28 +388,75 @@ class _PiliPopoverMenuState<T> extends State<PiliPopoverMenu<T>>
             showWhenUnlinked: false,
             targetAnchor: _above ? Alignment.topLeft : Alignment.bottomLeft,
             followerAnchor: _above ? Alignment.bottomLeft : Alignment.topLeft,
-            offset: Offset(_dx, _above ? -widget.offset.dy : widget.offset.dy),
-            child: AnimatedBuilder(
+            offset: _followerOffset,
+            child: MattePopoverFade(
               animation: _curve,
-              builder: (context, child) {
-                final value = _curve.value;
-                return Opacity(
-                  opacity: value.clamp(0.0, 1.0),
-                  child: Transform.scale(
-                    scale: 0.96 + 0.04 * value,
-                    filterQuality: FilterQuality.medium,
-                    alignment: _above
-                        ? Alignment.bottomCenter
-                        : Alignment.topCenter,
-                    child: child,
-                  ),
-                );
-              },
-              child: RepaintBoundary(child: menu),
+              child: RepaintBoundary(
+                child: _above
+                    ? _PixelSnappedHeight(devicePixelRatio: dpr, child: menu)
+                    : menu,
+              ),
             ),
           ),
         ],
       ),
     );
+  }
+}
+
+Widget _maybeDimRow(double opacity, Widget child) {
+  if (opacity >= 1.0) return child;
+  return Opacity(opacity: opacity, child: child);
+}
+
+/// Rounds the laid-out height up to whole physical pixels so an upward-flipped
+/// popover anchored at its bottom edge still starts its top edge and text rows
+/// on integer physical pixels at fractional Windows DPI scales (e.g. 125%).
+class _PixelSnappedHeight extends SingleChildRenderObjectWidget {
+  const _PixelSnappedHeight({
+    required this.devicePixelRatio,
+    required super.child,
+  });
+
+  final double devicePixelRatio;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderPixelSnappedHeight(devicePixelRatio);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderPixelSnappedHeight renderObject,
+  ) {
+    renderObject.devicePixelRatio = devicePixelRatio;
+  }
+}
+
+class _RenderPixelSnappedHeight extends RenderShiftedBox {
+  _RenderPixelSnappedHeight(this._devicePixelRatio) : super(null);
+
+  double _devicePixelRatio;
+
+  set devicePixelRatio(double value) {
+    if (_devicePixelRatio == value) return;
+    _devicePixelRatio = value;
+    markNeedsLayout();
+  }
+
+  @override
+  void performLayout() {
+    final child = this.child;
+    if (child == null) {
+      size = constraints.smallest;
+      return;
+    }
+    child.layout(constraints, parentUsesSize: true);
+    var height = child.size.height;
+    if (_devicePixelRatio.isFinite && _devicePixelRatio > 0) {
+      height = (height * _devicePixelRatio).ceilToDouble() / _devicePixelRatio;
+    }
+    size = constraints.constrain(Size(child.size.width, height));
+    (child.parentData! as BoxParentData).offset = Offset.zero;
   }
 }

@@ -16,7 +16,6 @@ import 'package:bilipure/providers/app_providers.dart';
 import 'package:bilipure/providers/app_settings_provider.dart';
 import 'package:bilipure/providers/live_providers.dart';
 import 'package:bilipure/core/widgets/pili_toast.dart';
-import 'package:bilipure/ui/widgets/kirami_wordmark.dart';
 import 'package:cookie_jar/cookie_jar.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -62,7 +61,7 @@ void main() {
       );
       desktop.show();
       await tester.pumpAndSettle();
-      expect(find.byType(KiramiWordmark), findsOneWidget);
+      expect(find.text('PiliPala'), findsOneWidget);
       expect(native.size.toSize().width, closeTo(1120, 2));
 
       void check() {

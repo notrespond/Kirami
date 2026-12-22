@@ -10,6 +10,8 @@
 #include <memory>
 
 #include "win32_window.h"
+#include "file_dialog_bridge.h"
+#include "secret_store_bridge.h"
 #include "vip_cookie_bridge.h"
 
 // A window that does nothing but host a Flutter view.
@@ -32,6 +34,8 @@ class FlutterWindow : public Win32Window {
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+  FileDialogBridge* file_dialog_bridge_ = nullptr;
+  SecretStoreBridge* secret_store_bridge_ = nullptr;
   VipCookieBridge* vip_cookie_bridge_ = nullptr;
 
   // Native resize lifecycle + themed erase background.

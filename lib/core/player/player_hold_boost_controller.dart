@@ -18,6 +18,7 @@ class PlayerHoldBoostController extends ChangeNotifier {
     required this.applyRate,
     required this.onShortSeek,
     required this.canBoost,
+    this.keyMatcher,
   });
 
   static const Duration defaultHoldThreshold = Duration(milliseconds: 260);
@@ -31,6 +32,10 @@ class PlayerHoldBoostController extends ChangeNotifier {
   final void Function(double rate) applyRate;
   final VoidCallback onShortSeek;
   final bool Function() canBoost;
+  final bool Function(LogicalKeyboardKey key)? keyMatcher;
+
+  bool _matchesKey(LogicalKeyboardKey key) =>
+      keyMatcher?.call(key) ?? isTargetKey(key);
 
   bool _isRightKeyDown = false;
   bool _isKeyLongPressBoosting = false;
@@ -64,7 +69,7 @@ class PlayerHoldBoostController extends ChangeNotifier {
       }
       return false;
     }
-    if (!isTargetKey(event.logicalKey)) return false;
+    if (!_matchesKey(event.logicalKey)) return false;
 
     if (event is KeyDownEvent) {
       if (hasModifiers) return false;

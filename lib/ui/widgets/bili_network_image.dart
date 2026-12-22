@@ -68,7 +68,7 @@ class BiliNetworkImage extends StatelessWidget {
     this.width,
     this.height,
     this.fit = BoxFit.cover,
-    this.memCacheWidth = 480,
+    this.memCacheWidth,
     this.minDecodeWidth = 0,
     this.borderRadius,
     this.fallback,
@@ -89,9 +89,10 @@ class BiliNetworkImage extends StatelessWidget {
   final double? height;
   final BoxFit fit;
 
-  /// Logical decode width. The actual decode size is multiplied by the device
-  /// pixel ratio so Windows display scaling does not blur the cover.
-  final int memCacheWidth;
+  /// Logical decode width. When omitted, derives from a finite positive [width]
+  /// (clamped to 32..480) or falls back to 360. The actual decode size is
+  /// multiplied by the device pixel ratio so Windows display scaling stays sharp.
+  final int? memCacheWidth;
 
   /// Lower bound for the decoded width, applied after the DPR multiplier.
   final int minDecodeWidth;
@@ -147,9 +148,14 @@ class BiliNetworkImage extends StatelessWidget {
     // Decode at the display resolution instead of letting the cache manager
     // re-encode a PNG copy on disk (the old `maxWidth` path), which was the
     // main reason Bangumi covers felt slow on Windows.
+    final effectiveMemCacheWidth =
+        memCacheWidth ??
+        ((width != null && width!.isFinite && width! > 0)
+            ? width!.ceil().clamp(32, 480)
+            : 360);
     final decodeWidth =
         this.decodeWidth ??
-        math.max(minDecodeWidth, (memCacheWidth * dpr).round());
+        math.max(minDecodeWidth, (effectiveMemCacheWidth * dpr).round());
     final lower = normalized.toLowerCase();
     final provider = CachedNetworkImageProvider(
       normalized,

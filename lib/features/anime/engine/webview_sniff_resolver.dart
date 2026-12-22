@@ -12,13 +12,13 @@ import '../models/anime_stream_models.dart';
 import 'anime_http_client.dart';
 import 'stream_resolver.dart';
 
-const _sniffToken = 'kirami-webview-sniff';
+const _sniffToken = 'pilipala-webview-sniff';
 const _dynamicTimeout = Duration(seconds: 15);
 const _navigationTimeout = Duration(seconds: 6);
 const _clickDelay = Duration(milliseconds: 2800);
 const _mp4Grace = Duration(milliseconds: 600);
 const _unknownGrace = Duration(milliseconds: 1500);
-const _idleTimeout = Duration(minutes: 2);
+const _idleTimeout = Duration(seconds: 30);
 const _virtualWidth = 1280;
 const _virtualHeight = 720;
 const _minMp4Bytes = 1024 * 1024;
@@ -38,6 +38,10 @@ class WebViewSniffResolver implements VideoStreamResolver {
   /// Releases the shared hidden controller when the experimental setting is
   /// turned off. The engine re-creates it lazily on the next sniff.
   static void disposeSharedEngine() => _SniffEngine.instance.dispose();
+
+  /// Releases the hidden WebView2 controller once no sniff task is running
+  /// (for instance when leaving the anime player).
+  static void disposeIfIdle() => _SniffEngine.instance.disposeIfIdle();
 
   static ({bool hasController, bool initializing, bool hasActiveTask})
   get debugStats => (
@@ -390,6 +394,7 @@ class _SniffEngine {
   int _engineEpoch = 0;
   bool _suspended = false;
   bool _nativeMonitorEnabled = false;
+  bool _disposeWhenIdle = false;
   final _blockedUrls = <String>{};
 
   Future<SniffResult> sniff({
@@ -398,8 +403,15 @@ class _SniffEngine {
     required AnimeHttpClient client,
     CancelToken? cancelToken,
   }) async {
+    if (cancelToken?.isCancelled ?? false) {
+      throw const AnimeStreamException('请求已取消');
+    }
+    _disposeWhenIdle = false;
     _idleTimer?.cancel();
     await _preemptActive();
+    if (cancelToken?.isCancelled ?? false) {
+      throw const AnimeStreamException('请求已取消');
+    }
 
     final task = _SniffTask(
       id: ++_sequence,
@@ -409,6 +421,9 @@ class _SniffEngine {
       cancelToken: cancelToken,
     );
     _active = task;
+    cancelToken?.whenCancel.then((_) {
+      _fail(task, const AnimeStreamException('请求已取消'));
+    });
     debugPrint('[anime-sniff] stage=start task=${task.id} url=$pageUrl');
 
     try {
@@ -421,7 +436,12 @@ class _SniffEngine {
           debugPrint('[anime-sniff] resume failed: $error');
         }
       }
-      if (task.done) return await task.completer.future;
+      if (task.done || (cancelToken?.isCancelled ?? false)) {
+        if (!task.done) {
+          _fail(task, const AnimeStreamException('请求已取消'));
+        }
+        return await task.completer.future;
+      }
 
       task.deadlineTimer = Timer(_dynamicTimeout, () {
         _fail(task, const AnimeStreamException('动态嗅探超时（15 秒）'));
@@ -451,10 +471,6 @@ class _SniffEngine {
         if (!task.done && task.candidates.isEmpty) {
           unawaited(_drillIframes(task, controller));
         }
-      });
-
-      cancelToken?.whenCancel.then((_) {
-        _fail(task, const AnimeStreamException('请求已取消'));
       });
 
       try {
@@ -815,6 +831,11 @@ class _SniffEngine {
       }
       if (!stillActive) return;
     }
+    if (_disposeWhenIdle && _active == null) {
+      _disposeWhenIdle = false;
+      dispose();
+      return;
+    }
     unawaited(_resetPage(suspendIfIdle: true));
     _scheduleIdle();
   }
@@ -833,6 +854,11 @@ class _SniffEngine {
       'candidates=${task.candidates.length} $summary',
     );
     if (!task.completer.isCompleted) task.completer.completeError(error);
+    if (_disposeWhenIdle && _active == null) {
+      _disposeWhenIdle = false;
+      dispose();
+      return;
+    }
     unawaited(_resetPage(suspendIfIdle: true));
     _scheduleIdle();
   }
@@ -926,7 +952,16 @@ class _SniffEngine {
     }
   }
 
+  void disposeIfIdle() {
+    if (_active == null) {
+      dispose();
+    } else {
+      _disposeWhenIdle = true;
+    }
+  }
+
   void dispose() {
+    _disposeWhenIdle = false;
     _engineEpoch++;
     _suspended = false;
     _idleTimer?.cancel();
@@ -999,6 +1034,9 @@ class TieredStreamResolver implements VideoStreamResolver {
     AnimeSource source, {
     CancelToken? cancelToken,
   }) async {
+    if (cancelToken?.isCancelled ?? false) {
+      throw const AnimeStreamException('请求已取消');
+    }
     if (sniffEnabled &&
         source.stream.strategy == 'webview_sniff' &&
         !isDirectMediaUrl(episodePageUrl)) {
@@ -1009,11 +1047,19 @@ class TieredStreamResolver implements VideoStreamResolver {
         staticMessage: '',
       );
     }
+    final httpCancel = CancelToken();
+    cancelToken?.whenCancel.then((_) {
+      if (!httpCancel.isCancelled) httpCancel.cancel('cancelled');
+    });
     try {
       return await http
-          .resolve(episodePageUrl, source, cancelToken: cancelToken)
+          .resolve(episodePageUrl, source, cancelToken: httpCancel)
           .timeout(_staticTimeout);
     } on TimeoutException {
+      if (!httpCancel.isCancelled) httpCancel.cancel('static_timeout');
+      if (cancelToken?.isCancelled ?? false) {
+        throw const AnimeStreamException('请求已取消');
+      }
       if (!sniffEnabled) {
         throw const AnimeStreamException(
           '静态解析超时（3.5 秒），当前未开启动态嗅探',
@@ -1028,6 +1074,9 @@ class TieredStreamResolver implements VideoStreamResolver {
         staticMessage: '静态解析超时（3.5 秒）',
       );
     } on AnimeStreamException catch (error) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const AnimeStreamException('请求已取消');
+      }
       if (!error.requiresDynamicSniff) rethrow;
       if (!sniffEnabled) {
         throw AnimeStreamException(

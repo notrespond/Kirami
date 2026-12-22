@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/player/bili_pgc_playback_service.dart';
@@ -12,6 +11,7 @@ import '../danmaku/anime_danmaku_service.dart';
 import '../engine/anime_http_client.dart';
 import '../engine/anime_source_endpoints.dart';
 import '../engine/anime_source_health.dart';
+import '../engine/anime_source_latency_probe.dart';
 import '../engine/anime_source_parser.dart';
 import '../engine/anime_source_store.dart';
 import '../engine/http_stream_resolver.dart';
@@ -22,6 +22,7 @@ import '../metadata/bili_season_service.dart';
 import '../metadata/pili_bili_pgc_adapter.dart';
 import '../models/anime_item.dart';
 import '../models/anime_source.dart';
+import '../models/anime_source_probe.dart';
 import '../models/anime_watch_progress.dart';
 import '../models/bangumi_character_detail.dart';
 import 'anime_progress_store.dart';
@@ -34,6 +35,10 @@ final animeHttpClientProvider = Provider<AnimeHttpClient>(
 
 final animeSourceStoreProvider = Provider<AnimeSourceStore>(
   (ref) => AnimeSourceStore(client: ref.watch(animeHttpClientProvider)),
+);
+
+final animeSourceLatencyProbeProvider = Provider<AnimeSourceLatencyProbe>(
+  (ref) => const AnimeSourceLatencyProbe(),
 );
 
 final animeProgressStoreProvider = Provider<AnimeProgressStore>(
@@ -243,23 +248,46 @@ class AnimeIndexController extends Notifier<AnimeIndexState> {
 class AnimeSourcesState {
   const AnimeSourcesState({
     this.sources = const [],
+    this.sourceOrder = const [],
+    this.probeStates = const {},
+    this.probeProgress,
     this.disabledIds = const {},
     this.lastCheckedAt,
     this.updatedAt,
     this.syncing = false,
-    this.testing = false,
     this.cacheOnly = true,
     this.syncError,
   });
 
   final List<AnimeSource> sources;
+
+  /// Canonical pre-sort order used as the deterministic tie-breaker while the
+  /// display list is re-sorted after each probe result.
+  final List<String> sourceOrder;
+  final Map<String, AnimeSourceProbeState> probeStates;
+  final AnimeProbeProgress? probeProgress;
   final Set<String> disabledIds;
   final DateTime? lastCheckedAt;
   final DateTime? updatedAt;
   final bool syncing;
 
-  /// True while [AnimeSourcesController.testLatency] is running.
-  final bool testing;
+  /// True while any source is actively probing in the current batch.
+  bool get testing =>
+      probeProgress?.isRunning == true ||
+      probeStates.values.any((probe) => probe.isProbing);
+
+  int get probeTotal => probeProgress?.total ?? 0;
+  int get probeCompleted => probeProgress?.completed ?? 0;
+  int get probeEpoch => probeProgress?.epoch ?? 0;
+
+  AnimeSourceProbeState probeStateOf(String id) {
+    final explicit = probeStates[id];
+    if (explicit != null) return explicit;
+    for (final source in sources) {
+      if (source.id == id) return AnimeSourceProbeState.fromSource(source);
+    }
+    return const AnimeSourceProbeState.idle();
+  }
 
   /// True while the displayed list only comes from the local cache.
   final bool cacheOnly;
@@ -276,21 +304,28 @@ class AnimeSourcesState {
 
   AnimeSourcesState copyWith({
     List<AnimeSource>? sources,
+    List<String>? sourceOrder,
+    Map<String, AnimeSourceProbeState>? probeStates,
+    AnimeProbeProgress? probeProgress,
+    bool clearProbeProgress = false,
     Set<String>? disabledIds,
     DateTime? lastCheckedAt,
     DateTime? updatedAt,
     bool? syncing,
-    bool? testing,
     bool? cacheOnly,
     String? syncError,
     bool clearSyncError = false,
   }) => AnimeSourcesState(
     sources: sources ?? this.sources,
+    sourceOrder: sourceOrder ?? this.sourceOrder,
+    probeStates: probeStates ?? this.probeStates,
+    probeProgress: clearProbeProgress
+        ? null
+        : (probeProgress ?? this.probeProgress),
     disabledIds: disabledIds ?? this.disabledIds,
     lastCheckedAt: lastCheckedAt ?? this.lastCheckedAt,
     updatedAt: updatedAt ?? this.updatedAt,
     syncing: syncing ?? this.syncing,
-    testing: testing ?? this.testing,
     cacheOnly: cacheOnly ?? this.cacheOnly,
     syncError: clearSyncError ? null : (syncError ?? this.syncError),
   );
@@ -316,10 +351,16 @@ final animeSourcesProvider =
 class AnimeSourcesController extends AsyncNotifier<AnimeSourcesState> {
   AnimeSourceCache? _cache;
   bool _syncing = false;
-  bool _testing = false;
+  int _probeEpoch = 0;
+
+  /// Monotonic token for the latest probe batch (including cancelled runs).
+  int get probeEpoch => _probeEpoch;
 
   @override
   Future<AnimeSourcesState> build() async {
+    ref.onDispose(() {
+      _probeEpoch++;
+    });
     final store = ref.read(animeSourceStoreProvider);
     final cacheFuture = store.loadCache();
     final localFuture = store.loadLocalCustom();
@@ -353,6 +394,7 @@ class AnimeSourcesController extends AsyncNotifier<AnimeSourcesState> {
   }
 
   Future<AnimeSourceSyncOutcome> syncNow() async {
+    _invalidateProbeRun();
     if (!AnimeSourceEndpoints.isConfigured) {
       return const AnimeSourceSyncOutcome(
         updated: false,
@@ -375,7 +417,12 @@ class AnimeSourcesController extends AsyncNotifier<AnimeSourcesState> {
     if (_syncing) {
       return const AnimeSourceSyncOutcome(updated: false, count: 0);
     }
-    final before = state.asData?.value ?? fallback;
+    _invalidateProbeRun();
+    var before = state.asData?.value ?? fallback;
+    if (before != null &&
+        (before.testing || before.probeProgress != null)) {
+      before = _normalizedStateWithoutProbe(before);
+    }
     if (before == null) {
       return const AnimeSourceSyncOutcome(updated: false, count: 0);
     }
@@ -445,6 +492,7 @@ class AnimeSourcesController extends AsyncNotifier<AnimeSourcesState> {
 
   Future<int> importFromText(String raw) async {
     final parsed = AnimeSourceStore.parseImport(raw);
+    _invalidateProbeRun();
     final current = state.asData?.value;
     if (current == null) {
       throw StateError('源列表尚未加载');
@@ -504,6 +552,7 @@ class AnimeSourcesController extends AsyncNotifier<AnimeSourcesState> {
   }
 
   Future<void> setEnabled(String id, bool enabled) async {
+    _invalidateProbeRun();
     final current = state.asData?.value;
     if (current == null) return;
     final disabled = {...current.disabledIds};
@@ -531,6 +580,7 @@ class AnimeSourcesController extends AsyncNotifier<AnimeSourcesState> {
   }
 
   Future<void> removeLocalSource(String id) async {
+    _invalidateProbeRun();
     final current = state.asData?.value;
     if (current == null) return;
     final target = current.sources.where(
@@ -570,225 +620,171 @@ class AnimeSourcesController extends AsyncNotifier<AnimeSourcesState> {
 
   /// Measures every enabled source from this machine.
   ///
-  /// Concurrency is capped at 4 and every request times out after 10 seconds
-  /// (the same budget as a normal source request). A 6-second cap used to mark
-  /// healthy-but-slow home pages as `-1`, e.g. agedm.io occasionally takes
-  /// ~7.7s to deliver its 140KB home page while searches answer in ~1.6s.
-  /// Successful results are written back to the provider immediately (so the
-  /// picker and manager see them while the test is still running) and then
-  /// persisted to the source cache.
+  /// Concurrency is capped at 4. Each source is measured with the explicit
+  /// timeout/retry budget in [AnimeSourceLatencyProbe] and every finished
+  /// source updates the provider immediately: completed rows show their
+  /// latency/failure right away and re-sort through the shared comparator,
+  /// while the remaining rows keep probing. Starting a new run invalidates the
+  /// previous epoch so late results from the old batch are dropped. Completed
+  /// values are persisted once the whole current batch finishes.
   Future<void> testLatency() async {
-    if (_testing) return;
     final current = state.asData?.value;
-    if (current == null) return;
+    if (current == null || !ref.mounted) return;
     final targets = current.enabledSources;
-    if (targets.isEmpty) return;
-    _testing = true;
-    state = AsyncData(current.copyWith(testing: true));
+    if (targets.isEmpty) {
+      _invalidateProbeRun();
+      return;
+    }
+    final epoch = ++_probeEpoch;
     final client = ref.read(animeHttpClientProvider);
+    final probe = ref.read(animeSourceLatencyProbeProvider);
+    final canonicalOrder = current.sourceOrder.isNotEmpty
+        ? current.sourceOrder
+        : [for (final source in current.sources) source.id];
+    final probes = _probeStatesForSources(current.sources);
+    for (final source in targets) {
+      probes[source.id] = const AnimeSourceProbeState.probing();
+    }
+    final startSources = sortAnimeSourcesByProbe(
+      current.sources,
+      probes,
+      sourceOrder: canonicalOrder,
+    );
+    state = AsyncData(
+      current.copyWith(
+        sources: startSources,
+        sourceOrder: List.unmodifiable(canonicalOrder),
+        probeStates: Map.unmodifiable(probes),
+        probeProgress: AnimeProbeProgress(
+          epoch: epoch,
+          total: targets.length,
+          completed: 0,
+        ),
+      ),
+    );
+
     final queue = [...targets];
     Future<void> worker() async {
       while (queue.isNotEmpty) {
-        if (!ref.mounted) return;
+        if (!ref.mounted || epoch != _probeEpoch) return;
         final source = queue.removeAt(0);
-        final measured = await _measureLatency(client, source);
-        if (!ref.mounted) return;
-        final latest = state.asData?.value;
-        if (latest == null) return;
-        state = AsyncData(
-          latest.copyWith(
-            sources: [
-              for (final item in latest.sources)
-                if (item.id == source.id)
-                  item.withLatency(
-                    measured.latencyMs,
-                    probeError: measured.probeError,
-                    probeDetail: measured.probeDetail,
-                  )
-                else
-                  item,
-            ],
-          ),
-        );
-      }
-    }
-
-    try {
-      await Future.wait([for (var index = 0; index < 3; index++) worker()]);
-    } finally {
-      _testing = false;
-    }
-    if (!ref.mounted) return;
-    final latest = state.asData?.value;
-    if (latest == null) return;
-    state = AsyncData(
-      latest.copyWith(
-        sources: _sortedByLatency(latest.sources),
-        testing: false,
-      ),
-    );
-    await _persistLatency(latest);
-  }
-
-  Future<({int latencyMs, String probeError, String probeDetail})>
-  _measureLatency(AnimeHttpClient client, AnimeSource source) async {
-    final url = source.isMaccms ? source.apiUrl : source.baseUrl;
-    if (url.isEmpty) {
-      return (
-        latencyMs: AnimeSource.latencyTimeout,
-        probeError: 'network',
-        probeDetail: '未配置源地址',
-      );
-    }
-
-    ({String code, String detail}) classify(Object error) {
-      if (error is AnimeHttpException) {
-        if (error.statusCode != null) {
-          return (
-            code: 'http_${error.statusCode}',
-            detail: error.message,
+        AnimeSourceProbeState measured;
+        try {
+          measured = await probe.probe(client, source);
+        } catch (error) {
+          measured = AnimeSourceProbeState.failed(
+            probeError: 'network',
+            probeDetail: '$error',
           );
         }
-        return switch (error.kind) {
-          AnimeHttpErrorKind.timeout => (
-            code: 'timeout',
-            detail: '请求超时（10s）',
-          ),
-          AnimeHttpErrorKind.tls => (
-            code: 'tls',
-            detail: error.message,
-          ),
-          AnimeHttpErrorKind.network => (
-            code: 'network',
-            detail: error.message,
-          ),
-          AnimeHttpErrorKind.httpStatus => (
-            code: 'http',
-            detail: error.message,
-          ),
-          AnimeHttpErrorKind.cancelled => (
-            code: 'cancelled',
-            detail: error.message,
-          ),
-          AnimeHttpErrorKind.other => (
-            code: error.message.contains('超时') ? 'timeout' : 'network',
-            detail: error.message,
-          ),
-        };
-      }
-      if (error is TimeoutException) {
-        return (code: 'timeout', detail: '请求超时');
-      }
-      return (code: 'network', detail: '$error');
-    }
-
-    Future<({int? latencyMs, String probeError, String probeDetail})> probe(
-      Duration timeout, {
-      bool allowFastRetry = false,
-    }) async {
-      final stopwatch = Stopwatch()..start();
-      try {
-        await client.get(
-          url,
-          headers: source.headers,
-          timeout: timeout,
-          verifySsl: source.verifySsl,
+        if (!ref.mounted || epoch != _probeEpoch) return;
+        final latest = state.asData?.value;
+        if (latest == null) return;
+        final nextProbes = Map<String, AnimeSourceProbeState>.of(
+          latest.probeStates,
         );
-        stopwatch.stop();
-        // 0 ms would be indistinguishable from 未测速 in the saved cache.
-        final elapsed = stopwatch.elapsedMilliseconds;
-        return (
-          latencyMs: elapsed <= 0 ? 1 : elapsed,
-          probeError: '',
-          probeDetail: '',
-        );
-      } on AnimeHttpException catch (error) {
-        stopwatch.stop();
-        if (allowFastRetry &&
-            error.retryable &&
-            stopwatch.elapsedMilliseconds < 4000) {
-          rethrow;
+        nextProbes[source.id] = measured;
+        final nextSources = [
+          for (final item in latest.sources)
+            if (item.id == source.id)
+              item.withLatency(
+                measured.latencyMs,
+                probeError: measured.probeError,
+                probeDetail: measured.probeDetail,
+              )
+            else
+              item,
+        ];
+        final nextOrder = latest.sourceOrder.isNotEmpty
+            ? latest.sourceOrder
+            : canonicalOrder;
+        final progress = latest.probeProgress;
+        AnimeProbeProgress? nextProgress;
+        var clearProgress = false;
+        if (progress != null && progress.epoch == epoch) {
+          final advanced = progress.advanced();
+          if (advanced.isRunning) {
+            nextProgress = advanced;
+          } else {
+            clearProgress = true;
+          }
+        } else {
+          clearProgress = true;
         }
-        final classified = classify(error);
-        debugPrint(
-          '[anime-latency] ${source.id} ($url) '
-          'error=${classified.code} detail=${classified.detail} '
-          'elapsed=${stopwatch.elapsedMilliseconds}ms',
+        final sorted = sortAnimeSourcesByProbe(
+          nextSources,
+          nextProbes,
+          sourceOrder: nextOrder,
         );
-        return (
-          latencyMs: null,
-          probeError: classified.code,
-          probeDetail: classified.detail,
-        );
-      } catch (error) {
-        stopwatch.stop();
-        final classified = classify(error);
-        debugPrint(
-          '[anime-latency] ${source.id} ($url) '
-          'error=${classified.code} detail=${classified.detail} '
-          'elapsed=${stopwatch.elapsedMilliseconds}ms',
-        );
-        return (
-          latencyMs: null,
-          probeError: classified.code,
-          probeDetail: classified.detail,
+        state = AsyncData(
+          latest.copyWith(
+            sources: sorted,
+            sourceOrder: List.unmodifiable(nextOrder),
+            probeStates: Map.unmodifiable(nextProbes),
+            probeProgress: nextProgress,
+            clearProbeProgress: clearProgress,
+          ),
         );
       }
     }
 
-    ({int? latencyMs, String probeError, String probeDetail}) first;
-    try {
-      first = await probe(const Duration(seconds: 10), allowFastRetry: true);
-    } on AnimeHttpException catch (error) {
-      // Retry once on fast transient failures (e.g. cold socket reset).
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-      try {
-        first = await probe(const Duration(seconds: 10));
-      } catch (retryError) {
-        final classified = classify(retryError);
-        return (
-          latencyMs: AnimeSource.latencyTimeout,
-          probeError: classified.code,
-          probeDetail: classified.detail,
-        );
-      }
-      if (first.latencyMs == null && first.probeError.isEmpty) {
-        final classified = classify(error);
-        return (
-          latencyMs: AnimeSource.latencyTimeout,
-          probeError: classified.code,
-          probeDetail: classified.detail,
-        );
-      }
-    }
-    final firstMs = first.latencyMs;
-    if (firstMs == null) {
-      return (
-        latencyMs: AnimeSource.latencyTimeout,
-        probeError: first.probeError,
-        probeDetail: first.probeDetail,
-      );
-    }
-
-    // The first request pays cold DNS/TCP/TLS setup; re-measure once on the
-    // warmed keep-alive connection so the first test matches subsequent runs.
-    try {
-      final warm = await probe(const Duration(seconds: 6));
-      final warmMs = warm.latencyMs;
-      if (warmMs == null) {
-        return (latencyMs: firstMs, probeError: '', probeDetail: '');
-      }
-      return (
-        latencyMs: warmMs < firstMs ? warmMs : firstMs,
-        probeError: '',
-        probeDetail: '',
-      );
-    } catch (_) {
-      return (latencyMs: firstMs, probeError: '', probeDetail: '');
-    }
+    final workerCount = targets.length < 4 ? targets.length : 4;
+    await Future.wait([for (var index = 0; index < workerCount; index++) worker()]);
+    if (!ref.mounted || epoch != _probeEpoch) return;
+    final latest = state.asData?.value;
+    if (latest == null) return;
+    await _persistLatency(latest, epoch);
   }
 
-  Future<void> _persistLatency(AnimeSourcesState latest) async {
+  /// Synchronously invalidates the active probe batch without writing provider
+  /// state. Use this when provider mutation is disallowed (for example widget
+  /// dispose), then call [cancelLatencyTest] once mutation is safe to restore
+  /// the idle button/rows. Late callbacks from the old epoch are dropped
+  /// immediately, even before the scheduled cancel runs.
+  void discardLatencyTest() {
+    _probeEpoch++;
+  }
+
+  /// Cancels the active probe batch and restores each probing row to its last
+  /// persisted state. Late callbacks from the cancelled epoch are ignored.
+  void cancelLatencyTest() => _invalidateProbeRun();
+
+  Map<String, AnimeSourceProbeState> _probeStatesForSources(
+    Iterable<AnimeSource> sources,
+  ) => {
+    for (final source in sources)
+      source.id: AnimeSourceProbeState.fromSource(source),
+  };
+
+  AnimeSourcesState _normalizedStateWithoutProbe(AnimeSourcesState current) {
+    final probes = _probeStatesForSources(current.sources);
+    final order = current.sourceOrder.isNotEmpty
+        ? current.sourceOrder
+        : [for (final source in current.sources) source.id];
+    final sorted = sortAnimeSourcesByProbe(
+      current.sources,
+      probes,
+      sourceOrder: order,
+    );
+    return current.copyWith(
+      sources: sorted,
+      sourceOrder: List.unmodifiable(order),
+      probeStates: Map.unmodifiable(probes),
+      clearProbeProgress: true,
+    );
+  }
+
+  void _invalidateProbeRun() {
+    _probeEpoch++;
+    if (!ref.mounted) return;
+    final current = state.asData?.value;
+    if (current == null) return;
+    if (!current.testing && current.probeProgress == null) return;
+    state = AsyncData(_normalizedStateWithoutProbe(current));
+  }
+
+  Future<void> _persistLatency(AnimeSourcesState latest, int epoch) async {
+    if (!ref.mounted || epoch != _probeEpoch) return;
     final store = ref.read(animeSourceStoreProvider);
     final cloud = [
       for (final source in latest.sources)
@@ -805,24 +801,16 @@ class AnimeSourcesController extends AsyncNotifier<AnimeSourcesState> {
       updatedAt: base?.updatedAt ?? latest.updatedAt,
       lastCheckedAt: base?.lastCheckedAt ?? latest.lastCheckedAt,
     );
-    _cache = cache;
     try {
       await store.saveCache(cache);
+      if (!ref.mounted || epoch != _probeEpoch) return;
       await store.saveLocalCustom(local);
+      if (!ref.mounted || epoch != _probeEpoch) return;
+      _cache = cache;
     } catch (_) {
       // A failed cache write must not discard the measured values in memory.
+      if (ref.mounted && epoch == _probeEpoch) _cache = cache;
     }
-  }
-
-  static List<AnimeSource> _sortedByLatency(List<AnimeSource> sources) {
-    final indexed = sources.asMap().entries.toList()
-      ..sort((a, b) {
-        final latencyA = a.value.latencyMs > 0 ? a.value.latencyMs : 0x7fffffff;
-        final latencyB = b.value.latencyMs > 0 ? b.value.latencyMs : 0x7fffffff;
-        if (latencyA != latencyB) return latencyA.compareTo(latencyB);
-        return a.key.compareTo(b.key);
-      });
-    return [for (final entry in indexed) entry.value];
   }
 
   AnimeSourcesState _compose({
@@ -841,8 +829,16 @@ class AnimeSourcesController extends AsyncNotifier<AnimeSourcesState> {
       for (final source in [...local, ...cloud])
         if (seen.add(source.id)) source,
     ];
+    final order = [for (final source in merged) source.id];
+    final probes = _probeStatesForSources(merged);
     return AnimeSourcesState(
-      sources: _sortedByLatency(merged),
+      sources: sortAnimeSourcesByProbe(
+        merged,
+        probes,
+        sourceOrder: order,
+      ),
+      sourceOrder: List.unmodifiable(order),
+      probeStates: Map.unmodifiable(probes),
       disabledIds: Set.unmodifiable(disabled),
       lastCheckedAt: lastCheckedAt,
       updatedAt: updatedAt,

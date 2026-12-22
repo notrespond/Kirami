@@ -132,13 +132,7 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
                 key: const Key('history-sync'),
                 tooltip: syncState.syncing ? '正在同步云端历史' : '同步云端历史',
                 onPressed: syncState.syncing ? null : _syncNow,
-                icon: syncState.syncing
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: PiliLoader.micro(),
-                      )
-                    : const Icon(Icons.sync_rounded, size: 18),
+                icon: _SpinningSyncIcon(syncing: syncState.syncing),
               ),
             ],
             const SizedBox(width: 8),
@@ -289,6 +283,72 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
   }
 }
 
+class _SpinningSyncIcon extends StatefulWidget {
+  const _SpinningSyncIcon({required this.syncing});
+
+  final bool syncing;
+
+  @override
+  State<_SpinningSyncIcon> createState() => _SpinningSyncIconState();
+}
+
+class _SpinningSyncIconState extends State<_SpinningSyncIcon>
+    with SingleTickerProviderStateMixin {
+  static const _period = Duration(milliseconds: 900);
+  late final AnimationController _controller;
+  late final Animation<double> _turns;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(vsync: this, duration: _period);
+    // Icons.sync_rounded arrows curve counter-clockwise, so negative turns
+    // rotate naturally in the direction of the arrows.
+    _turns = Tween<double>(begin: 0, end: -1).animate(_controller);
+    if (widget.syncing) _controller.repeat();
+  }
+
+  @override
+  void didUpdateWidget(covariant _SpinningSyncIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.syncing == widget.syncing) return;
+    if (widget.syncing) {
+      _controller.repeat();
+      return;
+    }
+    final remaining = (1 - _controller.value) * _period.inMilliseconds;
+    final milliseconds = remaining.round().clamp(140, _period.inMilliseconds);
+    _controller
+        .animateTo(
+          1,
+          duration: Duration(milliseconds: milliseconds),
+          curve: Curves.easeOutCubic,
+        )
+        .whenCompleteOrCancel(() {
+          if (mounted && !widget.syncing) _controller.value = 0;
+        });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return RotationTransition(
+      turns: _turns,
+      child: Icon(
+        Icons.sync_rounded,
+        size: 18,
+        color: widget.syncing ? cs.primary : null,
+      ),
+    );
+  }
+}
+
 class _HistoryRow extends StatelessWidget {
   const _HistoryRow({
     required this.item,
@@ -326,7 +386,7 @@ class _HistoryRow extends StatelessWidget {
                       Positioned.fill(
                         child: BiliNetworkImage(
                           url: item.coverUrl,
-                          memCacheWidth: 520,
+                          memCacheWidth: 320,
                           borderRadius: BorderRadius.circular(8),
                         ),
                       ),

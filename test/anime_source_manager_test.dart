@@ -1,6 +1,7 @@
 import 'package:bilipure/core/theme/app_theme.dart';
 import 'package:bilipure/core/widgets/pili_loader.dart';
 import 'package:bilipure/features/anime/models/anime_source.dart';
+import 'package:bilipure/features/anime/models/anime_source_probe.dart';
 import 'package:bilipure/features/anime/state/anime_providers.dart';
 import 'package:bilipure/features/anime/ui/anime_rule_manager_dialog.dart';
 import 'package:flutter/material.dart';
@@ -26,17 +27,84 @@ class _StreamingSourcesController extends AnimeSourcesController {
         apiUrl: 'https://slow.example/api.php/provide/vod/',
       ),
     ],
-    testing: true,
+    sourceOrder: ['fast', 'slow'],
+    probeStates: {
+      'fast': AnimeSourceProbeState.probing(),
+      'slow': AnimeSourceProbeState.probing(),
+    },
+    probeProgress: AnimeProbeProgress(epoch: 1, total: 2, completed: 0),
   );
 
   void finishFast() {
     final current = state.requireValue;
+    final probes = Map<String, AnimeSourceProbeState>.of(current.probeStates)
+      ..['fast'] = const AnimeSourceProbeState.reachable(88);
+    final sources = [
+      for (final source in current.sources)
+        if (source.id == 'fast') source.withLatency(88) else source,
+    ];
+    final progress = current.probeProgress!;
+    final next = progress.advanced();
     state = AsyncData(
       current.copyWith(
-        sources: [
-          for (final source in current.sources)
-            if (source.id == 'fast') source.withLatency(88) else source,
-        ],
+        sources: sortAnimeSourcesByProbe(
+          sources,
+          probes,
+          sourceOrder: current.sourceOrder,
+        ),
+        probeStates: Map.unmodifiable(probes),
+        probeProgress: next.isRunning ? next : null,
+        clearProbeProgress: !next.isRunning,
+      ),
+    );
+  }
+}
+
+class _ReorderSourcesController extends AnimeSourcesController {
+  @override
+  Future<AnimeSourcesState> build() async => const AnimeSourcesState(
+    sources: [
+      AnimeSource(
+        id: 'a',
+        name: '源 A',
+        type: AnimeSourceType.maccmsJson,
+        apiUrl: 'https://a.example/api.php/provide/vod/',
+      ),
+      AnimeSource(
+        id: 'b',
+        name: '源 B',
+        type: AnimeSourceType.maccmsJson,
+        apiUrl: 'https://b.example/api.php/provide/vod/',
+      ),
+    ],
+    sourceOrder: ['a', 'b'],
+    probeStates: {
+      'a': AnimeSourceProbeState.probing(),
+      'b': AnimeSourceProbeState.probing(),
+    },
+    probeProgress: AnimeProbeProgress(epoch: 1, total: 2, completed: 0),
+  );
+
+  void finish(String id, int latencyMs) {
+    final current = state.requireValue;
+    final probes = Map<String, AnimeSourceProbeState>.of(current.probeStates)
+      ..[id] = AnimeSourceProbeState.reachable(latencyMs);
+    final sources = [
+      for (final source in current.sources)
+        if (source.id == id) source.withLatency(latencyMs) else source,
+    ];
+    final progress = current.probeProgress!;
+    final next = progress.advanced();
+    state = AsyncData(
+      current.copyWith(
+        sources: sortAnimeSourcesByProbe(
+          sources,
+          probes,
+          sourceOrder: current.sourceOrder,
+        ),
+        probeStates: Map.unmodifiable(probes),
+        probeProgress: next.isRunning ? next : null,
+        clearProbeProgress: !next.isRunning,
       ),
     );
   }
@@ -44,6 +112,7 @@ class _StreamingSourcesController extends AnimeSourcesController {
 
 class _FakeSourcesController extends AnimeSourcesController {
   int testCalls = 0;
+  int cancelCalls = 0;
 
   @override
   Future<AnimeSourcesState> build() async => const AnimeSourcesState(
@@ -92,13 +161,33 @@ class _FakeSourcesController extends AnimeSourcesController {
         baseUrl: 'https://slowest.example',
       ),
     ],
+    sourceOrder: ['fast', 'unknown', 'timeout', 'blocked', 'slow', 'slowest'],
     cacheOnly: false,
   );
 
   @override
   Future<void> testLatency() async {
     testCalls++;
-    state = AsyncData(state.requireValue.copyWith(testing: true));
+    final current = state.requireValue;
+    state = AsyncData(
+      current.copyWith(
+        probeStates: {
+          for (final source in current.sources)
+            source.id: const AnimeSourceProbeState.probing(),
+        },
+        probeProgress: AnimeProbeProgress(
+          epoch: testCalls,
+          total: current.enabledCount,
+          completed: 0,
+        ),
+      ),
+    );
+  }
+
+  @override
+  void cancelLatencyTest() {
+    cancelCalls++;
+    super.cancelLatencyTest();
   }
 }
 
@@ -149,7 +238,9 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('test button starts a latency run once', (tester) async {
+  testWidgets('test button restarts probing and reports live progress', (
+    tester,
+  ) async {
     final controller = _FakeSourcesController();
     await tester.pumpWidget(_app(controller));
     await tester.tap(find.text('打开'));
@@ -160,11 +251,13 @@ void main() {
 
     expect(controller.testCalls, 1);
     expect(find.text('测速中'), findsOneWidget);
-    // The button is disabled while testing, so a second tap cannot start a
-    // concurrent run.
-    await tester.tap(find.text('测速中'), warnIfMissed: false);
+    expect(find.text('0/6'), findsOneWidget);
+    // Tapping again starts a fresh batch; the controller invalidates the old
+    // epoch, so late callbacks cannot pollute the new run.
+    await tester.tap(find.text('测速中'));
     await tester.pump();
-    expect(controller.testCalls, 1);
+    expect(controller.testCalls, 2);
+    expect(find.text('0/6'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -198,8 +291,10 @@ void main() {
     controller.finishFast();
     await tester.pump();
 
-    // The slow row keeps the very same loader state (no rebuild reset), and
-    // its row position is untouched while another source finishes.
+    // The finished row shows its latency immediately while the slow row keeps
+    // the very same loader state and the top progress advances to 1/2.
+    expect(find.text('88ms'), findsOneWidget);
+    expect(find.text('1/2'), findsOneWidget);
     expect(tester.state(slowSpinner), same(slowState));
     expect(tester.state(buttonSpinner), same(buttonState));
     expect(find.text('测速中'), findsOneWidget);
@@ -259,6 +354,58 @@ void main() {
     expect(after.left, before.left);
     expect(after.width, before.width);
     expect(after.top, before.top);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('finished rows move into latency order while spinner rows keep state', (
+    tester,
+  ) async {
+    final controller = _ReorderSourcesController();
+    await tester.pumpWidget(_app(controller));
+    await tester.tap(find.text('打开'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final aRow = find.byKey(const ValueKey('source-a'));
+    final bRow = find.byKey(const ValueKey('source-b'));
+    expect(tester.getTopLeft(aRow).dy, lessThan(tester.getTopLeft(bRow).dy));
+    final aSpinner = find.descendant(
+      of: aRow,
+      matching: find.byType(PiliLoader),
+    );
+    final aSpinnerState = tester.state(aSpinner);
+
+    controller.finish('b', 60);
+    await tester.pump();
+    expect(tester.getTopLeft(bRow).dy, lessThan(tester.getTopLeft(aRow).dy));
+    expect(find.descendant(of: bRow, matching: find.text('60ms')), findsOneWidget);
+    expect(tester.state(aSpinner), same(aSpinnerState));
+    expect(find.text('1/2'), findsOneWidget);
+
+    controller.finish('a', 20);
+    await tester.pump();
+    expect(tester.getTopLeft(aRow).dy, lessThan(tester.getTopLeft(bRow).dy));
+    expect(find.descendant(of: aRow, matching: find.text('20ms')), findsOneWidget);
+    expect(find.text('测速'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('closing the manager cancels the active probe batch', (
+    tester,
+  ) async {
+    final controller = _FakeSourcesController();
+    await tester.pumpWidget(_app(controller));
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('测速'));
+    await tester.pump();
+    expect(find.text('测速中'), findsOneWidget);
+
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('源管理'), findsNothing);
+    expect(controller.cancelCalls, 1);
+    expect(controller.state.requireValue.testing, isFalse);
     expect(tester.takeException(), isNull);
   });
 }

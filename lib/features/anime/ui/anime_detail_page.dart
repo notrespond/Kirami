@@ -12,6 +12,9 @@ import '../../../ui/widgets/bili_network_image.dart';
 
 import 'package:bilipure/core/widgets/pili_toast.dart';
 
+import '../../../models/bangumi_channel.dart';
+import '../../../providers/account_provider.dart';
+import '../../../providers/home_channel_providers.dart';
 import '../../../ui/widgets/content_state.dart';
 import '../../../ui/widgets/skeleton/bili_matte_skeleton.dart';
 import '../../../ui/widgets/skeleton/delayed_skeleton_switcher.dart';
@@ -23,6 +26,7 @@ import '../models/anime_subject_detail.dart';
 import '../models/anime_watch_progress.dart';
 import '../models/bangumi_character_detail.dart';
 import '../pgc_navigation.dart';
+import '../state/anime_follow_actions.dart';
 import '../state/anime_providers.dart';
 import 'anime_source_picker.dart';
 import 'anime_staff_display.dart';
@@ -48,8 +52,6 @@ class _AnimeDetailPageState extends ConsumerState<AnimeDetailPage> {
   int _generation = 0;
 
   AnimeItem get _item => widget.request.item;
-
-  String get _favoriteKey => 'catalog:${_item.key}';
 
   @override
   void initState() {
@@ -170,48 +172,6 @@ class _AnimeDetailPageState extends ConsumerState<AnimeDetailPage> {
       }
     }
     return null;
-  }
-
-  void _toggleFollow(List<AnimeWatchProgress> records) {
-    final controller = ref.read(animeProgressProvider.notifier);
-    final existing = records
-        .where((record) => record.key == _favoriteKey && record.followed)
-        .firstOrNull;
-    if (existing != null) {
-      controller.remove(_favoriteKey);
-      PiliToast.show(
-        context,
-        '已取消追番',
-        kind: PiliToastKind.success,
-        action: PiliToastAction(
-          label: '撤销',
-          onPressed: () => controller.recordProgress(existing),
-        ),
-      );
-      return;
-    }
-    final record = AnimeWatchProgress(
-      key: _favoriteKey,
-      kind: 'catalog',
-      title: _item.title,
-      coverUrl: _item.coverUrl,
-      seasonId: _item.seasonId,
-      ruleId: _item.ruleId ?? '',
-      ruleName: _item.ruleName ?? '',
-      detailUrl: _item.detailUrl ?? '',
-      followed: true,
-      updatedAt: DateTime.now(),
-    );
-    controller.recordProgress(record);
-    PiliToast.show(
-      context,
-      '已追番「${_item.title}」',
-      kind: PiliToastKind.success,
-      action: PiliToastAction(
-        label: '撤销',
-        onPressed: () => controller.remove(_favoriteKey),
-      ),
-    );
   }
 
   void _play(List<AnimeWatchProgress> records) {
@@ -352,6 +312,11 @@ class _AnimeDetailPageState extends ConsumerState<AnimeDetailPage> {
     final records =
         ref.watch(animeProgressProvider).asData?.value ??
         const <AnimeWatchProgress>[];
+    final account = ref.watch(accountProvider).asData?.value;
+    final accountFollowed = account == null
+        ? const <FollowedBangumi>[]
+        : (ref.watch(bangumiFollowProvider).asData?.value.items ??
+              const <FollowedBangumi>[]);
     final detail = _detail;
     // Shared clock for the cover placeholders. It only runs while a cover is
     // actually loading, so a fully loaded page requests no extra frames.
@@ -367,7 +332,7 @@ class _AnimeDetailPageState extends ConsumerState<AnimeDetailPage> {
                   ? _errorView()
                   : detail == null
                   ? const SizedBox.shrink()
-                  : _content(detail, records),
+                  : _content(detail, records, accountFollowed),
             ),
           ),
         ],
@@ -436,10 +401,16 @@ class _AnimeDetailPageState extends ConsumerState<AnimeDetailPage> {
     );
   }
 
-  Widget _content(AnimeSubjectDetail detail, List<AnimeWatchProgress> records) {
+  Widget _content(
+    AnimeSubjectDetail detail,
+    List<AnimeWatchProgress> records,
+    List<FollowedBangumi> accountFollowed,
+  ) {
     final watch = _watchRecord(records);
-    final followed = records.any(
-      (record) => record.key == _favoriteKey && record.followed,
+    final followed = isAnimeFollowed(
+      records,
+      _item,
+      accountFollowed: accountFollowed,
     );
     return SingleChildScrollView(
       controller: _scroll,
@@ -450,7 +421,7 @@ class _AnimeDetailPageState extends ConsumerState<AnimeDetailPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _hero(detail, records, watch, followed),
+              _hero(detail, records, watch, followed, accountFollowed),
               if (detail.summary.trim().isNotEmpty) ...[
                 const SizedBox(height: 24),
                 _summarySection(detail),
@@ -479,6 +450,7 @@ class _AnimeDetailPageState extends ConsumerState<AnimeDetailPage> {
     List<AnimeWatchProgress> records,
     AnimeWatchProgress? watch,
     bool followed,
+    List<FollowedBangumi> accountFollowed,
   ) {
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -488,7 +460,13 @@ class _AnimeDetailPageState extends ConsumerState<AnimeDetailPage> {
           placeholderUrl: _item.coverUrl,
           fallback: Theme.of(context).colorScheme.surfaceContainerHigh,
         );
-        final info = _heroInfo(detail, records, watch, followed);
+        final info = _heroInfo(
+          detail,
+          records,
+          watch,
+          followed,
+          accountFollowed,
+        );
         if (!wide) {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -516,6 +494,7 @@ class _AnimeDetailPageState extends ConsumerState<AnimeDetailPage> {
     List<AnimeWatchProgress> records,
     AnimeWatchProgress? watch,
     bool followed,
+    List<FollowedBangumi> accountFollowed,
   ) {
     final cs = Theme.of(context).colorScheme;
     final meta = <String>[
@@ -601,7 +580,14 @@ class _AnimeDetailPageState extends ConsumerState<AnimeDetailPage> {
               child: const Text('切换播放源'),
             ),
             OutlinedButton(
-              onPressed: () => _toggleFollow(records),
+              onPressed: () => unawaited(
+                toggleAnimeFollow(
+                  context,
+                  ref,
+                  _item,
+                  accountFollowed: accountFollowed,
+                ),
+              ),
               style: _actionStyle(border: true),
               child: Text(followed ? '已追番' : '追番'),
             ),

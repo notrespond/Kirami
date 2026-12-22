@@ -31,6 +31,8 @@ import '../../features/anime/ui/anime_detail_page.dart';
 import '../../features/anime/ui/anime_home_page.dart';
 import '../../features/anime/ui/anime_player_page.dart';
 import '../../features/anime/ui/character_detail_page.dart';
+import '../../core/player/video_link.dart';
+import 'app_route_observer.dart';
 import 'kirami_page_transitions.dart';
 import 'pili_player_route.dart';
 
@@ -104,10 +106,19 @@ CustomTransitionPage<void> _playerPage(
 
 final routerProvider = Provider<GoRouter>((ref) {
   final router = GoRouter(
+    observers: [appRouteObserver],
     routes: [
       ShellRoute(
-        builder: (context, state, child) =>
-            AppShell(location: state.uri.path, child: child),
+        builder: (context, state, child) {
+          final currentPlayerBvid = state.uri.path == '/player'
+              ? extractBvid(state.uri.queryParameters['bvid'] ?? '')
+              : null;
+          return AppShell(
+            location: state.uri.path,
+            currentPlayerBvid: currentPlayerBvid,
+            child: child,
+          );
+        },
         routes: [
           GoRoute(
             path: '/',

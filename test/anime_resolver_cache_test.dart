@@ -36,6 +36,7 @@ class _FakeClient extends AnimeHttpClient {
 class _CountingResolver implements VideoStreamResolver {
   int calls = 0;
   Completer<AnimeResolvedStream>? gate;
+  final List<CancelToken?> cancelTokens = [];
 
   @override
   Future<AnimeResolvedStream> resolve(
@@ -44,6 +45,7 @@ class _CountingResolver implements VideoStreamResolver {
     CancelToken? cancelToken,
   }) {
     calls++;
+    cancelTokens.add(cancelToken);
     final pending = gate;
     if (pending != null) return pending.future;
     return Future<AnimeResolvedStream>.value(
@@ -328,4 +330,65 @@ void main() {
     expect((await joined).url, 'https://cdn.example.com/1.m3u8');
     expect(resolver.calls, 1);
   });
+
+  test(
+    'cancelling all callers cancels the shared underlying resolve',
+    () async {
+      final resolver = _CountingResolver();
+      resolver.gate = Completer<AnimeResolvedStream>();
+      final parser = AnimeSourceParser(
+        _FakeClient((url) async => _response(url, '')),
+        resolver: resolver,
+      );
+      final firstToken = CancelToken();
+      final secondToken = CancelToken();
+      final first = parser.resolveStream(
+        _maccmsSource,
+        _episode,
+        cancelToken: firstToken,
+      );
+      final second = parser.resolveStream(
+        _maccmsSource,
+        _episode,
+        cancelToken: secondToken,
+      );
+      expect(resolver.calls, 1);
+      expect(parser.debugStreamInflightLength, 1);
+
+      firstToken.cancel('caller-1');
+      await expectLater(
+        first,
+        throwsA(
+          isA<AnimeStreamException>().having(
+            (error) => error.message,
+            'message',
+            '请求已取消',
+          ),
+        ),
+      );
+      expect(resolver.cancelTokens.single?.isCancelled, isFalse);
+      expect(parser.debugStreamInflightLength, 1);
+
+      secondToken.cancel('caller-2');
+      await expectLater(
+        second,
+        throwsA(
+          isA<AnimeStreamException>().having(
+            (error) => error.message,
+            'message',
+            '请求已取消',
+          ),
+        ),
+      );
+      expect(resolver.cancelTokens.single?.isCancelled, isTrue);
+      expect(parser.debugStreamInflightLength, 0);
+
+      resolver.gate!.complete(
+        const AnimeResolvedStream(
+          url: 'https://cdn.example.com/1.m3u8',
+          kind: AnimeStreamKind.hls,
+        ),
+      );
+    },
+  );
 }

@@ -1,20 +1,18 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-
-import '../../../core/widgets/pili_loader.dart';
-
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/widgets/pili_loader.dart';
 import '../../../models/live_room.dart';
 import '../../../providers/account_provider.dart';
+import '../../../providers/ambient_glow_provider.dart';
 import '../../../providers/live_providers.dart';
-import '../../widgets/bili_filter_chip.dart';
 import '../../widgets/bili_network_image.dart';
 import '../../widgets/content_state.dart';
 import '../../widgets/kirami_refresh_button.dart';
-import '../../widgets/live_pulse_dot.dart';
 import '../../widgets/live_room_card.dart';
+import '../../widgets/media_card_hover.dart';
 
 const _liveAreas = [
   ('all', '全部'),
@@ -28,8 +26,14 @@ const _liveAreas = [
   ('knowledge', '知识'),
 ];
 
-const _contentPadding = 28.0;
 const _maxContentWidth = 1360.0;
+const _gridCrossAxisSpacing = 16.0;
+const _gridMainAxisSpacing = 22.0;
+const _followedCardWidth = 248.0;
+const _followedGap = 14.0;
+const _followedRunSpacing = 18.0;
+const _followedCardPadding = kMediaCardHoverPadding;
+const _stickyHeaderHeight = 108.0;
 
 class LivePage extends ConsumerStatefulWidget {
   const LivePage({super.key});
@@ -38,15 +42,26 @@ class LivePage extends ConsumerStatefulWidget {
   ConsumerState<LivePage> createState() => _LivePageState();
 }
 
-class _LivePageState extends ConsumerState<LivePage> {
+class _LivePageState extends ConsumerState<LivePage>
+    with SingleTickerProviderStateMixin {
   final _scroll = ScrollController();
+  late final AnimationController _feedFade;
+  late final CurvedAnimation _feedFadeCurved;
   bool _loadingMore = false;
   String _area = 'all';
-  int? _heroRoomId;
 
   @override
   void initState() {
     super.initState();
+    _feedFade = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 140),
+      value: 1,
+    );
+    _feedFadeCurved = CurvedAnimation(
+      parent: _feedFade,
+      curve: Curves.easeOutCubic,
+    );
     _scroll.addListener(() {
       if (_scroll.position.extentAfter < 400) _loadMore();
     });
@@ -54,6 +69,8 @@ class _LivePageState extends ConsumerState<LivePage> {
 
   @override
   void dispose() {
+    _feedFadeCurved.dispose();
+    _feedFade.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -65,6 +82,19 @@ class _LivePageState extends ConsumerState<LivePage> {
     _loadingMore = true;
     await ref.read(liveRoomsProvider.notifier).loadMore();
     if (mounted) _loadingMore = false;
+  }
+
+  void _selectArea(String next) {
+    if (_area == next) return;
+    setState(() => _area = next);
+    _feedFade.forward(from: 0);
+  }
+
+  String _selectedAreaLabel() {
+    for (final area in _liveAreas) {
+      if (area.$1 == _area) return area.$2;
+    }
+    return '热门直播';
   }
 
   String _areaKey(LiveRoom room) {
@@ -96,220 +126,485 @@ class _LivePageState extends ConsumerState<LivePage> {
     return 'ent';
   }
 
+  int _columnCountFor(double width) {
+    if (width >= 1180) return 5;
+    if (width >= 900) return 4;
+    if (width >= 640) return 3;
+    return 2;
+  }
+
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     final state = ref.watch(liveRoomsProvider);
     final value = state.asData?.value;
     final account = ref.watch(accountProvider).asData?.value;
     final followed = account == null ? null : ref.watch(followedLiveProvider);
     final rooms = value?.rooms ?? const <LiveRoom>[];
-    final filtered = _area == 'all'
-        ? rooms
-        : rooms.where((room) => _areaKey(room) == _area).toList();
-    final heroRooms = rooms.take(4).toList();
-    final hero = heroRooms.isEmpty
-        ? null
-        : heroRooms.firstWhere(
-            (room) => room.roomId == _heroRoomId,
-            orElse: () => heroRooms.first,
-          );
-    final followedRooms = followed?.asData?.value ?? const <LiveRoom>[];
+    final rawFollowed = followed?.asData?.value ?? const <LiveRoom>[];
+
+    // Deduplicate followed rooms first, then filter and deduplicate the main
+    // stream so no roomId ever renders more than once on the same screen.
+    final uniqueFollowed = <LiveRoom>[];
+    final followedIds = <int>{};
+    for (final room in rawFollowed) {
+      if (room.roomId > 0 && followedIds.add(room.roomId)) {
+        uniqueFollowed.add(room);
+      }
+    }
+    final showFollowed =
+        _area == 'all' && account != null && uniqueFollowed.isNotEmpty;
+    final shownRoomIds = <int>{
+      if (showFollowed)
+        for (final room in uniqueFollowed) room.roomId,
+    };
+    final filtered = <LiveRoom>[];
+    for (final room in rooms) {
+      if (room.roomId <= 0) continue;
+      if (_area != 'all' && _areaKey(room) != _area) continue;
+      if (shownRoomIds.add(room.roomId)) {
+        filtered.add(room);
+      }
+    }
 
     return Scaffold(
       backgroundColor: Colors.transparent,
-      body: TweenAnimationBuilder<double>(
-        duration: const Duration(milliseconds: 320),
-        curve: const Cubic(0.2, 0, 0, 1),
-        tween: Tween(begin: 0, end: 1),
-        builder: (context, value, child) => Opacity(
-          opacity: value,
-          child: Transform.translate(
-            offset: Offset(0, 12 * (1 - value)),
-            child: child,
-          ),
-        ),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: _maxContentWidth),
-            child: RefreshIndicator(
-              onRefresh: () => ref.read(liveRoomsProvider.notifier).refresh(),
-              child: CustomScrollView(
-                controller: _scroll,
-                physics: const AlwaysScrollableScrollPhysics(),
-                slivers: [
-                  SliverPadding(
-                    padding: const EdgeInsets.fromLTRB(
-                      _contentPadding,
-                      28,
-                      _contentPadding,
-                      14,
-                    ),
-                    sliver: SliverToBoxAdapter(
-                      child: _Header(
-                        onlineCount: rooms.length,
+      body: LayoutBuilder(
+        builder: (context, viewport) {
+          final horizontalPadding = viewport.maxWidth < 520 ? 16.0 : 28.0;
+          final headerBg = cs.surfaceContainerLow;
+          return Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: _maxContentWidth),
+              child: RefreshIndicator(
+                onRefresh: () async {
+                  final tasks = <Future<Object?>>[
+                    ref.read(liveRoomsProvider.notifier).refresh(),
+                  ];
+                  if (account != null) {
+                    ref.invalidate(followedLiveProvider);
+                  }
+                  await Future.wait(tasks);
+                },
+                child: CustomScrollView(
+                  controller: _scroll,
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  slivers: [
+                    SliverPersistentHeader(
+                      pinned: true,
+                      delegate: _LiveStickyHeaderDelegate(
+                        height: _stickyHeaderHeight,
+                        horizontalPadding: horizontalPadding,
+                        backgroundColor: headerBg,
+                        selectedArea: _area,
+                        refreshing: value?.refreshing ?? false,
                         onRefresh: value == null
                             ? null
-                            : () => ref
-                                  .read(liveRoomsProvider.notifier)
-                                  .refresh(),
-                        refreshing: value?.refreshing ?? false,
+                            : () {
+                                ref.read(liveRoomsProvider.notifier).refresh();
+                                if (account != null) {
+                                  ref.invalidate(followedLiveProvider);
+                                }
+                              },
+                        onSelectArea: _selectArea,
                       ),
                     ),
-                  ),
-                  if (followedRooms.isNotEmpty)
-                    SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(
-                        _contentPadding,
-                        0,
-                        _contentPadding,
-                        14,
-                      ),
-                      sliver: SliverToBoxAdapter(
-                        child: _FollowedLiveStrip(
-                          rooms: followedRooms,
-                          onOpenRoom: (room) =>
-                              context.push('/live/${room.roomId}', extra: room),
-                        ),
-                      ),
-                    ),
-                  if (state.isLoading && value == null)
-                    const SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: Center(child: PiliLoader.page()),
-                    )
-                  else if (state.hasError && value == null)
-                    SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: ContentState(
-                        icon: Icons.wifi_off_rounded,
-                        title: '直播列表加载失败',
-                        description: state.error?.toString() ?? '请稍后重试。',
-                        action: FilledButton.tonalIcon(
-                          onPressed: () => ref.invalidate(liveRoomsProvider),
-                          icon: const Icon(Icons.refresh_rounded, size: 18),
-                          label: const Text('重试'),
-                        ),
-                      ),
-                    )
-                  else if (value != null && rooms.isEmpty)
-                    const SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: ContentState(
-                        icon: Icons.live_tv_outlined,
-                        title: '暂无直播',
-                        description: '当前没有可用的直播房间。',
-                      ),
-                    )
-                  else if (value != null) ...[
-                    if (hero != null)
+                    if (showFollowed)
                       SliverPadding(
-                        padding: const EdgeInsets.fromLTRB(
-                          _contentPadding,
-                          0,
-                          _contentPadding,
-                          18,
+                        padding: EdgeInsets.fromLTRB(
+                          horizontalPadding,
+                          8,
+                          horizontalPadding,
+                          24,
                         ),
                         sliver: SliverToBoxAdapter(
-                          child: _LiveHeroStage(
-                            rooms: heroRooms,
-                            active: hero,
-                            onSelect: (room) =>
-                                setState(() => _heroRoomId = room.roomId),
-                            onOpen: (room) => context.push(
+                          child: _FollowedLiveSection(
+                            rooms: uniqueFollowed,
+                            onOpenRoom: (room) => context.push(
                               '/live/${room.roomId}',
                               extra: room,
                             ),
                           ),
                         ),
                       ),
-                    SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(
-                        _contentPadding,
-                        0,
-                        _contentPadding,
-                        14,
-                      ),
-                      sliver: SliverToBoxAdapter(
-                        child: _AreaFilters(
-                          selected: _area,
-                          onSelect: (value) => setState(() => _area = value),
-                        ),
-                      ),
-                    ),
-                    if (value.refreshError != null)
-                      SliverPadding(
-                        padding: const EdgeInsets.fromLTRB(
-                          _contentPadding,
-                          0,
-                          _contentPadding,
-                          10,
-                        ),
-                        sliver: SliverToBoxAdapter(
-                          child: Text(
-                            value.refreshError!,
-                            style: TextStyle(
-                              color: Theme.of(context).colorScheme.error,
-                              fontSize: 12,
-                            ),
+                    if (state.isLoading && value == null)
+                      const SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: Center(child: PiliLoader.page()),
+                      )
+                    else if (state.hasError && value == null)
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: ContentState(
+                          icon: Icons.wifi_off_rounded,
+                          title: '直播列表加载失败',
+                          description: state.error?.toString() ?? '请稍后重试。',
+                          action: FilledButton.tonalIcon(
+                            onPressed: () => ref.invalidate(liveRoomsProvider),
+                            icon: const Icon(Icons.refresh_rounded, size: 18),
+                            label: const Text('重试'),
                           ),
                         ),
-                      ),
-                    if (filtered.isEmpty)
+                      )
+                    else if (value != null && rooms.isEmpty)
                       const SliverFillRemaining(
                         hasScrollBody: false,
                         child: ContentState(
                           icon: Icons.live_tv_outlined,
-                          title: '该分区暂无直播',
-                          description: '切换其他分区或稍后刷新。',
+                          title: '暂无直播',
+                          description: '当前没有可用的直播房间。',
                         ),
                       )
-                    else
+                    else if (value != null) ...[
                       SliverPadding(
-                        padding: const EdgeInsets.fromLTRB(
-                          _contentPadding,
+                        padding: EdgeInsets.fromLTRB(
+                          horizontalPadding,
+                          showFollowed ? 0 : 8,
+                          horizontalPadding,
                           12,
-                          _contentPadding,
-                          24,
                         ),
-                        sliver: SliverGrid.builder(
-                          gridDelegate:
-                              const SliverGridDelegateWithMaxCrossAxisExtent(
-                                maxCrossAxisExtent: 300,
-                                mainAxisSpacing: 20,
-                                crossAxisSpacing: 18,
-                                childAspectRatio: 1.18,
+                        sliver: SliverToBoxAdapter(
+                          child: Row(
+                            children: [
+                              Text(
+                                _area == 'all'
+                                    ? '热门直播'
+                                    : _selectedAreaLabel(),
+                                style: const TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
-                          itemCount: filtered.length,
-                          itemBuilder: (context, index) {
-                            final room = filtered[index];
-                            return LiveRoomCard(
-                              key: ValueKey('live-room-${room.roomId}'),
-                              room: room,
-                              onTap: () => context.push(
-                                '/live/${room.roomId}',
-                                extra: room,
-                              ),
-                            );
-                          },
+                            ],
+                          ),
                         ),
                       ),
-                    if (value.loadingMore)
-                      const SliverToBoxAdapter(
-                        child: Padding(
-                          padding: EdgeInsets.only(bottom: 24),
-                          child: Center(
-                            child: SizedBox(
-                              width: 22,
-                              height: 22,
-                              child: PiliLoader.micro(),
+                      if (value.refreshError != null)
+                        SliverPadding(
+                          padding: EdgeInsets.fromLTRB(
+                            horizontalPadding,
+                            0,
+                            horizontalPadding,
+                            10,
+                          ),
+                          sliver: SliverToBoxAdapter(
+                            child: Text(
+                              value.refreshError!,
+                              style: TextStyle(color: cs.error, fontSize: 12),
                             ),
                           ),
                         ),
-                      )
-                    else if (!value.hasMore)
-                      const SliverToBoxAdapter(child: SizedBox(height: 24)),
+                      SliverFadeTransition(
+                        opacity: _feedFadeCurved,
+                        sliver: filtered.isEmpty
+                            ? SliverFillRemaining(
+                                hasScrollBody: false,
+                                child: ContentState(
+                                  icon: Icons.live_tv_outlined,
+                                  title: _area == 'all'
+                                      ? '暂无更多直播'
+                                      : '该分区暂无直播',
+                                  description: _area == 'all'
+                                      ? '当前热门直播均已在关注在播中展示，可稍后刷新。'
+                                      : '切换其他分区或稍后刷新。',
+                                ),
+                              )
+                            : SliverPadding(
+                                padding: EdgeInsets.fromLTRB(
+                                  horizontalPadding,
+                                  0,
+                                  horizontalPadding,
+                                  24,
+                                ),
+                                sliver: SliverLayoutBuilder(
+                                  builder: (context, constraints) {
+                                    final columns = _columnCountFor(
+                                      constraints.crossAxisExtent,
+                                    );
+                                    final cardWidth =
+                                        (constraints.crossAxisExtent -
+                                            _gridCrossAxisSpacing *
+                                                (columns - 1)) /
+                                        columns;
+                                    return SliverGrid.builder(
+                                      gridDelegate:
+                                          SliverGridDelegateWithFixedCrossAxisCount(
+                                            crossAxisCount: columns,
+                                            mainAxisSpacing:
+                                                _gridMainAxisSpacing,
+                                            crossAxisSpacing:
+                                                _gridCrossAxisSpacing,
+                                            mainAxisExtent:
+                                                LiveRoomCard.estimatedHeight(
+                                                  cardWidth,
+                                                ),
+                                          ),
+                                      itemCount: filtered.length,
+                                      itemBuilder: (context, index) {
+                                        final room = filtered[index];
+                                        return LiveRoomCard(
+                                          key: ValueKey(room.roomId),
+                                          room: room,
+                                          onTap: () => context.push(
+                                            '/live/${room.roomId}',
+                                            extra: room,
+                                          ),
+                                        );
+                                      },
+                                    );
+                                  },
+                                ),
+                              ),
+                      ),
+                      if (value.loadingMore)
+                        const SliverToBoxAdapter(
+                          child: Padding(
+                            padding: EdgeInsets.only(bottom: 24),
+                            child: Center(
+                              child: SizedBox(
+                                width: 22,
+                                height: 22,
+                                child: PiliLoader.micro(),
+                              ),
+                            ),
+                          ),
+                        )
+                      else if (!value.hasMore)
+                        const SliverToBoxAdapter(child: SizedBox(height: 24)),
+                    ],
                   ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _LiveStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
+  const _LiveStickyHeaderDelegate({
+    required this.height,
+    required this.horizontalPadding,
+    required this.backgroundColor,
+    required this.selectedArea,
+    required this.refreshing,
+    required this.onRefresh,
+    required this.onSelectArea,
+  });
+
+  final double height;
+  final double horizontalPadding;
+  final Color backgroundColor;
+  final String selectedArea;
+  final bool refreshing;
+  final VoidCallback? onRefresh;
+  final ValueChanged<String> onSelectArea;
+
+  @override
+  double get minExtent => height;
+
+  @override
+  double get maxExtent => height;
+
+  @override
+  Widget build(
+    BuildContext context,
+    double shrinkOffset,
+    bool overlapsContent,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    return ColoredBox(
+      key: const Key('live-sticky-header'),
+      color: backgroundColor,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          horizontalPadding,
+          20,
+          horizontalPadding,
+          12,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SizedBox(
+              height: 32,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  const Text(
+                    '直播中心',
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.2,
+                    ),
+                  ),
+                  const Spacer(),
+                  KiramiRefreshButton(
+                    loading: refreshing,
+                    iconSize: 18,
+                    buttonSize: 32,
+                    borderRadius: BorderRadius.circular(16),
+                    hoverBorderRadius: BorderRadius.circular(16),
+                    backgroundColor: cs.surfaceContainerHigh,
+                    label: null,
+                    tooltip: '刷新直播',
+                    onPressed: onRefresh,
+                  ),
                 ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 32,
+              child: _AreaCapsuleRail(
+                selected: selectedArea,
+                onSelect: onSelectArea,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  bool shouldRebuild(covariant _LiveStickyHeaderDelegate oldDelegate) =>
+      oldDelegate.height != height ||
+      oldDelegate.horizontalPadding != horizontalPadding ||
+      oldDelegate.backgroundColor != backgroundColor ||
+      oldDelegate.selectedArea != selectedArea ||
+      oldDelegate.refreshing != refreshing ||
+      oldDelegate.onRefresh != onRefresh ||
+      oldDelegate.onSelectArea != onSelectArea;
+}
+
+class _AreaCapsuleRail extends StatefulWidget {
+  const _AreaCapsuleRail({required this.selected, required this.onSelect});
+
+  final String selected;
+  final ValueChanged<String> onSelect;
+
+  @override
+  State<_AreaCapsuleRail> createState() => _AreaCapsuleRailState();
+}
+
+class _AreaCapsuleRailState extends State<_AreaCapsuleRail> {
+  final _scroll = ScrollController();
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _onPointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent || !_scroll.hasClients) return;
+    if (_scroll.position.maxScrollExtent <= 0) return;
+    final delta = event.scrollDelta.dy != 0
+        ? event.scrollDelta.dy
+        : event.scrollDelta.dx;
+    _scroll.jumpTo(
+      (_scroll.offset + delta).clamp(0.0, _scroll.position.maxScrollExtent),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      onPointerSignal: _onPointerSignal,
+      child: SingleChildScrollView(
+        controller: _scroll,
+        scrollDirection: Axis.horizontal,
+        physics: const ClampingScrollPhysics(),
+        child: Row(
+          children: [
+            for (var i = 0; i < _liveAreas.length; i++) ...[
+              if (i > 0) const SizedBox(width: 8),
+              _LiveAreaPill(
+                key: Key('live-area-${_liveAreas[i].$1}'),
+                label: _liveAreas[i].$2,
+                selected: widget.selected == _liveAreas[i].$1,
+                onTap: () => widget.onSelect(_liveAreas[i].$1),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _LiveAreaPill extends StatefulWidget {
+  const _LiveAreaPill({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_LiveAreaPill> createState() => _LiveAreaPillState();
+}
+
+class _LiveAreaPillState extends State<_LiveAreaPill> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final radius = BorderRadius.circular(_hover ? 10 : 16);
+    final unselectedBg = _hover
+        ? Color.alphaBlend(
+            cs.onSurface.withValues(alpha: dark ? 0.08 : 0.06),
+            cs.surfaceContainerHigh,
+          )
+        : cs.surfaceContainerHigh;
+    final bg = widget.selected ? cs.primaryContainer : unselectedBg;
+    final fg = widget.selected
+        ? cs.onPrimaryContainer
+        : (_hover ? cs.onSurface : cs.onSurfaceVariant);
+
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 160),
+      curve: Curves.easeOutCubic,
+      height: 32,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(color: bg, borderRadius: radius),
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: widget.onTap,
+          onHover: (value) {
+            if (_hover != value) setState(() => _hover = value);
+          },
+          borderRadius: radius,
+          hoverColor: Colors.transparent,
+          highlightColor: Colors.transparent,
+          focusColor: Colors.transparent,
+          splashColor: cs.onSurface.withValues(alpha: 0.06),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            child: Center(
+              child: Text(
+                widget.label,
+                maxLines: 1,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.0,
+                  fontWeight: widget.selected
+                      ? FontWeight.w600
+                      : FontWeight.w500,
+                  color: fg,
+                ),
               ),
             ),
           ),
@@ -319,82 +614,20 @@ class _LivePageState extends ConsumerState<LivePage> {
   }
 }
 
-class _Header extends StatelessWidget {
-  const _Header({
-    required this.onlineCount,
-    required this.onRefresh,
-    required this.refreshing,
-  });
-
-  final int onlineCount;
-  final VoidCallback? onRefresh;
-  final bool refreshing;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        const Text(
-          '直播中心',
-          style: TextStyle(
-            fontSize: 16,
-            fontWeight: FontWeight.w600,
-            letterSpacing: 0.2,
-          ),
-        ),
-        const SizedBox(width: 10),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-          decoration: BoxDecoration(
-            color: cs.secondaryContainer,
-            borderRadius: BorderRadius.circular(6),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const LivePulseDot(),
-              const SizedBox(width: 6),
-              Text(
-                '$onlineCount 个正在直播',
-                style: TextStyle(
-                  fontSize: 10.5,
-                  color: cs.onSecondaryContainer,
-                ),
-              ),
-            ],
-          ),
-        ),
-        const Spacer(),
-        KiramiRefreshButton(
-          loading: refreshing,
-          iconSize: 18,
-          label: null,
-          tooltip: '刷新直播',
-          onPressed: onRefresh,
-        ),
-      ],
-    );
-  }
-}
-
-/// Full-width strip of followed channels that are live right now.
-///
-/// Default state is a single horizontally scrollable row that also accepts the
-/// mouse wheel; tapping 展开全部 switches to a wrapped grid so nothing is
-/// truncated.
-class _FollowedLiveStrip extends StatefulWidget {
-  const _FollowedLiveStrip({required this.rooms, required this.onOpenRoom});
+/// Frameless horizontal preview strip for followed streamers who are live right
+/// now. Controls (`<`, `>`, `展开全部`) appear only when the row actually
+/// overflows the available width.
+class _FollowedLiveSection extends StatefulWidget {
+  const _FollowedLiveSection({required this.rooms, required this.onOpenRoom});
 
   final List<LiveRoom> rooms;
   final ValueChanged<LiveRoom> onOpenRoom;
 
   @override
-  State<_FollowedLiveStrip> createState() => _FollowedLiveStripState();
+  State<_FollowedLiveSection> createState() => _FollowedLiveSectionState();
 }
 
-class _FollowedLiveStripState extends State<_FollowedLiveStrip> {
+class _FollowedLiveSectionState extends State<_FollowedLiveSection> {
   final _scroll = ScrollController();
   bool _expanded = false;
 
@@ -418,8 +651,8 @@ class _FollowedLiveStripState extends State<_FollowedLiveStrip> {
   }
 
   void _onPointerSignal(PointerSignalEvent event) {
-    if (event is! PointerScrollEvent) return;
-    if (!_scroll.hasClients) return;
+    if (event is! PointerScrollEvent || !_scroll.hasClients) return;
+    if (_scroll.position.maxScrollExtent <= 0) return;
     final delta = event.scrollDelta.dy != 0
         ? event.scrollDelta.dy
         : event.scrollDelta.dx;
@@ -432,162 +665,180 @@ class _FollowedLiveStripState extends State<_FollowedLiveStrip> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final rooms = widget.rooms;
-    return Container(
-      key: const Key('followed-live-strip'),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainer,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      foregroundDecoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: cs.outlineVariant,
-          width: 1.5,
-          strokeAlign: BorderSide.strokeAlignInside,
-        ),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Row(
-                  children: [
-                    const LivePulseDot(size: 7),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        '正在直播的关注主播 (${rooms.length})',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxWidth = constraints.maxWidth;
+        final collapsedCardWidth = maxWidth < _followedCardWidth
+            ? maxWidth
+            : _followedCardWidth;
+        final totalRowWidth =
+            rooms.length * collapsedCardWidth +
+            (rooms.length - 1) * _followedGap;
+        final overflows = totalRowWidth > maxWidth + 0.5;
+        final showControls = overflows || _expanded;
+
+        final expandedColumns = ((maxWidth + _followedGap) /
+                (_followedCardWidth + _followedGap))
+            .floor()
+            .clamp(1, rooms.length);
+        final expandedCardWidth = expandedColumns == 1
+            ? maxWidth
+            : (maxWidth - (expandedColumns - 1) * _followedGap - 0.1) /
+                  expandedColumns;
+        final cardWidth = _expanded ? expandedCardWidth : collapsedCardWidth;
+
+        // Share one Wrap tree across collapsed and expanded modes so card
+        // keys and Element states survive the toggle without first-row jump.
+        final cardWrap = Wrap(
+          spacing: _followedGap,
+          runSpacing: _followedRunSpacing,
+          children: [
+            for (final room in rooms)
+              _FollowedLiveCard(
+                key: ValueKey('followed-live-card-${room.roomId}'),
+                width: cardWidth,
+                room: room,
+                onTap: () => widget.onOpenRoom(room),
               ),
-              if (!_expanded) ...[
-                _StripArrow(
-                  key: const Key('followed-live-prev'),
-                  icon: Icons.chevron_left_rounded,
-                  onTap: () => _scrollBy(-220),
+          ],
+        );
+
+        return Column(
+          key: const Key('followed-live-strip'),
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: kLiveIndicatorCoral,
+                    shape: BoxShape.circle,
+                  ),
+                  child: SizedBox(width: 6, height: 6),
                 ),
-                const SizedBox(width: 2),
-                _StripArrow(
-                  key: const Key('followed-live-next'),
-                  icon: Icons.chevron_right_rounded,
-                  onTap: () => _scrollBy(220),
+                const SizedBox(width: 8),
+                const Text(
+                  '关注在播',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                 ),
                 const SizedBox(width: 6),
-              ],
-              KeyedSubtree(
-                key: const Key('followed-live-expand'),
-                child: _ExpandButton(
-                  expanded: _expanded,
-                  count: rooms.length,
-                  onTap: () => setState(() => _expanded = !_expanded),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          if (_expanded)
-            Wrap(
-              spacing: 10,
-              runSpacing: 8,
-              children: [
-                for (final room in rooms)
-                  _FollowedLiveChip(
-                    room: room,
-                    onTap: () => widget.onOpenRoom(room),
+                Container(
+                  height: 18,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(9),
                   ),
+                  child: Text(
+                    '${rooms.length}',
+                    style: TextStyle(
+                      fontSize: 11,
+                      height: 1.0,
+                      fontWeight: FontWeight.w500,
+                      color: cs.onSurfaceVariant,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                const Spacer(),
+                if (showControls) ...[
+                  if (!_expanded) ...[
+                    _StripArrowButton(
+                      key: const Key('followed-live-prev'),
+                      icon: Icons.chevron_left_rounded,
+                      onTap: () =>
+                          _scrollBy(-(collapsedCardWidth + _followedGap) * 2),
+                    ),
+                    const SizedBox(width: 6),
+                    _StripArrowButton(
+                      key: const Key('followed-live-next'),
+                      icon: Icons.chevron_right_rounded,
+                      onTap: () =>
+                          _scrollBy((collapsedCardWidth + _followedGap) * 2),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  _StripExpandButton(
+                    key: const Key('followed-live-expand'),
+                    expanded: _expanded,
+                    onTap: () => setState(() => _expanded = !_expanded),
+                  ),
+                ],
               ],
-            )
-          else
-            SizedBox(
-              height: 32,
-              child: Listener(
-                onPointerSignal: _onPointerSignal,
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    final width = constraints.maxWidth;
-                    final fadeStart = width > 28 ? (width - 28) / width : 0.0;
-                    return ShaderMask(
-                      blendMode: BlendMode.dstIn,
-                      shaderCallback: (bounds) => LinearGradient(
-                        begin: Alignment.centerLeft,
-                        end: Alignment.centerRight,
-                        colors: const [
-                          Colors.white,
-                          Colors.white,
-                          Colors.transparent,
-                        ],
-                        stops: [0, fadeStart, 1],
-                      ).createShader(bounds),
-                      child: SingleChildScrollView(
-                        controller: _scroll,
-                        scrollDirection: Axis.horizontal,
-                        physics: const ClampingScrollPhysics(),
-                        child: Row(
-                          children: [
-                            for (final room in rooms) ...[
-                              _FollowedLiveChip(
-                                room: room,
-                                onTap: () => widget.onOpenRoom(room),
-                              ),
-                              const SizedBox(width: 10),
-                            ],
-                          ],
-                        ),
-                      ),
-                    );
-                  },
+            ),
+            const SizedBox(height: 10),
+            ClipRect(
+              child: AnimatedSize(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topLeft,
+                child: Listener(
+                  onPointerSignal: _expanded ? null : _onPointerSignal,
+                  child: SingleChildScrollView(
+                    controller: _scroll,
+                    scrollDirection: _expanded
+                        ? Axis.vertical
+                        : Axis.horizontal,
+                    physics: _expanded
+                        ? const NeverScrollableScrollPhysics()
+                        : const ClampingScrollPhysics(),
+                    child: cardWrap,
+                  ),
                 ),
               ),
             ),
-        ],
-      ),
+          ],
+        );
+      },
     );
   }
 }
 
-class _StripArrow extends StatefulWidget {
-  const _StripArrow({super.key, required this.icon, required this.onTap});
+class _StripArrowButton extends StatefulWidget {
+  const _StripArrowButton({super.key, required this.icon, required this.onTap});
 
   final IconData icon;
   final VoidCallback onTap;
 
   @override
-  State<_StripArrow> createState() => _StripArrowState();
+  State<_StripArrowButton> createState() => _StripArrowButtonState();
 }
 
-class _StripArrowState extends State<_StripArrow> {
+class _StripArrowButtonState extends State<_StripArrowButton> {
   bool _hover = false;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          width: 22,
-          height: 22,
-          decoration: BoxDecoration(
-            color: _hover ? cs.surfaceContainerHigh : Colors.transparent,
-            borderRadius: BorderRadius.circular(6),
-          ),
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final radius = BorderRadius.circular(_hover ? 8 : 13);
+    final bg = _hover
+        ? Color.alphaBlend(
+            cs.onSurface.withValues(alpha: dark ? 0.08 : 0.06),
+            cs.surfaceContainerHigh,
+          )
+        : cs.surfaceContainerHigh;
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 140),
+      curve: Curves.easeOutCubic,
+      width: 26,
+      height: 26,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(color: bg, borderRadius: radius),
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: widget.onTap,
+          onHover: (value) {
+            if (_hover != value) setState(() => _hover = value);
+          },
+          borderRadius: radius,
+          hoverColor: Colors.transparent,
+          highlightColor: Colors.transparent,
+          focusColor: Colors.transparent,
+          splashColor: cs.onSurface.withValues(alpha: 0.06),
           child: Icon(
             widget.icon,
             size: 16,
@@ -599,58 +850,76 @@ class _StripArrowState extends State<_StripArrow> {
   }
 }
 
-class _ExpandButton extends StatefulWidget {
-  const _ExpandButton({
+class _StripExpandButton extends StatefulWidget {
+  const _StripExpandButton({
+    super.key,
     required this.expanded,
-    required this.count,
     required this.onTap,
   });
 
   final bool expanded;
-  final int count;
   final VoidCallback onTap;
 
   @override
-  State<_ExpandButton> createState() => _ExpandButtonState();
+  State<_StripExpandButton> createState() => _StripExpandButtonState();
 }
 
-class _ExpandButtonState extends State<_ExpandButton> {
+class _StripExpandButtonState extends State<_StripExpandButton> {
   bool _hover = false;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          height: 22,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          decoration: BoxDecoration(
-            color: _hover ? cs.surfaceContainerHigh : cs.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: cs.outlineVariant),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                widget.expanded ? '收起' : '展开全部 (${widget.count})',
-                style: const TextStyle(fontSize: 10.5),
-              ),
-              const SizedBox(width: 3),
-              Icon(
-                widget.expanded
-                    ? Icons.keyboard_arrow_up_rounded
-                    : Icons.keyboard_arrow_down_rounded,
-                size: 14,
-              ),
-            ],
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final radius = BorderRadius.circular(_hover ? 8 : 13);
+    final bg = _hover
+        ? Color.alphaBlend(
+            cs.onSurface.withValues(alpha: dark ? 0.08 : 0.06),
+            cs.surfaceContainerHigh,
+          )
+        : cs.surfaceContainerHigh;
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 140),
+      curve: Curves.easeOutCubic,
+      height: 26,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(color: bg, borderRadius: radius),
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: widget.onTap,
+          onHover: (value) {
+            if (_hover != value) setState(() => _hover = value);
+          },
+          borderRadius: radius,
+          hoverColor: Colors.transparent,
+          highlightColor: Colors.transparent,
+          focusColor: Colors.transparent,
+          splashColor: cs.onSurface.withValues(alpha: 0.06),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  widget.expanded ? '收起' : '展开全部',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    height: 1.0,
+                    fontWeight: FontWeight.w500,
+                    color: _hover ? cs.onSurface : cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Icon(
+                  widget.expanded
+                      ? Icons.keyboard_arrow_up_rounded
+                      : Icons.keyboard_arrow_down_rounded,
+                  size: 14,
+                  color: _hover ? cs.onSurface : cs.onSurfaceVariant,
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -658,736 +927,217 @@ class _ExpandButtonState extends State<_ExpandButton> {
   }
 }
 
-class _FollowedLiveChip extends StatefulWidget {
-  const _FollowedLiveChip({required this.room, required this.onTap});
+class _FollowedLiveCard extends ConsumerStatefulWidget {
+  const _FollowedLiveCard({
+    super.key,
+    required this.width,
+    required this.room,
+    required this.onTap,
+  });
 
+  final double width;
   final LiveRoom room;
   final VoidCallback onTap;
 
   @override
-  State<_FollowedLiveChip> createState() => _FollowedLiveChipState();
+  ConsumerState<_FollowedLiveCard> createState() => _FollowedLiveCardState();
 }
 
-class _FollowedLiveChipState extends State<_FollowedLiveChip> {
+class _FollowedLiveCardState extends ConsumerState<_FollowedLiveCard>
+    with CoverHoverAccentMixin<_FollowedLiveCard> {
   bool _hover = false;
+
+  @override
+  void didUpdateWidget(covariant _FollowedLiveCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.room.coverUrl != widget.room.coverUrl) {
+      syncCardHoverCover(widget.room.coverUrl);
+    }
+  }
+
+  void _onEnter(PointerEvent event) {
+    if (!acceptsCardHoverPointer(event)) return;
+    prepareCardHoverAccent(
+      widget.room.coverUrl,
+      fallbackColor: Theme.of(context).colorScheme.primary,
+    );
+    if (!_hover) setState(() => _hover = true);
+    ref
+        .read(ambientGlowProvider.notifier)
+        .hover(
+          coverUrl: widget.room.coverUrl,
+          fallback: Theme.of(context).colorScheme.primary,
+        );
+  }
+
+  void _onExit(PointerEvent event) {
+    if (_hover) setState(() => _hover = false);
+    ref.read(ambientGlowProvider.notifier).leave();
+  }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final room = widget.room;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      child: GestureDetector(
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          height: 32,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          decoration: BoxDecoration(
-            color: _hover ? cs.surfaceContainerHigh : cs.surfaceContainer,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: cs.outlineVariant),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox(
-                width: 22,
-                height: 20,
-                child: Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    ClipOval(
-                      child: room.ownerFace.isEmpty
-                          ? Container(
-                              width: 20,
-                              height: 20,
-                              color: cs.surfaceContainerHighest,
-                              alignment: Alignment.center,
-                              child: Text(
-                                room.ownerName.isEmpty
-                                    ? '?'
-                                    : room.ownerName.substring(0, 1),
-                                style: TextStyle(
-                                  fontSize: 9,
-                                  color: cs.onSurfaceVariant,
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final hoverTokens = MediaCardHoverTokens.resolve(
+      cs: cs,
+      isDark: isDark,
+      accentColor: cardHoverAccent,
+    );
+    final meta = [
+      if (room.ownerName.isNotEmpty) room.ownerName,
+      if (room.areaName.isNotEmpty) room.areaName,
+    ].join(' · ');
+
+    return RepaintBoundary(
+      child: SizedBox(
+        width: widget.width,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: _onEnter,
+          onExit: _onExit,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onTap,
+            child: MediaCardSurface(
+              surfaceKey: const Key('followed-live-hover-frame'),
+              padding: const EdgeInsets.all(_followedCardPadding),
+              decoration: hoverTokens.decoration(hovered: _hover),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  AspectRatio(
+                    aspectRatio: 16 / 9,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(
+                        kMediaCardCoverRadius,
+                      ),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          BiliNetworkImage(
+                            url: room.coverUrl,
+                            memCacheWidth: 280,
+                            fallback: ColoredBox(
+                              color: cs.surfaceContainerHigh,
+                            ),
+                          ),
+                          CardCoverHoverOverlay(
+                            hovered: _hover,
+                            tokens: hoverTokens,
+                            scrimKey: const Key(
+                              'followed-live-hover-scrim',
+                            ),
+                            opacityKey: const Key(
+                              'followed-live-play-opacity',
+                            ),
+                            badgeKey: const Key('followed-live-play-badge'),
+                          ),
+                          if (room.hasCardMetric)
+                            Positioned(
+                              right: 8,
+                              bottom: 8,
+                              child: IgnorePointer(
+                                child: LiveViewerPill(
+                                  text: room.cardMetricText,
+                                  suffix: room.cardMetricSuffix,
                                 ),
                               ),
-                            )
-                          : BiliNetworkImage(
-                              url: room.ownerFace,
-                              width: 20,
-                              height: 20,
-                              memCacheWidth: 80,
-                              preset: BiliImagePreset.avatar,
-                              fallbackText: room.ownerName,
                             ),
-                    ),
-                    const Positioned(
-                      right: -1,
-                      bottom: -1,
-                      child: LivePulseDot(size: 6),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 6),
-              Text(room.ownerName, style: const TextStyle(fontSize: 11.5)),
-              const SizedBox(width: 5),
-              Text(
-                room.areaName,
-                style: TextStyle(fontSize: 10.5, color: cs.onSurfaceVariant),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _LiveHeroStage extends StatelessWidget {
-  const _LiveHeroStage({
-    required this.rooms,
-    required this.active,
-    required this.onSelect,
-    required this.onOpen,
-  });
-
-  final List<LiveRoom> rooms;
-  final LiveRoom active;
-  final ValueChanged<LiveRoom> onSelect;
-  final ValueChanged<LiveRoom> onOpen;
-
-  static const _wideBreakpoint = 980.0;
-  static const _narrowRailWidth = 272.0;
-  static const _gap = 12.0;
-
-  @override
-  Widget build(BuildContext context) {
-    return KeyedSubtree(
-      key: const Key('live-hero-stage'),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final width = constraints.maxWidth;
-          final heroHeight = (width * 0.27).clamp(290.0, 352.0);
-          final preview = _HeroPreview(room: active, onOpen: onOpen);
-          if (width >= _wideBreakpoint) {
-            return SizedBox(
-              height: heroHeight,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  AspectRatio(aspectRatio: 16 / 9, child: preview),
-                  const SizedBox(width: _gap),
-                  Expanded(
-                    child: _HeroFocusGrid(
-                      rooms: rooms,
-                      active: active,
-                      onSelect: onSelect,
-                      onOpen: onOpen,
-                    ),
-                  ),
-                ],
-              ),
-            );
-          }
-          return SizedBox(
-            height: heroHeight,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Expanded(child: preview),
-                const SizedBox(width: _gap),
-                SizedBox(
-                  key: const Key('live-hero-focus-rail'),
-                  width: _narrowRailWidth,
-                  child: _HeroFocusList(
-                    rooms: _compactRooms(),
-                    active: active,
-                    onSelect: onSelect,
-                    onOpen: onOpen,
-                  ),
-                ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  /// The narrow rail always keeps the active room visible even when it is the
-  /// fourth hero room selected on a wider layout.
-  List<LiveRoom> _compactRooms() {
-    final visible = rooms.take(3).toList();
-    if (active.roomId == 0 ||
-        visible.any((room) => room.roomId == active.roomId)) {
-      return visible;
-    }
-    if (visible.length == 3) {
-      visible[2] = active;
-    } else {
-      visible.add(active);
-    }
-    return visible;
-  }
-}
-
-class _HeroPreview extends StatelessWidget {
-  const _HeroPreview({required this.room, required this.onOpen});
-
-  final LiveRoom room;
-  final ValueChanged<LiveRoom> onOpen;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        // The preview shrinks with the window; keep the cover readable instead
-        // of letting the bottom overlay overflow a very narrow left column.
-        final showDetails = constraints.maxWidth >= 160;
-        final showButton = constraints.maxWidth >= 360;
-        final meta = [
-          if (room.ownerName.isNotEmpty) room.ownerName,
-          if (room.hasOnline) '${room.onlineText} 人在看',
-        ].join(' · ');
-        final info = Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                _Tag(
-                  color: const Color(0xFFE11D48),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.circle, size: 6, color: Colors.white),
-                      SizedBox(width: 5),
-                      Text(
-                        'LIVE',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w500,
-                        ),
+                        ],
                       ),
-                    ],
-                  ),
-                ),
-                _Tag(
-                  color: Colors.white.withValues(alpha: 0.15),
-                  child: Text(
-                    liveRoomAreaText(room),
-                    style: const TextStyle(color: Colors.white, fontSize: 10.5),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text(
-              room.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 15,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-            if (meta.isNotEmpty) ...[
-              const SizedBox(height: 4),
-              Text(
-                meta,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: Colors.white.withValues(alpha: 0.75),
-                  fontSize: 11.5,
-                ),
-              ),
-            ],
-          ],
-        );
-        return InkWell(
-          onTap: () => onOpen(room),
-          borderRadius: BorderRadius.circular(16),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(16),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                BiliNetworkImage(
-                  url: room.coverUrl,
-                  memCacheWidth: 1400,
-                  fallback: ColoredBox(color: cs.surfaceContainerHigh),
-                ),
-                const DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [Colors.transparent, Color(0xE6000000)],
-                      stops: [0.4, 1],
                     ),
                   ),
-                ),
-                if (showDetails)
-                  Positioned(
-                    left: 16,
-                    right: 16,
-                    bottom: 14,
-                    child: showButton
-                        ? Row(
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
-                              Expanded(child: info),
-                              const SizedBox(width: 12),
-                              FilledButton.icon(
-                                onPressed: () => onOpen(room),
-                                icon: const Icon(
-                                  Icons.play_arrow_rounded,
-                                  size: 18,
+                  const SizedBox(height: 8),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Container(
+                        width: 28,
+                        height: 28,
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainerHigh,
+                          shape: BoxShape.circle,
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: room.ownerFace.isEmpty
+                            ? Center(
+                                child: Text(
+                                  room.ownerName.isEmpty
+                                      ? '?'
+                                      : room.ownerName.substring(0, 1),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w500,
+                                    color: cs.onSurfaceVariant,
+                                  ),
                                 ),
-                                label: const Text('进入直播间'),
+                              )
+                            : BiliNetworkImage(
+                                url: room.ownerFace,
+                                width: 28,
+                                height: 28,
+                                memCacheWidth: 48,
+                                preset: BiliImagePreset.avatar,
+                                fallbackText: room.ownerName,
+                              ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            AnimatedDefaultTextStyle(
+                              key: const Key('followed-live-title'),
+                              duration: kMediaCardTitleDuration,
+                              curve: kMediaCardHoverCurve,
+                              style: TextStyle(
+                                fontSize: 13,
+                                height: 1.3,
+                                fontWeight: FontWeight.w500,
+                                color: _hover
+                                    ? hoverTokens.titleHoverColor
+                                    : cs.onSurface,
+                              ),
+                              child: Text(
+                                room.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            if (meta.isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              AnimatedDefaultTextStyle(
+                                key: const Key('followed-live-meta'),
+                                duration: kMediaCardTitleDuration,
+                                curve: kMediaCardHoverCurve,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  height: 1.25,
+                                  color: _hover
+                                      ? cs.onSurface
+                                      : cs.onSurfaceVariant,
+                                ),
+                                child: Text(
+                                  meta,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
                               ),
                             ],
-                          )
-                        : info,
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _Tag extends StatelessWidget {
-  const _Tag({required this.color, required this.child});
-
-  final Color color;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-    decoration: BoxDecoration(
-      color: color,
-      borderRadius: BorderRadius.circular(4),
-    ),
-    child: child,
-  );
-}
-
-/// Wide-screen focus wall: a 2x2 grid that fills the full stage height beside
-/// the main preview, with no header row and no empty column.
-class _HeroFocusGrid extends StatelessWidget {
-  const _HeroFocusGrid({
-    required this.rooms,
-    required this.active,
-    required this.onSelect,
-    required this.onOpen,
-  });
-
-  final List<LiveRoom> rooms;
-  final LiveRoom active;
-  final ValueChanged<LiveRoom> onSelect;
-  final ValueChanged<LiveRoom> onOpen;
-
-  @override
-  Widget build(BuildContext context) {
-    final rowCount = (rooms.length + 1) ~/ 2;
-    return Column(
-      children: [
-        for (var row = 0; row < rowCount; row++) ...[
-          if (row > 0) const SizedBox(height: 10),
-          Expanded(
-            child: Row(
-              children: [
-                Expanded(child: _card(rooms[row * 2])),
-                if (row * 2 + 1 < rooms.length) ...[
-                  const SizedBox(width: 10),
-                  Expanded(child: _card(rooms[row * 2 + 1])),
                 ],
-              ],
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  Widget _card(LiveRoom room) => _HeroGridCard(
-    key: Key('live-hero-grid-${room.roomId}'),
-    room: room,
-    active: room.roomId == active.roomId,
-    onSelect: () => onSelect(room),
-    onOpen: () => onOpen(room),
-  );
-}
-
-/// Narrow-screen focus rail with a strict 272px width so the main preview can
-/// never leave a wide empty strip on the right.
-class _HeroFocusList extends StatelessWidget {
-  const _HeroFocusList({
-    required this.rooms,
-    required this.active,
-    required this.onSelect,
-    required this.onOpen,
-  });
-
-  final List<LiveRoom> rooms;
-  final LiveRoom active;
-  final ValueChanged<LiveRoom> onSelect;
-  final ValueChanged<LiveRoom> onOpen;
-
-  @override
-  Widget build(BuildContext context) {
-    if (rooms.isEmpty) return const SizedBox.shrink();
-    return Column(
-      children: [
-        for (var index = 0; index < rooms.length; index++) ...[
-          if (index > 0) const SizedBox(height: 8),
-          Expanded(
-            child: _HeroCompactCard(
-              key: Key('live-hero-compact-${rooms[index].roomId}'),
-              room: rooms[index],
-              active: rooms[index].roomId == active.roomId,
-              onSelect: () => onSelect(rooms[index]),
-              onOpen: () => onOpen(rooms[index]),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-}
-
-class _HeroGridCard extends StatefulWidget {
-  const _HeroGridCard({
-    super.key,
-    required this.room,
-    required this.active,
-    required this.onSelect,
-    required this.onOpen,
-  });
-
-  final LiveRoom room;
-  final bool active;
-  final VoidCallback onSelect;
-  final VoidCallback onOpen;
-
-  @override
-  State<_HeroGridCard> createState() => _HeroGridCardState();
-}
-
-class _HeroGridCardState extends State<_HeroGridCard> {
-  bool _hover = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final room = widget.room;
-    final meta = [
-      if (room.ownerName.isNotEmpty) room.ownerName,
-      if (room.hasOnline) '${room.onlineText} 人气',
-    ].join(' · ');
-    return RepaintBoundary(
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hover = true),
-        onExit: (_) => setState(() => _hover = false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onSelect,
-          onDoubleTap: widget.onOpen,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(10),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                AnimatedScale(
-                  scale: _hover ? 1.03 : 1,
-                  duration: const Duration(milliseconds: 180),
-                  curve: Curves.easeOutCubic,
-                  filterQuality: FilterQuality.medium,
-                  child: BiliNetworkImage(
-                    url: room.coverUrl,
-                    memCacheWidth: 720,
-                    fallback: ColoredBox(color: cs.surfaceContainerHigh),
-                  ),
-                ),
-                const DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [Colors.transparent, Color(0xD9000000)],
-                      stops: [0.42, 1],
-                    ),
-                  ),
-                ),
-                Positioned(
-                  left: 10,
-                  right: 10,
-                  bottom: 8,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        room.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12.5,
-                          height: 1.3,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                      if (meta.isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          meta,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: Colors.white.withValues(alpha: 0.72),
-                            fontSize: 10.5,
-                            height: 1.3,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-                if (widget.active)
-                  Positioned.fill(
-                    child: IgnorePointer(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(
-                            color: cs.primary,
-                            width: 1.5,
-                            strokeAlign: BorderSide.strokeAlignInside,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                if (widget.active)
-                  const Positioned(
-                    left: 8,
-                    top: 8,
-                    child: IgnorePointer(child: _NowPreviewPill()),
-                  ),
-              ],
+              ),
             ),
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _HeroCompactCard extends StatefulWidget {
-  const _HeroCompactCard({
-    super.key,
-    required this.room,
-    required this.active,
-    required this.onSelect,
-    required this.onOpen,
-  });
-
-  final LiveRoom room;
-  final bool active;
-  final VoidCallback onSelect;
-  final VoidCallback onOpen;
-
-  @override
-  State<_HeroCompactCard> createState() => _HeroCompactCardState();
-}
-
-class _HeroCompactCardState extends State<_HeroCompactCard> {
-  bool _hover = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final room = widget.room;
-    final active = widget.active;
-    final meta = [
-      if (room.ownerName.isNotEmpty) room.ownerName,
-      if (room.hasOnline) '${room.onlineText} 人气',
-    ].join(' · ');
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onSelect,
-        onDoubleTap: widget.onOpen,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          curve: const Cubic(0.2, 0, 0, 1),
-          padding: const EdgeInsets.all(6),
-          decoration: BoxDecoration(
-            color: active
-                ? cs.surfaceContainerHigh
-                : (_hover ? cs.surfaceContainer : Colors.transparent),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: active
-                  ? cs.primary
-                  : (_hover ? cs.outlineVariant : Colors.transparent),
-              width: active ? 1.5 : 1,
-              strokeAlign: BorderSide.strokeAlignInside,
-            ),
-          ),
-          child: Row(
-            children: [
-              SizedBox(
-                width: 96,
-                height: 54,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      RepaintBoundary(
-                        child: BiliNetworkImage(
-                          url: room.coverUrl,
-                          memCacheWidth: 280,
-                          fallback: ColoredBox(color: cs.surfaceContainerHigh),
-                        ),
-                      ),
-                      if (active)
-                        const Positioned(left: 5, top: 5, child: _PreviewDot()),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      room.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        height: 1.35,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    if (meta.isNotEmpty) ...[
-                      const SizedBox(height: 3),
-                      Text(
-                        meta,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          height: 1.3,
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _NowPreviewPill extends StatelessWidget {
-  const _NowPreviewPill();
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      height: 16,
-      padding: const EdgeInsets.symmetric(horizontal: 5),
-      decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.58),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: const Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _PreviewDot(),
-          SizedBox(width: 4),
-          Text(
-            '当前预览',
-            style: TextStyle(
-              color: Colors.white,
-              fontSize: 9,
-              height: 1,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _PreviewDot extends StatelessWidget {
-  const _PreviewDot();
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 5,
-      height: 5,
-      decoration: const BoxDecoration(
-        color: Color(0xFFFF5C8A),
-        shape: BoxShape.circle,
-      ),
-    );
-  }
-}
-
-class _AreaFilters extends StatelessWidget {
-  const _AreaFilters({required this.selected, required this.onSelect});
-
-  final String selected;
-  final ValueChanged<String> onSelect;
-
-  @override
-  Widget build(BuildContext context) {
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        children: [
-          for (final area in _liveAreas) ...[
-            BiliFilterChip(
-              key: Key('live-area-${area.$1}'),
-              label: area.$2,
-              selected: selected == area.$1,
-              onTap: () => onSelect(area.$1),
-            ),
-            const SizedBox(width: 4),
-          ],
-        ],
       ),
     );
   }

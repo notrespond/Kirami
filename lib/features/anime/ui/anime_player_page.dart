@@ -29,6 +29,7 @@ import '../../../core/window/player_fullscreen_controller.dart';
 import '../../../models/app_settings.dart';
 import '../../../models/danmaku_comment.dart';
 import '../../../models/playback_stream.dart' show QualityOption;
+import '../../../models/shortcut_bindings.dart';
 import '../../../providers/account_provider.dart';
 import '../../../providers/app_providers.dart';
 import '../../../providers/app_settings_provider.dart';
@@ -41,6 +42,7 @@ import '../../../ui/widgets/kirami_chrome_fade.dart';
 
 import 'package:bilipure/core/widgets/pili_toast.dart';
 
+import '../../../ui/widgets/player_feedback.dart';
 import '../../../ui/widgets/player_osd_overlay.dart';
 import '../../../ui/widgets/player_speed_boost_badge.dart';
 import '../../../ui/widgets/player_exit_scope.dart';
@@ -51,6 +53,8 @@ import '../danmaku/anime_danmaku_controller.dart';
 import '../danmaku/anime_danmaku_service.dart';
 import '../engine/anime_prefetch_policy.dart';
 import '../engine/anime_source_fallback.dart';
+import '../engine/webview_sniff_resolver.dart' show WebViewSniffResolver;
+import 'anime_audio_menu.dart';
 import 'anime_filter_chip.dart';
 import 'anime_shader_menu.dart';
 import 'anime_source_display.dart';
@@ -79,10 +83,15 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
   late final AnimePlaybackSession _session;
   late final AnimeDanmakuController _danmaku;
   CancelToken? _danmakuCancel;
+  Timer? _danmakuRetryTimer;
   String? _danmakuEpisodeUrl;
   bool _danmakuLoading = false;
+  bool _danmakuFailed = false;
+  int _danmakuRetryAttempts = 0;
+  static const int _maxDanmakuRetries = 2;
   int _danmakuLoadId = 0;
   Duration _danmakuOffset = Duration.zero;
+  final _centerFeedbackKey = GlobalKey<PlayerCenterPlaybackIndicatorState>();
   late final DesktopWindow _window;
   late final PlayerFullscreenController _fullscreenController;
   final _osd = PlayerOsdController();
@@ -119,6 +128,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
   bool _completionHandled = false;
   CancelToken? _prefetchCancel;
   CancelToken? _streamCancel;
+  CancelToken? _fallbackCancel;
   CancelToken? _earlyPrefetchCancel;
   bool _earlyPrefetchStarted = false;
   AnimeSource? _streamLoadSource;
@@ -147,6 +157,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
   AnimeDetail? _failedDetail;
   AnimeSearchHit? _failedHit;
   bool _shaderMenuOpen = false;
+  bool _audioMenuOpen = false;
   bool _statsVisible = false;
   bool _shaderEnabled = false;
   UpscaleProfile _shaderProfile = UpscaleProfile.anime4k;
@@ -171,6 +182,9 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
   final _shaderButtonKey = GlobalKey();
   double _shaderMenuLeft = 12;
   double _shaderMenuBottom = 80;
+  final _audioButtonKey = GlobalKey();
+  double _audioMenuLeft = 12;
+  double _audioMenuBottom = 80;
   bool _showEpisodePanel = true;
   bool _sidebarBeforeFullscreen = true;
   bool _fullscreenSidebarOpen = false;
@@ -248,6 +262,8 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         volume: initialVolume.volume,
         muted: initialVolume.muted,
       )
+     ..audioNormalizationEnabled = settings.audioNormalizationEnabled
+     ..audioNormalizationTarget = settings.audioNormalizationTarget
      ..addListener(_onSessionChanged);
     _session.onVolumeUserChanged = (volume, muted, immediate) {
       _volumePersistence.schedule(
@@ -256,16 +272,33 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         immediate: immediate,
       );
     };
+    _session.onAudioNormalizationChanged = (value) {
+      unawaited(
+        ref
+            .read(appSettingsProvider.notifier)
+            .setAudioNormalizationEnabled(value),
+      );
+    };
+    _session.onAudioNormalizationTargetChanged = (target) {
+      unawaited(
+        ref
+            .read(appSettingsProvider.notifier)
+            .setAudioNormalizationTarget(target),
+      );
+    };
     _danmaku = AnimeDanmakuController()
       ..applySettings(ref.read(appSettingsProvider))
       ..setVisible(ref.read(appSettingsProvider).animeDanmakuEnabled);
     _session.danmakuVisible = _danmaku.visible;
     _session.positionNotifier.addListener(_onPlaybackPosition);
+    _session.rateNotifier.addListener(_onSessionRateChanged);
     _holdBoost = PlayerHoldBoostController(
       readRate: () => _session.rate,
-      applyRate: (rate) => unawaited(_session.setRate(rate)),
+      applyRate: _setPlaybackRate,
       onShortSeek: _seekForwardShort,
       canBoost: _canHoldBoost,
+      keyMatcher: (key) =>
+          ref.read(appSettingsProvider).shortcuts.isHoldBoostKey(key),
     );
     WidgetsBinding.instance.addObserver(this);
     FocusManager.instance.addListener(_onFocusChanged);
@@ -285,6 +318,16 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       _saveProgress();
     });
     unawaited(_loadDetail());
+  }
+
+  void _setPlaybackRate(double value) {
+    final next = value.clamp(0.5, 3.0).toDouble();
+    _danmaku.setRate(next);
+    unawaited(_session.setRate(next));
+  }
+
+  void _onSessionRateChanged() {
+    _danmaku.setRate(_session.rateNotifier.value);
   }
 
   @override
@@ -343,8 +386,10 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     _pageCancel.cancel('player_dispose');
     _volumePersistence.dispose();
     _cancelPrefetch();
-    _streamCancel?.cancel();
+    _cancelFallback('player_dispose');
+    _streamCancel?.cancel('player_dispose');
     _streamCancel = null;
+    WebViewSniffResolver.disposeIfIdle();
     // Progress is saved on the exit path (`_handleBack`) and by the 5 s timer.
     // Calling `_saveProgress()` here would mutate a Riverpod notifier during
     // widget disposal, which Riverpod rejects.
@@ -356,9 +401,12 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     _hideControlsTimer = null;
     FocusManager.instance.removeEarlyKeyEventHandler(_handleEarlyKey);
     HardwareKeyboard.instance.removeHandler(_handleHardwareKey);
+    _danmakuRetryTimer?.cancel();
+    _danmakuRetryTimer = null;
     _danmakuCancel?.cancel();
     _danmakuCancel = null;
     _session.positionNotifier.removeListener(_onPlaybackPosition);
+    _session.rateNotifier.removeListener(_onSessionRateChanged);
     _danmaku.dispose();
     _session
       ..removeListener(_onSessionChanged)
@@ -567,6 +615,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
   /// the cache entry, block that URL for this session and retry silently once.
   void _maybeRetryEarlyStreamFailure() {
     if (!_isAlive) return;
+    if (_fallbackLoading || _resolving) return;
     if (_retryingEarlyStream || _earlySniffRetryTried) return;
     if (_session.error == null || _session.firstFrameReady) return;
     if (!ref.read(appSettingsProvider).animeWebViewSniffEnabled) return;
@@ -656,6 +705,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       _closeShaderMenu();
       return;
     }
+    _closeAudioMenu();
     _updateShaderAnchor();
     setState(() => _shaderMenuOpen = true);
     _showControlsTemporarily();
@@ -668,6 +718,72 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     if (!_shaderMenuOpen) return;
     setState(() => _shaderMenuOpen = false);
     _scheduleControlsHide();
+  }
+
+  void _updateAudioAnchor({bool notify = false}) {
+    final button =
+        _audioButtonKey.currentContext?.findRenderObject() as RenderBox?;
+    final stack =
+        _playerStackKey.currentContext?.findRenderObject() as RenderBox?;
+    final bar = _controlBarKey.currentContext?.findRenderObject() as RenderBox?;
+    if (stack == null || (button == null && bar == null)) return;
+    final anchor = button ?? bar!;
+    final anchorTopLeft = anchor.localToGlobal(Offset.zero, ancestor: stack);
+    final barTopLeft = bar?.localToGlobal(Offset.zero, ancestor: stack);
+    final rightInset = _fullscreen && _fullscreenSidebarOpen ? 300.0 : 0.0;
+    final videoRight =
+        (bar == null ? stack.size.width : barTopLeft!.dx + bar.size.width) -
+        rightInset;
+    const panelWidth = 236.0;
+    final desiredLeft =
+        button != null
+        ? anchorTopLeft.dx + anchor.size.width / 2 - panelWidth / 2
+        : videoRight - panelWidth - 12;
+    const minLeft = 12.0;
+    final maxLeft = videoRight - panelWidth - 12;
+    final effectiveMax = maxLeft < minLeft ? minLeft : maxLeft;
+    final left = desiredLeft < minLeft
+        ? minLeft
+        : desiredLeft > effectiveMax
+        ? effectiveMax
+        : desiredLeft;
+    final bottom = stack.size.height - anchorTopLeft.dy + 8;
+    final changed =
+        (left - _audioMenuLeft).abs() > 0.5 ||
+        (bottom - _audioMenuBottom).abs() > 0.5;
+    _audioMenuLeft = left;
+    _audioMenuBottom = bottom;
+    if (notify && changed && mounted) setState(() {});
+  }
+
+  void _toggleAudioMenu() {
+    if (_audioMenuOpen) {
+      _closeAudioMenu();
+      return;
+    }
+    if (_shaderMenuOpen) _closeShaderMenu();
+    _updateAudioAnchor();
+    setState(() => _audioMenuOpen = true);
+    _showControlsTemporarily();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _audioMenuOpen) _updateAudioAnchor(notify: true);
+    });
+  }
+
+  void _closeAudioMenu() {
+    if (!_audioMenuOpen) return;
+    setState(() => _audioMenuOpen = false);
+    _scheduleControlsHide();
+  }
+
+  String _audioStatusLabel(bool dynamicsSupported) {
+    if (!_session.audioNormalizationEnabled) return '已关闭';
+    if (!dynamicsSupported) return '滤镜不可用';
+    return _session.currentLoudnessGain.statusLabel(
+      enabled: true,
+      dynamicsSupported: true,
+      dynamicFilterActive: _session.audioDynamicsFilterActive,
+    );
   }
 
   void _toggleEpisodePanel(bool wide, {bool fullscreen = false}) {
@@ -691,6 +807,43 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
   }
 
   bool _stale(int token) => !_isAlive || token != _switchToken;
+
+  void _cancelFallback([String reason = 'fallback_cancelled']) {
+    _fallbackCancel?.cancel(reason);
+    _fallbackCancel = null;
+  }
+
+  CancelToken _newFallbackCancel([String reason = 'fallback_replaced']) {
+    _cancelFallback(reason);
+    final token = CancelToken();
+    if (_pageCancel.isCancelled) {
+      token.cancel('page_exit');
+    } else {
+      _pageCancel.whenCancel.then((_) {
+        if (!token.isCancelled) token.cancel('page_exit');
+      });
+    }
+    _fallbackCancel = token;
+    return token;
+  }
+
+  void _clearEarlyRetryTracking() {
+    _streamLoadSource = null;
+    _streamLoadEpisode = null;
+    _streamLoadUrl = null;
+    _streamLoadStartedAt = null;
+  }
+
+  void _abortActiveResolveAndLoad({
+    required String reason,
+    required bool stopPlayer,
+  }) {
+    _streamCancel?.cancel(reason);
+    _streamCancel = null;
+    _cancelPrefetch();
+    _clearEarlyRetryTracking();
+    _session.cancelLoad(stopPlayer: stopPlayer);
+  }
 
   Duration _switchResumePosition() {
     final position = _session.position;
@@ -726,6 +879,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
   bool get _controlsBlocked =>
       !_session.playing ||
       _shaderMenuOpen ||
+      _audioMenuOpen ||
       _fullscreenSidebarOpen ||
       _resolving ||
       _fallbackLoading ||
@@ -750,17 +904,6 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     });
   }
 
-  void _toggleControlsVisibility() {
-    if (!_fullscreen) return;
-    if (_controlsVisible) {
-      _hideControlsTimer?.cancel();
-      _hideControlsTimer = null;
-      setState(() => _controlsVisible = false);
-    } else {
-      _showControlsTemporarily();
-    }
-  }
-
   Future<void> _handleBack() async {
     if (_fullscreen) {
       await _fullscreenController.exit();
@@ -774,8 +917,12 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     // that was already queued in the async start chain.
     _pageCancel.cancel('player_exit');
     _cancelPrefetch();
+    _cancelFallback('player_exit');
     _streamCancel?.cancel('player_exit');
     _streamCancel = null;
+    WebViewSniffResolver.disposeIfIdle();
+    _danmakuRetryTimer?.cancel();
+    _danmakuRetryTimer = null;
     _danmakuCancel?.cancel('player_exit');
     _danmakuCancel = null;
     _danmakuLoadId++;
@@ -1217,16 +1364,23 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       return;
     }
     _holdBoost.cancelAndRestore();
+    _cancelFallback('play_pgc');
+    _streamCancel?.cancel('play_pgc');
+    _streamCancel = null;
     final token = ++_switchToken;
     final switchingEpisode = _pgcEpisode?.epId != episode.epId;
     final announceResume =
         _playingEpisodeUrl != null &&
         initialPosition > const Duration(seconds: 3);
     _saveProgress();
+    _danmakuRetryTimer?.cancel();
+    _danmakuRetryTimer = null;
     _danmakuCancel?.cancel();
     _danmakuCancel = null;
     _danmakuLoadId++;
     _danmakuLoading = false;
+    _danmakuFailed = false;
+    _danmakuRetryAttempts = 0;
     _danmakuEpisodeUrl = null;
     if (switchingEpisode) {
       _danmakuOffset = Duration.zero;
@@ -1245,6 +1399,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       _pendingSourceId = 'bili_pgc';
       _pendingSourceLabel = 'B站官源';
       _pgcNotice = '';
+      _fallbackLoading = false;
       _resolving = true;
       _streamError = null;
       _fallbackNotice = null;
@@ -1377,6 +1532,9 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       await _fallbackFromPgc(episode, initialPosition, reason);
     } catch (error) {
       if (_stale(token)) return;
+      if (error is TimeoutException) {
+        _session.cancelLoad(stopPlayer: true);
+      }
       setState(() {
         _resolving = false;
         _pendingSourceId = null;
@@ -1489,16 +1647,32 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     final season = _pgcSeason;
     final episode = _pgcEpisode;
     if (season == null || episode == null) return;
+    PiliToast.dismiss();
+    final stopHungPlayer =
+        !_session.ready ||
+        _session.loading ||
+        _session.error != null ||
+        _streamError != null;
+    _abortActiveResolveAndLoad(
+      reason: 'select_pgc_source',
+      stopPlayer: stopHungPlayer,
+    );
+    if (!stopHungPlayer) {
+      unawaited(_session.pauseForSwitch());
+    }
     final position = _switchResumePosition();
     final token = ++_switchToken;
+    final fallbackCancel = _newFallbackCancel('select_pgc_source');
     setState(() {
+      _resolving = false;
+      _streamError = null;
+      _fallbackNotice = null;
       _fallbackLoading = true;
       _fallbackStatus = '正在搜索 ${source.name}…';
       _pendingSourceId = source.id;
       _pendingSourceLabel = source.name;
       _pgcNotice = '';
     });
-    unawaited(_session.pauseForSwitch());
     try {
       final parser = ref.read(animeSourceParserProvider);
       final fallback = AnimeSourceFallback(
@@ -1513,9 +1687,10 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         episodeTitle: episode.displayTitle,
         year: season.year,
         onStatus: (status) {
-          if (_isAlive) setState(() => _fallbackStatus = status);
+          if (_stale(token)) return;
+          setState(() => _fallbackStatus = status);
         },
-        cancelToken: _pageCancel,
+        cancelToken: fallbackCancel,
       );
       if (_stale(token)) return;
       final candidate = result.candidate;
@@ -1585,18 +1760,38 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     if (hit == null || !_isAlive) return;
     final source = sources.where((item) => item.id == hit.sourceId).firstOrNull;
     if (source == null) return;
+    PiliToast.dismiss();
+    final stopHungPlayer =
+        !_session.ready ||
+        _session.loading ||
+        _session.error != null ||
+        _streamError != null;
+    _abortActiveResolveAndLoad(
+      reason: 'search_pgc_source',
+      stopPlayer: stopHungPlayer,
+    );
+    if (!stopHungPlayer) {
+      unawaited(_session.pauseForSwitch());
+    }
     final token = ++_switchToken;
+    final fallbackCancel = _newFallbackCancel('search_pgc_source');
     final position = _switchResumePosition();
     setState(() {
+      _resolving = false;
+      _streamError = null;
+      _fallbackNotice = null;
       _fallbackLoading = true;
       _fallbackStatus = '正在检查 ${source.name}…';
       _pendingSourceId = source.id;
       _pendingSourceLabel = source.name;
     });
-    unawaited(_session.pauseForSwitch());
     try {
       final parser = ref.read(animeSourceParserProvider);
-      final detail = await parser.detail(source, hit, cancelToken: _pageCancel);
+      final detail = await parser.detail(
+        source,
+        hit,
+        cancelToken: fallbackCancel,
+      );
       if (_stale(token)) return;
       final match = matchFallbackEpisode(
         detail,
@@ -1709,11 +1904,13 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       return;
     }
     setState(() {
+      _streamError = null;
       _fallbackLoading = true;
       _fallbackNotice = null;
       _fallbackStatus = '正在自动匹配内置片源…';
       _resolving = true;
     });
+    final fallbackCancel = _newFallbackCancel('auto_find_pgc');
     unawaited(_session.pauseForSwitch());
     try {
       final parser = ref.read(animeSourceParserProvider);
@@ -1730,10 +1927,10 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         episodeTitle: episode.displayTitle,
         year: season.year,
         onStatus: (status) {
-          if (!_isAlive) return;
+          if (_stale(token)) return;
           setState(() => _fallbackStatus = status);
         },
-        cancelToken: _pageCancel,
+        cancelToken: fallbackCancel,
       );
       if (_stale(token)) return;
       final candidate = result.candidate;
@@ -1873,6 +2070,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       _streamLoadStartedAt = null;
     }
     final token = ++_switchToken;
+    _cancelFallback('play_episode');
     final switchingEpisode = _playingEpisodeUrl != episode.url;
     final previousPgcEpisode = _pgcEpisode;
     final mappedPgc = widget.request.isPgc && pgcSeason != null
@@ -1887,10 +2085,14 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     _saveProgress();
     if (mappedPgc != null) _pgcEpisode = mappedPgc;
     if (switchingEpisode) {
+      _danmakuRetryTimer?.cancel();
+      _danmakuRetryTimer = null;
       _danmakuCancel?.cancel();
       _danmakuCancel = null;
       _danmakuLoadId++;
       _danmakuLoading = false;
+      _danmakuFailed = false;
+      _danmakuRetryAttempts = 0;
       _danmakuEpisodeUrl = null;
       if (pgcChanged || pgcSeason == null) {
         _danmakuOffset = Duration.zero;
@@ -1903,16 +2105,23 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     final episodeLabel = episode.title.trim().isEmpty
         ? '第 ${episodeIndex + 1} 集'
         : episode.title.trim();
+    final abortActiveLoad = _session.loading || _session.error != null;
+    if (abortActiveLoad) {
+      _session.cancelLoad(stopPlayer: !_session.ready);
+    }
     setState(() {
       _routeIndex = routeIndex;
       _episodeIndex = episodeIndex;
+      _fallbackLoading = false;
       _resolving = true;
       _streamError = null;
       _fallbackNotice = null;
       _status = '正在切换至 $episodeLabel…';
     });
     _showControlsTemporarily();
-    unawaited(_session.pauseForSwitch());
+    if (!abortActiveLoad) {
+      unawaited(_session.pauseForSwitch());
+    }
     AnimeResolvedStream? resolvedStream;
     try {
       final parser = ref.read(animeSourceParserProvider);
@@ -2013,6 +2222,9 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       _saveProgress();
     } on TimeoutException {
       if (_stale(token)) return;
+      _streamCancel?.cancel('timeout');
+      _streamCancel = null;
+      _session.cancelLoad(stopPlayer: true);
       // A resolve failure is already recorded by AnimeSourceParser; only add
       // a second failure when the playback load itself failed.
       if (resolvedStream != null) {
@@ -2045,6 +2257,9 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       );
     } catch (error) {
       if (_stale(token)) return;
+      if (_session.loading) {
+        _session.cancelLoad(stopPlayer: !_session.ready);
+      }
       if (resolvedStream != null) {
         ref.read(animeSourceHealthProvider.notifier).recordFailure(source.id);
       }
@@ -2120,6 +2335,8 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
 
   void _retryCurrent() {
     if (!_isAlive) return;
+    if (_fallbackLoading) _cancelFallback('retry_current');
+    PiliToast.dismiss();
     final failed = _streamError != null;
     if (failed) {
       _invalidateStream(
@@ -2161,10 +2378,19 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
   }
 
   Future<void> _switchToNextSource() async {
-    if (!_isAlive) return;
+    if (!_isAlive || _fallbackLoading) return;
+    PiliToast.dismiss();
     _holdBoost.cancelAndRestore();
     final token = ++_switchToken;
     if (widget.request.isPgc && _pgcOfficialActive && _pgcEpisode != null) {
+      _abortActiveResolveAndLoad(
+        reason: 'switch_next_source_pgc',
+        stopPlayer:
+            !_session.ready ||
+            _session.loading ||
+            _session.error != null ||
+            _streamError != null,
+      );
       await _fallbackFromPgc(_pgcEpisode!, _session.position, '正在自动匹配内置片源…');
       return;
     }
@@ -2179,6 +2405,19 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     }
     final failed = _streamError != null;
     final failedSource = failed ? _failedSource : null;
+    final stopHungPlayer =
+        !_session.ready ||
+        _session.loading ||
+        _session.error != null ||
+        failed;
+    _abortActiveResolveAndLoad(
+      reason: 'switch_next_source',
+      stopPlayer: stopHungPlayer,
+    );
+    if (!stopHungPlayer) {
+      unawaited(_session.pauseForSwitch());
+    }
+    final fallbackCancel = _newFallbackCancel('switch_next_source');
     final currentSourceId =
         failedSource?.id ?? _source?.id ?? widget.request.hit.sourceId;
     if (currentSourceId.isNotEmpty) _fallbackTried.add(currentSourceId);
@@ -2216,12 +2455,13 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         : '第 ${targetEpisode + 1} 集';
     final position = _switchResumePosition();
     setState(() {
+      _resolving = false;
+      _streamError = null;
       _fallbackLoading = true;
       _fallbackStatus = '正在查找其他番源…';
       _fallbackNotice = null;
     });
     _showControlsTemporarily();
-    unawaited(_session.pauseForSwitch());
     try {
       final parser = ref.read(animeSourceParserProvider);
       final fallback = AnimeSourceFallback(
@@ -2236,10 +2476,10 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         currentRouteEpisodeCount: targetCount,
         episodeTitle: episodeTitle,
         onStatus: (status) {
-          if (!_isAlive) return;
+          if (_stale(token)) return;
           setState(() => _fallbackStatus = status);
         },
-        cancelToken: _pageCancel,
+        cancelToken: fallbackCancel,
       );
       if (_stale(token)) return;
       _fallbackTried.addAll(result.attemptedSourceIds);
@@ -2252,6 +2492,9 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
           _pendingSourceId = null;
           _pendingSourceLabel = null;
           _fallbackNotice = '没有找到其他可用番源';
+          if (!_session.ready && _loadError == null) {
+            _streamError = '没有找到其他可用番源';
+          }
         });
         PiliToast.show(
           context,
@@ -2286,6 +2529,9 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         _pendingSourceId = null;
         _pendingSourceLabel = null;
         _fallbackNotice = '换源失败：$error';
+        if (!_session.ready && _loadError == null) {
+          _streamError = '换源失败：$error';
+        }
       });
       _showSwitchFailure(
         '换源失败：$error',
@@ -2528,15 +2774,16 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         hardware.isAltPressed ||
         hardware.isMetaPressed;
 
-    if (hardware.isControlPressed &&
-        hardware.isShiftPressed &&
-        key == LogicalKeyboardKey.keyD) {
-      if (down) _toggleStats();
-      return true;
+    if (ref.read(shortcutRecordingActiveProvider)) {
+      cancelBoostIfActive();
+      return false;
     }
+    final shortcuts = ref.read(appSettingsProvider).shortcuts;
     if (key == LogicalKeyboardKey.escape) {
       if (down) {
-        if (_shaderMenuOpen) {
+        if (_audioMenuOpen) {
+          _closeAudioMenu();
+        } else if (_shaderMenuOpen) {
           _closeShaderMenu();
         } else if (_fullscreenSidebarOpen) {
           _closeFullscreenSidebar();
@@ -2548,15 +2795,75 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       }
       return true;
     }
-    if (key == LogicalKeyboardKey.space) {
-      if (down) unawaited(_session.togglePlay());
+    if (shortcuts.matches(ShortcutAction.toggleStats, event, hardware)) {
+      if (down) _toggleStats();
       return true;
     }
-    if (key == LogicalKeyboardKey.keyM) {
+    if (shortcuts.matches(ShortcutAction.togglePlay, event, hardware)) {
+      if (down) _togglePlayback();
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.toggleMute, event, hardware)) {
       if (down) _toggleMuteShortcut();
       return true;
     }
-    if (key == LogicalKeyboardKey.keyF || key == LogicalKeyboardKey.f11) {
+    if (shortcuts.matches(ShortcutAction.toggleFullscreen, event, hardware)) {
+      if (down) _toggleFullscreen();
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.previousItem, event, hardware)) {
+      if (down) {
+        final previous = _previousEpisode();
+        if (previous != null) {
+          unawaited(_playEpisode(previous.$1, previous.$2));
+        }
+      }
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.nextItem, event, hardware)) {
+      if (down) {
+        cancelBoostIfActive();
+        final next = _nextEpisode();
+        if (next != null) unawaited(_playEpisode(next.$1, next.$2));
+      }
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.seekBackward, event, hardware)) {
+      if (down || repeat) {
+        unawaited(
+          _session.seek(_session.position - const Duration(seconds: 5)),
+        );
+      }
+      return true;
+    }
+    if (shortcuts.isHoldBoostKey(
+      key,
+      allowNumpad6Fallback:
+          !(key == LogicalKeyboardKey.numpad6 &&
+              shortcuts.isKeyBound(key, hardware)),
+    )) {
+      final modifiersOk = shortcuts.holdBoostModifiersMatch(key, hardware);
+      return _holdBoost.handleKeyEvent(
+        event,
+        inputFocused: false,
+        blocked: false,
+        hasModifiers: !modifiersOk && !_holdBoost.isRightKeyDown,
+      );
+    }
+    if (shortcuts.matches(ShortcutAction.volumeUp, event, hardware)) {
+      if (down || repeat) _adjustVolume(5);
+      return true;
+    }
+    if (shortcuts.matches(ShortcutAction.volumeDown, event, hardware)) {
+      if (down || repeat) _adjustVolume(-5);
+      return true;
+    }
+    // Conflict-free secondary / hardware fallbacks.
+    if (key == LogicalKeyboardKey.mediaPlayPause) {
+      if (down) _togglePlayback();
+      return true;
+    }
+    if (key == LogicalKeyboardKey.f11) {
       if (down) _toggleFullscreen();
       return true;
     }
@@ -2571,55 +2878,12 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       return true;
     }
     if (key == LogicalKeyboardKey.pageUp ||
-        (shift && key == LogicalKeyboardKey.arrowLeft)) {
+        (shift && !hasOtherModifiers && key == LogicalKeyboardKey.arrowLeft)) {
       if (down) {
         final previous = _previousEpisode();
         if (previous != null) {
           unawaited(_playEpisode(previous.$1, previous.$2));
         }
-      }
-      return true;
-    }
-    // Seek and volume keep firing on key repeat (long press), while every
-    // phase is consumed so the episode / comment lists never scroll.
-    if (key == LogicalKeyboardKey.arrowLeft) {
-      if (down || repeat) {
-        unawaited(
-          _session.seek(_session.position - const Duration(seconds: 5)),
-        );
-      }
-      return true;
-    }
-    if (PlayerHoldBoostController.isTargetKey(key)) {
-      final hasAnyModifier = hasOtherModifiers || shift;
-      return _holdBoost.handleKeyEvent(
-        event,
-        inputFocused: false,
-        blocked: false,
-        hasModifiers: hasAnyModifier && !_holdBoost.isRightKeyDown,
-      );
-    }
-    if (key == LogicalKeyboardKey.arrowUp) {
-      if (down || repeat) _adjustVolume(5);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.arrowDown) {
-      if (down || repeat) _adjustVolume(-5);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.bracketLeft) {
-      if (down) {
-        final previous = _previousEpisode();
-        if (previous != null) {
-          unawaited(_playEpisode(previous.$1, previous.$2));
-        }
-      }
-      return true;
-    }
-    if (key == LogicalKeyboardKey.bracketRight) {
-      if (down) {
-        final next = _nextEpisode();
-        if (next != null) unawaited(_playEpisode(next.$1, next.$2));
       }
       return true;
     }
@@ -2653,6 +2917,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       _fullscreen = value;
       _fullscreenSidebarOpen = false;
       _shaderMenuOpen = false;
+      _audioMenuOpen = false;
       _controlsVisible = true;
       _hoverTopBar = false;
       _hoverBottomBar = false;
@@ -2681,6 +2946,15 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         ..setVisible(next.animeDanmakuEnabled);
       _session.danmakuVisible = next.animeDanmakuEnabled;
       if (previous == null) return;
+      if (previous.audioNormalizationEnabled != next.audioNormalizationEnabled ||
+          previous.audioNormalizationTarget != next.audioNormalizationTarget) {
+        unawaited(
+          _session.updateAudioNormalization(
+            enabled: next.audioNormalizationEnabled,
+            target: next.audioNormalizationTarget,
+          ),
+        );
+      }
       if (previous.animeShaderTier != next.animeShaderTier) {
         // A settings-side tier change is explicit only while enhancement is
         // on. Turning enhancement off clears the per-session choice, so a
@@ -2699,6 +2973,11 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     if (_shaderMenuOpen) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _shaderMenuOpen) _updateShaderAnchor(notify: true);
+      });
+    }
+    if (_audioMenuOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _audioMenuOpen) _updateAudioAnchor(notify: true);
       });
     }
     final fullscreen =
@@ -2727,7 +3006,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                             ? _buildError()
                             : _buildPlayer(),
                       ),
-                      ..._buildShaderOverlays(settings),
+                      ..._buildPlayerOverlays(settings),
                     ],
                   ),
                 ),
@@ -2744,8 +3023,55 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     return page;
   }
 
-  List<Widget> _buildShaderOverlays(AppSettings settings) {
+  List<Widget> _buildPlayerOverlays(AppSettings settings) {
     return [
+      if (_audioMenuOpen && !_loadingDetail && _loadError == null) ...[
+        Positioned.fill(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _closeAudioMenu,
+          ),
+        ),
+        Positioned(
+          left: _audioMenuLeft,
+          bottom: _audioMenuBottom,
+          child: ValueListenableBuilder<bool>(
+            valueListenable: PlayerEngine.audioDynamicsSupportedListenable,
+            builder: (context, dynamicsSupported, _) =>
+                TweenAnimationBuilder<double>(
+                  tween: Tween(begin: 0, end: 1),
+                  duration: const Duration(milliseconds: 150),
+                  curve: Curves.easeOutCubic,
+                  builder: (context, value, child) => Opacity(
+                    opacity: value,
+                    child: Transform.scale(
+                      scale: 0.96 + 0.04 * value,
+                      alignment: Alignment.bottomCenter,
+                      child: child,
+                    ),
+                  ),
+                  child: AnimeAudioMenu(
+                    enabled: _session.audioNormalizationEnabled,
+                    target: _session.audioNormalizationTarget,
+                    statusLabel: _audioStatusLabel(dynamicsSupported),
+                    onEnabledChanged: (value) => unawaited(
+                      _session.updateAudioNormalization(
+                        enabled: value,
+                        notifyCallback: true,
+                      ),
+                    ),
+                    onTargetChanged: (target) => unawaited(
+                      _session.updateAudioNormalization(
+                        target: target,
+                        notifyCallback: true,
+                      ),
+                    ),
+                    onClose: _closeAudioMenu,
+                  ),
+                ),
+          ),
+        ),
+      ],
       if (_shaderMenuOpen && !_loadingDetail && _loadError == null) ...[
         Positioned.fill(
           child: GestureDetector(
@@ -2803,6 +3129,28 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     );
   }
 
+  void _togglePlayback() {
+    if (!_session.ready) return;
+    _centerFeedbackKey.currentState?.trigger(!_session.playing);
+    unawaited(_session.togglePlay());
+  }
+
+  void _handleStageTap() {
+    if (_audioMenuOpen) {
+      _closeAudioMenu();
+      return;
+    }
+    if (_shaderMenuOpen) {
+      _closeShaderMenu();
+      return;
+    }
+    if (_fullscreen && _fullscreenSidebarOpen) {
+      _closeFullscreenSidebar();
+      return;
+    }
+    _togglePlayback();
+  }
+
   Widget _buildFullscreen(AnimeDetail detail, AppSettings settings) {
     return Stack(
       key: _playerStackKey,
@@ -2815,13 +3163,12 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
               : SystemMouseCursors.none,
           onHover: (_) => _showControlsTemporarily(),
           child: GestureDetector(
+            key: const Key('anime-tap-toggle'),
             behavior: HitTestBehavior.opaque,
             // Clicking the canvas releases any text editor so its editable
             // priority cannot keep swallowing player shortcuts.
             onTapDown: (_) => FocusManager.instance.primaryFocus?.unfocus(),
-            onTap: _fullscreenSidebarOpen
-                ? _closeFullscreenSidebar
-                : _toggleControlsVisibility,
+            onTap: _handleStageTap,
             onDoubleTap: _toggleFullscreen,
             child: _buildStage(fill: true),
           ),
@@ -2906,7 +3253,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
             ),
           ),
         ),
-        ..._buildShaderOverlays(settings),
+        ..._buildPlayerOverlays(settings),
       ],
     );
   }
@@ -3040,9 +3387,11 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                       fit: StackFit.expand,
                       children: [
                         GestureDetector(
+                          key: const Key('anime-tap-toggle'),
                           behavior: HitTestBehavior.opaque,
                           onTapDown: (_) =>
                               FocusManager.instance.primaryFocus?.unfocus(),
+                          onTap: _handleStageTap,
                           onDoubleTap: _toggleFullscreen,
                           child: _buildStage(),
                         ),
@@ -3088,7 +3437,13 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
 
   Widget _buildStage({bool fill = false}) {
     final controller = PlayerEngine.videoController;
-    final stageLoading = _resolving || _fallbackLoading || _session.loading;
+    final showStreamError =
+        !_resolving &&
+        !_fallbackLoading &&
+        (_streamError ?? _session.error) != null;
+    final stageLoading =
+        !showStreamError &&
+        (_resolving || _fallbackLoading || _session.loading);
     Widget sizedVideo(Video video) => LayoutBuilder(
       builder: (context, constraints) {
         _session.setRenderViewport(
@@ -3134,16 +3489,12 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                 );
               },
             )
-          else if (!stageLoading)
+          else if (!stageLoading && !showStreamError)
             // The overlay already owns the centre loader while a stream is
             // resolving; painting a second one here produces two overlapping
             // spinners during engine startup.
             const Center(
-              child: PiliLoader.video(
-                size: 48,
-                color: kPlayerStageLoadingAccent,
-                dark: true,
-              ),
+              child: PiliLoader.video(size: 48, dark: true),
             ),
           if (_session.ready && _danmaku.visible)
             RepaintBoundary(
@@ -3173,6 +3524,12 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
               onSecondaryTapDown: _showCanvasMenu,
             ),
           ),
+          Center(
+            child: PlayerCenterPlaybackIndicator(
+              key: _centerFeedbackKey,
+              accent: Theme.of(context).colorScheme.primary,
+            ),
+          ),
           if (_statsVisible && _session.ready)
             Positioned.fill(
               child: PiliStatsOverlay(
@@ -3183,16 +3540,20 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                 onClose: _toggleStats,
               ),
             ),
-          if ((_resolving || _session.loading) &&
+          if ((_resolving || _fallbackLoading || _session.loading) &&
               _session.firstFrameReady &&
               _session.ready)
             Positioned(
               top: 12,
               left: 0,
               right: 0,
-              child: Center(child: BiliStatusPill(text: _status)),
+              child: Center(
+                child: BiliStatusPill(
+                  text: _fallbackLoading ? _fallbackStatus : _status,
+                ),
+              ),
             ),
-          if (!_resolving && (_streamError ?? _session.error) != null)
+          if (showStreamError)
             Center(
               child: Container(
                 padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
@@ -3214,43 +3575,21 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                       ),
                     ),
                     const SizedBox(height: 8),
-                    if (_fallbackLoading)
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: PiliLoader.stream(),
-                          ),
-                          const SizedBox(width: 8),
-                          Flexible(
-                            child: Text(
-                              _fallbackStatus,
-                              style: const TextStyle(
-                                fontSize: 10.5,
-                                color: Colors.white54,
-                              ),
-                            ),
-                          ),
-                        ],
-                      )
-                    else
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          TextButton(
-                            onPressed: _resolving ? null : _retryCurrent,
-                            child: const Text('重试'),
-                          ),
-                          const SizedBox(width: 6),
-                          FilledButton(
-                            onPressed: () => unawaited(_switchToNextSource()),
-                            child: const Text('切换下一源'),
-                          ),
-                        ],
-                      ),
-                    if (!_fallbackLoading && _fallbackNotice != null) ...[
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        TextButton(
+                          onPressed: _resolving ? null : _retryCurrent,
+                          child: const Text('重试'),
+                        ),
+                        const SizedBox(width: 6),
+                        FilledButton(
+                          onPressed: () => unawaited(_switchToNextSource()),
+                          child: const Text('切换下一源'),
+                        ),
+                      ],
+                    ),
+                    if (_fallbackNotice != null) ...[
                       const SizedBox(height: 6),
                       Text(
                         _fallbackNotice!,
@@ -3408,11 +3747,13 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                                 unawaited(_session.toggleMute()),
                           ),
                           const SizedBox(width: 6),
-                          _RateButton(
-                            rate: _session.rate,
-                            accent: accent,
-                            onSelected: (value) =>
-                                unawaited(_session.setRate(value)),
+                          ValueListenableBuilder<double>(
+                            valueListenable: _session.rateNotifier,
+                            builder: (context, rate, _) => _RateButton(
+                              rate: rate,
+                              accent: accent,
+                              onSelected: _setPlaybackRate,
+                            ),
                           ),
                           const SizedBox(width: 6),
                         ] else
@@ -3436,6 +3777,20 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                           onTap: _toggleShaderMenu,
                         ),
                         const SizedBox(width: 4),
+                        if (!tight) ...[
+                          _ControlIconButton(
+                            key: _audioButtonKey,
+                            icon: Icons.graphic_eq_rounded,
+                            tooltip: settings.audioNormalizationEnabled
+                                ? '自动音量均衡：开'
+                                : '自动音量均衡：关',
+                            size: controlSize,
+                            iconSize: iconSize,
+                            active: settings.audioNormalizationEnabled,
+                            onTap: _toggleAudioMenu,
+                          ),
+                          const SizedBox(width: 4),
+                        ],
                         if (!narrow) ...[
                           _DanmakuMenuButton(
                             enabled: danmakuEnabled,
@@ -3455,7 +3810,10 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                             onTap: () => unawaited(_toggleSkipAds()),
                           ),
                         ] else
-                          PiliPopoverMenu<String>(
+                          ValueListenableBuilder<double>(
+                            valueListenable: _session.rateNotifier,
+                            builder: (context, currentRate, _) =>
+                                PiliPopoverMenu<String>(
                             tooltip: '更多播放选项',
                             width: 190,
                             onSelected: (value) {
@@ -3464,7 +3822,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                                   value.substring('rate:'.length),
                                 );
                                 if (rate != null) {
-                                  unawaited(_session.setRate(rate));
+                                  _setPlaybackRate(rate);
                                 }
                                 return;
                               }
@@ -3482,6 +3840,8 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                                 return;
                               }
                               switch (value) {
+                                case 'audio':
+                                  _toggleAudioMenu();
                                 case 'danmaku':
                                   unawaited(_toggleDanmaku());
                                 case 'ads':
@@ -3489,6 +3849,14 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                               }
                             },
                             items: [
+                              PiliPopoverMenuItem(
+                                value: 'audio',
+                                label: settings.audioNormalizationEnabled
+                                    ? '自动音量均衡：开'
+                                    : '自动音量均衡：关',
+                                icon: Icons.graphic_eq_rounded,
+                                dividerAfter: true,
+                              ),
                               for (final value in const [
                                 0.75,
                                 1.0,
@@ -3500,7 +3868,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                                   value: 'rate:$value',
                                   label: '${value}x',
                                   selected:
-                                      (_session.rate - value).abs() < 0.001,
+                                      (currentRate - value).abs() < 0.001,
                                   dividerAfter: value == 2.0,
                                 ),
                               PiliPopoverMenuItem(
@@ -3544,6 +3912,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
                                 color: Colors.white70,
                               ),
                             ),
+                          ),
                           ),
                         _ControlIconButton(
                           icon: Icons.view_sidebar_outlined,
@@ -3592,13 +3961,22 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     unawaited(_loadDanmaku());
   }
 
-  Future<bool> _loadDanmaku({bool announceMiss = false}) async {
+  Future<bool> _loadDanmaku({
+    bool announceMiss = false,
+    bool isRetry = false,
+  }) async {
     if (!_isAlive) return false;
     final episode = _currentEpisode;
     final detail = _detail;
     if (episode == null || detail == null || _danmakuLoading) return false;
+    if (!isRetry) {
+      _danmakuRetryAttempts = 0;
+    }
+    _danmakuRetryTimer?.cancel();
+    _danmakuRetryTimer = null;
     final loadId = ++_danmakuLoadId;
     _danmakuLoading = true;
+    _danmakuFailed = false;
     _danmakuEpisodeUrl = episode.url;
     _danmakuCancel?.cancel();
     final cancel = _danmakuCancel = CancelToken();
@@ -3614,7 +3992,11 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     _session.danmakuVisible = true;
     _danmaku.clear(notify: false);
     final profiler = FirstFrameProfiler.instance;
-    profiler.mark('danmaku_load_start', detail: 'cid=${_pgcEpisode?.cid ?? 0}');
+    final pgcEpisode = _pgcEpisode;
+    profiler.mark(
+      'danmaku_load_start',
+      detail: 'cid=${pgcEpisode?.cid ?? 0} attempt=${_danmakuRetryAttempts + 1}',
+    );
     try {
       final service = await ref.read(animeDanmakuServiceProvider.future);
       if (cancel.isCancelled || !_isAlive || loadId != _danmakuLoadId) {
@@ -3629,7 +4011,9 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
           episodeIndex: _episodeIndex,
           routeEpisodeCount: route.episodes.length,
           seasonId: widget.request.seasonId,
-          officialCid: _pgcEpisode?.cid ?? 0,
+          officialCid: pgcEpisode?.cid ?? 0,
+          officialAid: pgcEpisode?.aid ?? 0,
+          officialBvid: pgcEpisode?.bvid ?? '',
           duration: _session.effectiveDuration,
         ),
         cancelToken: cancel,
@@ -3638,12 +4022,16 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         return false;
       }
       if (result == null) {
+        _danmakuRetryAttempts = 0;
+        _danmakuFailed = false;
         _danmaku.clear();
         if (announceMiss) {
           _osd.showMessage('未匹配到弹幕', Icons.chat_bubble_outline_rounded);
         }
         return false;
       }
+      _danmakuRetryAttempts = 0;
+      _danmakuFailed = false;
       _danmaku.setComments(
         result.comments,
         position: _session.position,
@@ -3657,9 +4045,25 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       );
       return true;
     } catch (error) {
-      if (!_isAlive || cancel.isCancelled) return false;
-      debugPrint('[anime-danmaku] load failed: $error');
-      if (announceMiss) {
+      if (!_isAlive || cancel.isCancelled || loadId != _danmakuLoadId) {
+        return false;
+      }
+      _danmakuFailed = true;
+      debugPrint(
+        '[anime-danmaku] load failed '
+        '(attempt ${_danmakuRetryAttempts + 1}): $error',
+      );
+      if (_danmakuRetryAttempts < _maxDanmakuRetries) {
+        final delay = Duration(seconds: _danmakuRetryAttempts == 0 ? 2 : 5);
+        _danmakuRetryAttempts++;
+        _danmakuRetryTimer = Timer(delay, () {
+          _danmakuRetryTimer = null;
+          if (!_isAlive || _danmakuLoading) return;
+          if (!ref.read(appSettingsProvider).animeDanmakuEnabled) return;
+          if (_currentEpisode?.url != episode.url) return;
+          unawaited(_loadDanmaku(isRetry: true));
+        });
+      } else if (announceMiss) {
         _osd.showMessage('弹幕加载失败', Icons.error_outline_rounded);
       }
       return false;
@@ -3686,10 +4090,14 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     _danmaku.setVisible(next);
     _session.danmakuVisible = next;
     if (!next) {
+      _danmakuRetryTimer?.cancel();
+      _danmakuRetryTimer = null;
       _danmakuCancel?.cancel();
       _danmakuCancel = null;
       _danmakuLoadId++;
       _danmakuLoading = false;
+      _danmakuFailed = false;
+      _danmakuRetryAttempts = 0;
       _danmakuEpisodeUrl = null;
       _osd.showMessage('已关闭弹幕', Icons.chat_bubble_outline_rounded);
       return;
@@ -3704,7 +4112,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       _maybeLoadDanmaku();
       return;
     }
-    if (_danmakuEpisodeUrl == _currentEpisode?.url) {
+    if (_danmakuEpisodeUrl == _currentEpisode?.url && !_danmakuFailed) {
       _osd.showMessage('未匹配到弹幕', Icons.chat_bubble_outline_rounded);
       return;
     }
@@ -4104,6 +4512,7 @@ class _DanmakuMenuButtonState extends State<_DanmakuMenuButton> {
 
 class _ControlIconButton extends StatefulWidget {
   const _ControlIconButton({
+    super.key,
     required this.icon,
     required this.tooltip,
     required this.onTap,

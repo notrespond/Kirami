@@ -28,7 +28,15 @@ class AnimeSourceParseException implements Exception {
   String toString() => message;
 }
 
-/// Searches and resolves chapters for Kirami sources.
+class _InflightStreamResolve {
+  _InflightStreamResolve({required this.cancelToken, required this.future});
+
+  final CancelToken cancelToken;
+  final Future<AnimeResolvedStream> future;
+  int activeCallers = 0;
+}
+
+/// Searches and resolves chapters for PiliPala sources.
 ///
 /// `maccms_json` uses the standard MacCMS JSON API; `html_css` uses the small
 /// `selector@attr1|attr2` protocol shared with the server's probe script.
@@ -66,7 +74,7 @@ class AnimeSourceParser {
   final AnimeTtlCache<String, List<AnimeSearchHit>> _searchCache;
   final AnimeTtlCache<String, AnimeDetail> _detailCache;
   final AnimeTtlCache<String, AnimeResolvedStream> _streamCache;
-  final Map<String, Future<AnimeResolvedStream>> _streamInflight = {};
+  final Map<String, _InflightStreamResolve> _streamInflight = {};
   final AnimePlaylistSnapshotCache playlistCache;
 
   @visibleForTesting
@@ -210,44 +218,72 @@ class AnimeSourceParser {
     if (cached != null) {
       return Future<AnimeResolvedStream>.value(cached);
     }
-    final existing = _streamInflight[key];
-    if (existing != null) return _raceCancellation(existing, cancelToken);
-    late final Future<AnimeResolvedStream> future;
-    future = _resolveStreamUncached(source, episode, key: key).whenComplete(() {
-      if (identical(_streamInflight[key], future)) {
-        _streamInflight.remove(key);
-      }
-    });
-    _streamInflight[key] = future;
-    return _raceCancellation(future, cancelToken);
+    var entry = _streamInflight[key];
+    if (entry == null) {
+      final sharedCancel = CancelToken();
+      late final _InflightStreamResolve created;
+      final future = _resolveStreamUncached(
+        source,
+        episode,
+        key: key,
+        cancelToken: sharedCancel,
+      ).whenComplete(() {
+        if (identical(_streamInflight[key], created)) {
+          _streamInflight.remove(key);
+        }
+      });
+      created = _InflightStreamResolve(
+        cancelToken: sharedCancel,
+        future: future,
+      );
+      _streamInflight[key] = created;
+      entry = created;
+    }
+    return _joinInflight(key, entry, cancelToken);
   }
 
-  /// Returns [future]'s result, but completes with a cancellation error as
-  /// soon as [cancelToken] fires. The shared request keeps running so another
-  /// caller (or the next play action) can still use its cached result.
-  Future<AnimeResolvedStream> _raceCancellation(
-    Future<AnimeResolvedStream> future,
+  /// Joins an in-flight resolve with caller ref-counting.
+  ///
+  /// Cancelling one [cancelToken] fails only that caller when another caller
+  /// (for instance a prefetcher or uncancelled request) is still waiting; once
+  /// all callers cancel, the shared resolve's [CancelToken] is cancelled too.
+  Future<AnimeResolvedStream> _joinInflight(
+    String key,
+    _InflightStreamResolve entry,
     CancelToken? cancelToken,
   ) {
-    if (cancelToken == null) return future;
+    entry.activeCallers++;
+    if (cancelToken == null) return entry.future;
     final completer = Completer<AnimeResolvedStream>();
-    void cancel() {
-      if (!completer.isCompleted) {
-        completer.completeError(const AnimeStreamException('请求已取消'));
+    void onCallerCancel() {
+      if (completer.isCompleted) return;
+      completer.completeError(const AnimeStreamException('请求已取消'));
+      entry.activeCallers--;
+      if (entry.activeCallers <= 0 && !entry.cancelToken.isCancelled) {
+        entry.cancelToken.cancel('all_callers_cancelled');
+        if (identical(_streamInflight[key], entry)) {
+          _streamInflight.remove(key);
+        }
       }
     }
 
     if (cancelToken.isCancelled) {
-      cancel();
+      onCallerCancel();
       return completer.future;
     }
-    cancelToken.whenCancel.then((_) => cancel());
-    future.then(
+    cancelToken.whenCancel.then((_) => onCallerCancel());
+    entry.future.then(
       (value) {
-        if (!completer.isCompleted) completer.complete(value);
+        if (!completer.isCompleted) {
+          entry.activeCallers--;
+          completer.complete(value);
+        }
       },
       onError: (Object error, StackTrace stack) {
-        if (!completer.isCompleted) completer.completeError(error, stack);
+        if (!completer.isCompleted) {
+          entry.activeCallers--;
+          completer.completeError(error, stack);
+        }
       },
     );
     return completer.future;
@@ -257,25 +293,34 @@ class AnimeSourceParser {
     AnimeSource source,
     AnimeEpisode episode, {
     required String key,
+    required CancelToken cancelToken,
   }) async {
     debugPrint(
       '[anime-resolve] source=${source.name} start episode=${episode.url}',
     );
     try {
-      final stream = await resolver.resolve(episode.url, source);
-      _streamCache.put(key, stream);
-      health?.recordSuccess(source.id);
-      debugPrint(
-        '[anime-resolve] source=${source.name} resolved '
-        'kind=${stream.kind.name} url=${stream.url}',
+      final stream = await resolver.resolve(
+        episode.url,
+        source,
+        cancelToken: cancelToken,
       );
+      if (!cancelToken.isCancelled) {
+        _streamCache.put(key, stream);
+        health?.recordSuccess(source.id);
+        debugPrint(
+          '[anime-resolve] source=${source.name} resolved '
+          'kind=${stream.kind.name} url=${stream.url}',
+        );
+      }
       return stream;
     } catch (error) {
-      health?.recordFailure(source.id);
-      debugPrint(
-        '[anime-resolve] source=${source.name} failed '
-        'episode=${episode.url} error=${error.runtimeType}: $error',
-      );
+      if (!cancelToken.isCancelled) {
+        health?.recordFailure(source.id);
+        debugPrint(
+          '[anime-resolve] source=${source.name} failed '
+          'episode=${episode.url} error=${error.runtimeType}: $error',
+        );
+      }
       rethrow;
     }
   }

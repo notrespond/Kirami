@@ -22,6 +22,8 @@ param(
     [string[]]$Improved = @(),
     [string[]]$Fixed = @(),
     [string]$ReleaseNotesUrl = "",
+    [string]$DistDir = "",
+    [switch]$AllowStrippedLibmpv,
     [string[]]$DartDefine = @()
 )
 
@@ -30,8 +32,21 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $pubspecPath = Join-Path $root "pubspec.yaml"
 $releaseDir = Join-Path $root "build\windows\x64\runner\Release"
-$distDir = Join-Path $root "dist"
+if ([string]::IsNullOrWhiteSpace($DistDir)) {
+    $distDir = Join-Path $root "dist"
+} elseif ([IO.Path]::IsPathRooted($DistDir)) {
+    $distDir = [IO.Path]::GetFullPath($DistDir)
+} else {
+    $distDir = [IO.Path]::GetFullPath((Join-Path (Get-Location).Path $DistDir))
+}
 $issPath = Join-Path $root "installer\kirami.iss"
+
+# Pinned full libmpv 0.42 build (see scripts\prepare_libmpv.ps1) and the
+# known stripped 0.36 fallback shipped by media_kit_libs_windows_video.
+$expectedLibmpvSha256 = "0cdea144d82472c0fa7b74e6184d30cbea123d2bcad9f4f8dec9bded4fccb62a"
+$expectedLibmpvSize = 123267584
+$strippedLibmpvSha256 = "d5f0694b08c124e785d858d00082f3e3b158dd9138bfc48c0382bf1eb443a5fc"
+$strippedLibmpvSize = 29764622
 
 Write-Host "== 1/4 read pubspec version ==" -ForegroundColor Cyan
 $pubspec = Get-Content -Raw -LiteralPath $pubspecPath
@@ -76,16 +91,66 @@ if ($SkipBuild) {
         Pop-Location
     }
 }
+$legacyExe = Join-Path $releaseDir "PiliPala.exe"
+if (Test-Path -LiteralPath $legacyExe) {
+    Remove-Item -LiteralPath $legacyExe -Force
+    Write-Host "Removed legacy binary: $legacyExe" -ForegroundColor Yellow
+}
 if (-not (Test-Path -LiteralPath (Join-Path $releaseDir "Kirami.exe"))) {
     throw "Release output is missing: $releaseDir"
 }
 
+Write-Host "== 2a/4 verify no bundled ASR artifacts ==" -ForegroundColor Cyan
+$releaseFull = [IO.Path]::GetFullPath($releaseDir).TrimEnd('\')
+$forbiddenArtifacts = @()
+foreach ($item in (Get-ChildItem -LiteralPath $releaseFull -Recurse -Force)) {
+    $relative = $item.FullName.Substring($releaseFull.Length).TrimStart('\')
+    $relativeLower = $relative.Replace('\', '/').ToLowerInvariant()
+    $nameLower = $item.Name.ToLowerInvariant()
+    $isForbidden =
+        ($nameLower -like 'kirami-asr*') -or
+        ($nameLower -like 'onnxruntime*.dll') -or
+        ($nameLower -like 'sherpa-onnx*.dll') -or
+        ($nameLower -like '*.onnx') -or
+        ($nameLower -like 'ggml*.dll') -or
+        ($nameLower -like '*.gguf') -or
+        ($nameLower -like 'fsmn-vad*') -or
+        ($nameLower -like 'silero*') -or
+        ($relativeLower -like 'plugins/*') -or
+        ($relativeLower -like 'models/zh_en/*') -or
+        ($relativeLower -like 'models/multi/*')
+    if ($isForbidden) {
+        $forbiddenArtifacts += $relative
+    }
+}
+if ($forbiddenArtifacts.Count -gt 0) {
+    $list = ($forbiddenArtifacts | Sort-Object | Select-Object -First 20) -join ", "
+    throw "Main Release directory contains forbidden ASR/plugin artifacts: $list"
+}
+Write-Host "ASR gate: main Release directory is clean" -ForegroundColor Green
+
+Write-Host "== 2b/4 verify bundled libmpv ==" -ForegroundColor Cyan
+$libmpvPath = Join-Path $releaseDir "libmpv-2.dll"
+if (-not (Test-Path -LiteralPath $libmpvPath -PathType Leaf)) {
+    throw "Release output is missing libmpv-2.dll: $libmpvPath. Run scripts\prepare_libmpv.ps1 first."
+}
+$libmpvItem = Get-Item -LiteralPath $libmpvPath
+$libmpvHash = (Get-FileHash -LiteralPath $libmpvPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$hasFullLibmpv = ($libmpvItem.Length -eq $expectedLibmpvSize) -and ($libmpvHash -eq $expectedLibmpvSha256)
+$hasStrippedLibmpv = ($libmpvItem.Length -eq $strippedLibmpvSize) -and ($libmpvHash -eq $strippedLibmpvSha256)
+if ($hasFullLibmpv) {
+    Write-Host "libmpv: pinned full 0.42 build verified ($libmpvHash)" -ForegroundColor Green
+} elseif ($AllowStrippedLibmpv -and $hasStrippedLibmpv) {
+    Write-Warning "libmpv: using known stripped 0.36 build (-AllowStrippedLibmpv); dynamic audio filters are unavailable."
+} else {
+    $message = "libmpv-2.dll verification failed (size=$($libmpvItem.Length), sha256=$libmpvHash). " +
+        "Run scripts\prepare_libmpv.ps1 to install the pinned 0.42 build, " +
+        "or pass -AllowStrippedLibmpv to allow the known stripped 0.36 fallback."
+    throw $message
+}
+
 Write-Host "== 3/4 compile Inno Setup installer ==" -ForegroundColor Cyan
 if (-not (Test-Path -LiteralPath $issPath)) { throw "Missing installer script: $issPath" }
-$folderPickerPath = Join-Path $root "installer\folder_picker.exe"
-if (-not (Test-Path -LiteralPath $folderPickerPath)) {
-    throw "Missing installer\folder_picker.exe. Run scripts\fetch_tools.ps1 first."
-}
 
 $isccCandidates = @()
 if ($env:LOCALAPPDATA) {
@@ -119,7 +184,7 @@ foreach ($utf8File in @($issPath, $languagePath)) {
 Write-Host "language:  ChineseSimplified.isl (UTF-8 BOM)" -ForegroundColor Green
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-$isccArgs = @("/DAppVersion=$version", $issPath)
+$isccArgs = @("/DAppVersion=$version", "/DOutputDir=$distDir", $issPath)
 $isccOutput = & $iscc @isccArgs 2>&1
 $isccOutput | ForEach-Object { Write-Host $_ }
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
@@ -154,7 +219,7 @@ if ($Added.Count -eq 0) { $Added = @("Describe a new feature here.") }
 if ($Improved.Count -eq 0) { $Improved = @("Describe an improvement here.") }
 if ($Fixed.Count -eq 0) { $Fixed = @("Describe a fix here.") }
 if ([string]::IsNullOrWhiteSpace($ReleaseNotesUrl)) {
-    $ReleaseNotesUrl = "https://github.com/notrespond/kirami-releases/releases/tag/v$version"
+    $ReleaseNotesUrl = "https://github.com/notrespond/Kirami/releases/tag/v$version"
 }
 # Keep the legacy flat list for older clients while new clients render the
 # structured highlights/sections.

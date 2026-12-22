@@ -67,7 +67,7 @@ class AnimeSourceStore {
   static const disabledIdsFileName = 'disabled_source_ids.json';
 
   Future<File> _file(String name) async {
-    final root = directory ?? await AppStorage.ensureKiramiDataDir();
+    final root = directory ?? await AppStorage.ensurePiliPalaDataDir();
     if (!await root.exists()) {
       await AppStorage.retryFileSystem(() => root.create(recursive: true));
     }

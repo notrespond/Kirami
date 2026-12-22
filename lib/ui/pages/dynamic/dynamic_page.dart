@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../../core/content/bili_emote_parser.dart';
 import '../../../core/widgets/pili_loader.dart';
 import '../../../core/widgets/pili_text_context_menu.dart';
 
@@ -14,6 +16,7 @@ import '../../../core/content/content_text.dart';
 import '../../../core/network/api_exception.dart';
 import '../../../features/anime/pgc_navigation.dart';
 import '../../../models/account.dart';
+import '../../../models/comment_item.dart';
 import '../../../models/dynamic_item.dart';
 import '../../../models/live_room.dart';
 import '../../../providers/account_provider.dart';
@@ -25,6 +28,7 @@ import 'package:bilipure/core/widgets/pili_toast.dart';
 import '../../widgets/comment_message.dart';
 import '../../widgets/content_state.dart';
 import '../../widgets/live_pulse_dot.dart';
+import '../messages/widgets/message_link_opener.dart';
 import '../vip/qr_login_dialog.dart';
 import 'dynamic_comment_drawer.dart';
 
@@ -505,6 +509,88 @@ Color _cardBorderColor(BuildContext context) =>
     ? Colors.white.withValues(alpha: 0.10)
     : Colors.black.withValues(alpha: 0.10);
 
+class _DynamicRichText extends StatefulWidget {
+  const _DynamicRichText({
+    required this.text,
+    required this.jumpUrls,
+    required this.style,
+    this.maxLines,
+    this.overflow,
+  });
+
+  final String text;
+  final List<BiliJumpUrlItem> jumpUrls;
+  final TextStyle style;
+  final int? maxLines;
+  final TextOverflow? overflow;
+
+  @override
+  State<_DynamicRichText> createState() => _DynamicRichTextState();
+}
+
+class _DynamicRichTextState extends State<_DynamicRichText> {
+  final List<TapGestureRecognizer> _recognizers = [];
+  TextSpan? _span;
+  String? _sourceText;
+  List<BiliJumpUrlItem>? _sourceJumpUrls;
+  Color? _primaryColor;
+  double? _fontSize;
+
+  @override
+  void dispose() {
+    _disposeRecognizers();
+    super.dispose();
+  }
+
+  void _disposeRecognizers() {
+    for (final recognizer in _recognizers) {
+      recognizer.dispose();
+    }
+    _recognizers.clear();
+  }
+
+  TextSpan _ensureSpan(Color primary) {
+    final same = _span != null &&
+        _sourceText == widget.text &&
+        identical(_sourceJumpUrls, widget.jumpUrls) &&
+        _primaryColor == primary &&
+        _fontSize == widget.style.fontSize;
+    if (same) return _span!;
+    _disposeRecognizers();
+    _sourceText = widget.text;
+    _sourceJumpUrls = widget.jumpUrls;
+    _primaryColor = primary;
+    _fontSize = widget.style.fontSize;
+    _span = BiliEmoteParser.buildRichSpan(
+      message: widget.text,
+      emotes: const [],
+      jumpUrls: widget.jumpUrls,
+      primaryColor: primary,
+      onOpenLink: (url) {
+        if (mounted) unawaited(openMessageLink(context, url));
+      },
+      recognizers: _recognizers,
+      fontSize: widget.style.fontSize ?? 13,
+      detectExternalLinks: false,
+    );
+    return _span!;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
+    return SelectionArea(
+      contextMenuBuilder: buildPiliSelectableContextMenu,
+      child: Text.rich(
+        _ensureSpan(primary),
+        style: widget.style,
+        maxLines: widget.maxLines,
+        overflow: widget.overflow ?? TextOverflow.clip,
+      ),
+    );
+  }
+}
+
 class _DynamicCard extends ConsumerWidget {
   const _DynamicCard({
     super.key,
@@ -549,12 +635,10 @@ class _DynamicCard extends ConsumerWidget {
           ),
           if (item.text.isNotEmpty) ...[
             const SizedBox(height: 10),
-            SelectionArea(
-              contextMenuBuilder: buildPiliSelectableContextMenu,
-              child: Text(
-                item.text,
-                style: const TextStyle(fontSize: 13, height: 1.55),
-              ),
+            _DynamicRichText(
+              text: item.text,
+              jumpUrls: item.biliJumpUrls,
+              style: const TextStyle(fontSize: 13, height: 1.55),
             ),
           ] else if (item.original == null &&
               item.images.isEmpty &&
@@ -788,14 +872,12 @@ class _OriginalDynamicCard extends StatelessWidget {
           ),
           if (item.text.isNotEmpty) ...[
             const SizedBox(height: 8),
-            SelectionArea(
-              contextMenuBuilder: buildPiliSelectableContextMenu,
-              child: Text(
-                item.text,
-                maxLines: 4,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12, height: 1.5),
-              ),
+            _DynamicRichText(
+              text: item.text,
+              jumpUrls: item.biliJumpUrls,
+              maxLines: 4,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, height: 1.5),
             ),
           ],
           if (item.images.isNotEmpty)
@@ -899,7 +981,7 @@ class _LivePreview extends StatelessWidget {
                   children: [
                     BiliNetworkImage(
                       url: item.coverUrl,
-                      memCacheWidth: 400,
+                      memCacheWidth: 320,
                       preset: BiliImagePreset.videoCover,
                       fallback: ColoredBox(color: cs.surfaceContainerHighest),
                     ),
@@ -1008,7 +1090,7 @@ class _MediaPreview extends StatelessWidget {
                 children: [
                   BiliNetworkImage(
                     url: coverUrl,
-                    memCacheWidth: 400,
+                    memCacheWidth: 320,
                     preset: BiliImagePreset.videoCover,
                     fallback: ColoredBox(color: cs.surfaceContainerHighest),
                   ),
@@ -1113,7 +1195,7 @@ class _DynamicImages extends StatelessWidget {
                     borderRadius: BorderRadius.circular(8),
                     child: BiliNetworkImage(
                       url: url,
-                      memCacheWidth: 500,
+                      memCacheWidth: 360,
                       preset: BiliImagePreset.original,
                     ),
                   ),

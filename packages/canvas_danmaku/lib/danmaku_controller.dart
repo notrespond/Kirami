@@ -10,12 +10,14 @@ class DanmakuController<T> {
   final VoidCallback resume;
   final VoidCallback clear;
   final void Function(bool Function(DanmakuContentItem<T>) test) removeWhere;
+  final void Function(int? Function(T? extra) resolver) syncHighLikeCounts;
   final DanmakuOption Function() getOption;
   final bool Function() isRunning;
   final Iterable<DanmakuItem<T>> Function(Offset) findDanmaku;
   final DanmakuItem<T>? Function(Offset) findSingleDanmaku;
   final double Function() getViewWidth;
   final double Function() getViewHeight;
+  final Listenable tickListenable;
 
   final List<DanmakuItem<T>> scrollDanmaku;
   final List<DanmakuItem<T>> staticDanmaku;
@@ -36,12 +38,14 @@ class DanmakuController<T> {
     required this.resume,
     required this.clear,
     required this.removeWhere,
+    required this.syncHighLikeCounts,
     required this.getOption,
     required this.isRunning,
     required this.findDanmaku,
     required this.findSingleDanmaku,
     required this.getViewWidth,
     required this.getViewHeight,
+    required this.tickListenable,
     required this.scrollDanmaku,
     required this.staticDanmaku,
     required this.specialDanmaku,

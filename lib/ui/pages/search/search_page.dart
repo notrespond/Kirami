@@ -26,10 +26,13 @@ import '../../../features/anime/ui/anime_filter_chip.dart';
 import '../../../features/anime/ui/anime_rule_manager_dialog.dart';
 import '../../../features/anime/ui/anime_source_manager_button.dart';
 import '../../../features/anime/ui/anime_source_picker.dart';
+import '../../../models/bangumi_channel.dart';
 import '../../../models/global_search.dart';
 import '../../../models/search_items.dart' as legacy;
 import '../../../models/video_summary.dart';
+import '../../../providers/account_provider.dart';
 import '../../../providers/global_search_provider.dart';
+import '../../../providers/home_channel_providers.dart';
 import '../../../providers/search_providers.dart';
 import 'widgets/search_cards.dart';
 import 'widgets/search_latency_button.dart';
@@ -248,6 +251,11 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       return const SearchSkeletonView();
     }
     final tab = search.tab;
+    final account = ref.watch(accountProvider).asData?.value;
+    final accountFollowed = account == null
+        ? const <FollowedBangumi>[]
+        : (ref.watch(bangumiFollowProvider).asData?.value.items ??
+              const <FollowedBangumi>[]);
     return Column(
       children: [
         _buildToolbar(tab, sourceCount),
@@ -256,7 +264,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
             duration: const Duration(milliseconds: 160),
             child: KeyedSubtree(
               key: ValueKey<SearchTab>(tab),
-              child: _body(tab, progress, sources),
+              child: _body(tab, progress, accountFollowed, sources),
             ),
           ),
         ),
@@ -477,17 +485,18 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   Widget _body(
     SearchTab tab,
     List<AnimeWatchProgress> progress,
+    List<FollowedBangumi> accountFollowed,
     List<AnimeSource> sources,
   ) {
     switch (tab) {
       case SearchTab.all:
-        return _allBody(progress, sources);
+        return _allBody(progress, accountFollowed, sources);
       case SearchTab.video:
         return _videoBody();
       case SearchTab.bangumi:
-        return _bangumiBody(progress);
+        return _bangumiBody(progress, accountFollowed);
       case SearchTab.ft:
-        return _ftBody(progress, sources);
+        return _ftBody(progress, accountFollowed, sources);
       case SearchTab.vod:
         return _vodBody(sources);
       case SearchTab.live:
@@ -499,13 +508,14 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
   Widget _allBody(
     List<AnimeWatchProgress> progress,
+    List<FollowedBangumi> accountFollowed,
     List<AnimeSource> sources,
   ) {
     if (!_spotlightDecided) {
       return const SearchSkeletonView();
     }
     final controller = _controller!;
-    final primary = _primary(progress);
+    final primary = _primary(progress, accountFollowed);
     final up = _spotlightUp();
     final keyword = ref.read(globalSearchProvider).keyword;
     final exactUp = primary == null ? _exactUp(keyword) : null;
@@ -574,7 +584,10 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     );
   }
 
-  SpotlightPrimary? _primary(List<AnimeWatchProgress> progress) {
+  SpotlightPrimary? _primary(
+    List<AnimeWatchProgress> progress,
+    List<FollowedBangumi> accountFollowed,
+  ) {
     final pgc = _spotlightPgc;
     if (pgc != null) {
       final item = animeItemFromPgc(pgc);
@@ -586,9 +599,20 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         sourceLabel: 'B站官源',
         sourceKind: SearchSourceBadgeKind.bilibili,
         score: pgc.score,
-        followed: isAnimeFollowed(progress, item),
+        followed: isAnimeFollowed(
+          progress,
+          item,
+          accountFollowed: accountFollowed,
+        ),
         onFollow: item.seasonId > 0
-            ? () => toggleAnimeFollow(context, ref, item)
+            ? () => unawaited(
+                toggleAnimeFollow(
+                  context,
+                  ref,
+                  item,
+                  accountFollowed: accountFollowed,
+                ),
+              )
             : null,
         onPlay: () => openPgcSearchItem(context, pgc),
       );
@@ -604,7 +628,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       sourceKind: SearchSourceBadgeKind.library,
       score: library.score,
       followed: isAnimeFollowed(progress, library),
-      onFollow: () => toggleAnimeFollow(context, ref, library),
+      onFollow: () => unawaited(toggleAnimeFollow(context, ref, library)),
       onPlay: () => openAnimeLibraryItem(context, library),
     );
   }
@@ -651,13 +675,17 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     );
   }
 
-  Widget _bangumiBody(List<AnimeWatchProgress> progress) {
+  Widget _bangumiBody(
+    List<AnimeWatchProgress> progress,
+    List<FollowedBangumi> accountFollowed,
+  ) {
     return ValueListenableBuilder<GlobalFocusSearchSlice>(
       valueListenable: _controller!.focusSlice,
       builder: (context, focus, _) {
         final entries = <Widget>[
           if (_bangumiFilter != _BangumiFilter.library)
-            for (final item in focus.pgcBangumi) _pgcMediaCard(item, progress),
+            for (final item in focus.pgcBangumi)
+              _pgcMediaCard(item, progress, accountFollowed),
           if (_bangumiFilter != _BangumiFilter.bilibili)
             for (final item in focus.library) _libraryMediaCard(item, progress),
         ];
@@ -674,6 +702,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
   Widget _ftBody(
     List<AnimeWatchProgress> progress,
+    List<FollowedBangumi> accountFollowed,
     List<AnimeSource> sources,
   ) {
     return ValueListenableBuilder<GlobalFocusSearchSlice>(
@@ -682,7 +711,10 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         final showBili = _ftFilter != _FtFilter.vod;
         final showVod = _ftFilter != _FtFilter.bilibili;
         final biliCards = showBili
-            ? [for (final item in focus.pgcFilms) _pgcFilmCard(item, progress)]
+            ? [
+                for (final item in focus.pgcFilms)
+                  _pgcFilmCard(item, progress, accountFollowed),
+              ]
             : const <Widget>[];
         return ValueListenableBuilder<Map<String, int>>(
           valueListenable: _controller!.vodLatency,
@@ -782,19 +814,35 @@ class _SearchPageState extends ConsumerState<SearchPage> {
             const SliverToBoxAdapter(child: SizedBox(height: 10)),
             SliverPadding(
               padding: const EdgeInsets.symmetric(horizontal: 24),
-              sliver: SliverGrid.builder(
-                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                  maxCrossAxisExtent: 300,
-                  mainAxisSpacing: 18,
-                  crossAxisSpacing: 18,
-                  childAspectRatio: 1.18,
-                ),
-                itemCount: live.items.length,
-                itemBuilder: (context, index) {
-                  final item = live.items[index];
-                  return LiveRoomCard(
-                    room: liveRoomFromSearch(item),
-                    onTap: () => openSearchLive(context, item),
+              sliver: SliverLayoutBuilder(
+                builder: (context, constraints) {
+                  const spacing = 16.0;
+                  final width = constraints.crossAxisExtent;
+                  final columns = width >= 1180
+                      ? 5
+                      : width >= 900
+                      ? 4
+                      : width >= 640
+                      ? 3
+                      : 2;
+                  final cardWidth =
+                      (width - spacing * (columns - 1)) / columns;
+                  return SliverGrid.builder(
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: columns,
+                      mainAxisSpacing: 22,
+                      crossAxisSpacing: spacing,
+                      mainAxisExtent: LiveRoomCard.estimatedHeight(cardWidth),
+                    ),
+                    itemCount: live.items.length,
+                    itemBuilder: (context, index) {
+                      final item = live.items[index];
+                      return LiveRoomCard(
+                        key: ValueKey(item.roomId),
+                        room: liveRoomFromSearch(item),
+                        onTap: () => openSearchLive(context, item),
+                      );
+                    },
                   );
                 },
               ),
@@ -966,6 +1014,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   Widget _pgcMediaCard(
     legacy.BangumiSearchItem item,
     List<AnimeWatchProgress> progress,
+    List<FollowedBangumi> accountFollowed,
   ) {
     final anime = animeItemFromPgc(item);
     return SearchMediaCard(
@@ -976,9 +1025,20 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       sourceLabel: 'B站官源',
       sourceKind: SearchSourceBadgeKind.bilibili,
       score: item.score,
-      followed: isAnimeFollowed(progress, anime),
+      followed: isAnimeFollowed(
+        progress,
+        anime,
+        accountFollowed: accountFollowed,
+      ),
       onFollow: anime.seasonId > 0
-          ? () => toggleAnimeFollow(context, ref, anime)
+          ? () => unawaited(
+              toggleAnimeFollow(
+                context,
+                ref,
+                anime,
+                accountFollowed: accountFollowed,
+              ),
+            )
           : null,
       onPlay: () => openPgcSearchItem(context, item),
     );
@@ -987,7 +1047,8 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   Widget _pgcFilmCard(
     legacy.BangumiSearchItem item,
     List<AnimeWatchProgress> progress,
-  ) => _pgcMediaCard(item, progress);
+    List<FollowedBangumi> accountFollowed,
+  ) => _pgcMediaCard(item, progress, accountFollowed);
 
   Widget _libraryMediaCard(AnimeItem item, List<AnimeWatchProgress> progress) {
     return SearchMediaCard(
@@ -1002,7 +1063,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       sourceKind: SearchSourceBadgeKind.library,
       score: item.score,
       followed: isAnimeFollowed(progress, item),
-      onFollow: () => toggleAnimeFollow(context, ref, item),
+      onFollow: () => unawaited(toggleAnimeFollow(context, ref, item)),
       onPlay: () => openAnimeLibraryItem(context, item),
     );
   }

@@ -1,4 +1,5 @@
 import 'package:bilipure/features/anime/danmaku/anime_danmaku_controller.dart';
+import 'package:bilipure/models/app_settings.dart';
 import 'package:bilipure/models/danmaku_comment.dart';
 import 'package:bilipure/models/danmaku_filter.dart';
 import 'package:canvas_danmaku/canvas_danmaku.dart';
@@ -141,6 +142,39 @@ void main() {
       anime.advance(const Duration(milliseconds: 2100));
       await _drain(tester);
       expect(screen.scrollDanmaku, isEmpty);
+
+      anime.dispose();
+    },
+  );
+
+  testWidgets(
+    'changing filter or merge mode keeps index aligned with positive offset',
+    (tester) async {
+      final anime = AnimeDanmakuController();
+      final screen = await _pump(tester, anime);
+      anime.setPlaying(true);
+      anime.setOffset(const Duration(seconds: 3));
+      anime.setComments([
+        _comment('早', 1),
+        _comment('中', 5),
+        _comment('晚', 9),
+      ], position: const Duration(seconds: 3));
+
+      // Effective position is 3s + 3s = 6s, so '早'(1s) and '中'(5s) are past
+      // while '晚'(9s) is still ahead. Updating filter rules rebuilds entries
+      // and must NOT rewind using `_lastPosition - offset` (= 0s).
+      anime.filter = DanmakuFilter(textRules: ['屏蔽词']);
+      anime.applySettings(
+        AppSettings(filterTextRules: const ['屏蔽词']),
+      );
+      anime.advance(const Duration(milliseconds: 3200));
+      await _drain(tester);
+      expect(screen.scrollDanmaku, isEmpty);
+
+      anime.advance(const Duration(milliseconds: 6100));
+      await _drain(tester);
+      expect(screen.scrollDanmaku.length, 1);
+      expect(screen.scrollDanmaku.single.content.text, '晚');
 
       anime.dispose();
     },

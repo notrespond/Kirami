@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:bilipure/features/anime/engine/stream_resolver.dart';
 import 'package:bilipure/features/anime/engine/webview_sniff_resolver.dart';
 import 'package:bilipure/features/anime/models/anime_source.dart';
@@ -8,9 +10,14 @@ import 'package:flutter_test/flutter_test.dart';
 class _FakeResolver implements VideoStreamResolver {
   _FakeResolver(this.callback);
 
-  final Future<AnimeResolvedStream> Function(String url, AnimeSource source)
+  final Future<AnimeResolvedStream> Function(
+    String url,
+    AnimeSource source,
+    CancelToken? cancelToken,
+  )
   callback;
   int calls = 0;
+  final List<CancelToken?> tokens = [];
 
   @override
   Future<AnimeResolvedStream> resolve(
@@ -19,7 +26,8 @@ class _FakeResolver implements VideoStreamResolver {
     CancelToken? cancelToken,
   }) {
     calls++;
-    return callback(episodePageUrl, source);
+    tokens.add(cancelToken);
+    return callback(episodePageUrl, source, cancelToken);
   }
 }
 
@@ -176,8 +184,8 @@ void main() {
     );
 
     test('returns the static result without sniffing', () async {
-      final http = _FakeResolver((_, _) async => stream);
-      final sniff = _FakeResolver((_, _) async => stream);
+      final http = _FakeResolver((_, _, _) async => stream);
+      final sniff = _FakeResolver((_, _, _) async => stream);
       final tiered = TieredStreamResolver(
         http: http,
         sniff: sniff,
@@ -189,12 +197,12 @@ void main() {
 
     test('sniffs only for dynamic-marked errors when enabled', () async {
       final http = _FakeResolver(
-        (_, _) async => throw const AnimeStreamException(
+        (_, _, _) async => throw const AnimeStreamException(
           'static',
           requiresDynamicSniff: true,
         ),
       );
-      final sniff = _FakeResolver((_, _) async => stream);
+      final sniff = _FakeResolver((_, _, _) async => stream);
       final tiered = TieredStreamResolver(
         http: http,
         sniff: sniff,
@@ -206,12 +214,12 @@ void main() {
 
     test('surfaces an actionable sniff-setting error when disabled', () async {
       final http = _FakeResolver(
-        (_, _) async => throw const AnimeStreamException(
+        (_, _, _) async => throw const AnimeStreamException(
           'static',
           requiresDynamicSniff: true,
         ),
       );
-      final sniff = _FakeResolver((_, _) async => stream);
+      final sniff = _FakeResolver((_, _, _) async => stream);
       final tiered = TieredStreamResolver(
         http: http,
         sniff: sniff,
@@ -243,9 +251,9 @@ void main() {
 
     test('does not sniff for non-dynamic errors', () async {
       final http = _FakeResolver(
-        (_, _) async => throw const AnimeStreamException('static'),
+        (_, _, _) async => throw const AnimeStreamException('static'),
       );
-      final sniff = _FakeResolver((_, _) async => stream);
+      final sniff = _FakeResolver((_, _, _) async => stream);
       final tiered = TieredStreamResolver(
         http: http,
         sniff: sniff,
@@ -260,13 +268,13 @@ void main() {
 
     test('aggregates static and sniff failures', () async {
       final http = _FakeResolver(
-        (_, _) async => throw const AnimeStreamException(
+        (_, _, _) async => throw const AnimeStreamException(
           'static',
           requiresDynamicSniff: true,
         ),
       );
       final sniff = _FakeResolver(
-        (_, _) async => throw const AnimeStreamException('dynamic'),
+        (_, _, _) async => throw const AnimeStreamException('dynamic'),
       );
       final tiered = TieredStreamResolver(
         http: http,
@@ -295,8 +303,8 @@ void main() {
           baseUrl: 'https://sniff.example/',
           stream: const AnimeSourceStreamConfig(strategy: 'webview_sniff'),
         );
-        final http = _FakeResolver((_, _) async => stream);
-        final sniff = _FakeResolver((_, _) async => stream);
+        final http = _FakeResolver((_, _, _) async => stream);
+        final sniff = _FakeResolver((_, _, _) async => stream);
         final tiered = TieredStreamResolver(
           http: http,
           sniff: sniff,
@@ -321,8 +329,8 @@ void main() {
           baseUrl: 'https://sniff.example/',
           stream: const AnimeSourceStreamConfig(strategy: 'webview_sniff'),
         );
-        final http = _FakeResolver((_, _) async => stream);
-        final sniff = _FakeResolver((_, _) async => stream);
+        final http = _FakeResolver((_, _, _) async => stream);
+        final sniff = _FakeResolver((_, _, _) async => stream);
         final tiered = TieredStreamResolver(
           http: http,
           sniff: sniff,
@@ -336,5 +344,114 @@ void main() {
         expect(sniff.calls, 0);
       },
     );
+
+    test(
+      'returns immediately without resolving or sniffing when pre-cancelled',
+      () async {
+        final http = _FakeResolver((_, _, _) async => stream);
+        final sniff = _FakeResolver((_, _, _) async => stream);
+        final tiered = TieredStreamResolver(
+          http: http,
+          sniff: sniff,
+          sniffEnabled: true,
+        );
+        final cancelToken = CancelToken()..cancel('already_cancelled');
+        await expectLater(
+          tiered.resolve(
+            'https://page',
+            source,
+            cancelToken: cancelToken,
+          ),
+          throwsA(
+            isA<AnimeStreamException>().having(
+              (error) => error.message,
+              'message',
+              '请求已取消',
+            ),
+          ),
+        );
+        expect(http.calls, 0);
+        expect(sniff.calls, 0);
+      },
+    );
+
+    testWidgets(
+      'static timeout cancels underlying http token before sniffing',
+      (tester) async {
+        final httpGate = Completer<AnimeResolvedStream>();
+        final http = _FakeResolver((_, _, _) => httpGate.future);
+        final sniff = _FakeResolver((_, _, _) async => stream);
+        final tiered = TieredStreamResolver(
+          http: http,
+          sniff: sniff,
+          sniffEnabled: true,
+        );
+
+        final resolved = tiered.resolve('https://page', source);
+        await tester.pump();
+        expect(http.calls, 1);
+        expect(http.tokens.single?.isCancelled, isFalse);
+
+        await tester.pump(const Duration(milliseconds: 3600));
+        expect(http.tokens.single?.isCancelled, isTrue);
+        expect(sniff.calls, 1);
+        expect((await resolved).url, stream.url);
+      },
+    );
+
+    testWidgets(
+      'outer cancellation during static wait aborts http and skips sniff',
+      (tester) async {
+        final httpGate = Completer<AnimeResolvedStream>();
+        final http = _FakeResolver((_, _, cancelToken) {
+          cancelToken?.whenCancel.then((_) {
+            if (!httpGate.isCompleted) {
+              httpGate.completeError(
+                const AnimeStreamException(
+                  '请求已取消',
+                  requiresDynamicSniff: true,
+                ),
+              );
+            }
+          });
+          return httpGate.future;
+        });
+        final sniff = _FakeResolver((_, _, _) async => stream);
+        final tiered = TieredStreamResolver(
+          http: http,
+          sniff: sniff,
+          sniffEnabled: true,
+        );
+        final cancelToken = CancelToken();
+
+        Object? caughtError;
+        final future = tiered
+            .resolve('https://page', source, cancelToken: cancelToken)
+            .then<void>((_) {}, onError: (Object error) => caughtError = error);
+        await tester.pump();
+
+        cancelToken.cancel('switch_source');
+        await tester.pump();
+        await future;
+
+        expect(http.tokens.single?.isCancelled, isTrue);
+        expect(sniff.calls, 0);
+        expect(
+          caughtError,
+          isA<AnimeStreamException>().having(
+            (error) => error.message,
+            'message',
+            '请求已取消',
+          ),
+        );
+      },
+    );
+
+    test('disposeIfIdle is a safe no-op when no WebView2 controller exists', () {
+      WebViewSniffResolver.disposeIfIdle();
+      expect(WebViewSniffResolver.debugStats.hasController, isFalse);
+      expect(WebViewSniffResolver.debugStats.initializing, isFalse);
+      expect(WebViewSniffResolver.debugStats.hasActiveTask, isFalse);
+    });
   });
 }

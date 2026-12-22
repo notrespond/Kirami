@@ -11,8 +11,10 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 import '../../models/app_settings.dart';
+import '../../models/bili_subtitle.dart';
 import '../../models/danmaku_comment.dart';
 import '../../models/danmaku_filter.dart';
+import '../../models/danmaku_style.dart';
 import '../../models/danmaku_shot.dart';
 import '../../models/interactive_video.dart';
 import '../../models/playback_stream.dart';
@@ -20,7 +22,10 @@ import '../../models/video_detail.dart';
 import '../../utils/first_frame_profiler.dart';
 import '../../utils/memory_probe.dart';
 import '../network/api_exception.dart';
+import 'audio_loudness_normalizer.dart';
 import 'bili_playback_service.dart';
+import 'bili_subtitle_controller.dart';
+import 'danmaku_mask_controller.dart';
 import 'danmaku_merger.dart';
 import 'interactive_session_controller.dart';
 import 'player_engine.dart';
@@ -31,6 +36,8 @@ import 'super_resolution_renderer.dart';
 class PlayerSession extends ChangeNotifier {
   PlayerSession({required this.service, ShaderService? shaders})
     : shaders = shaders ?? ShaderService.shared {
+    subtitles = BiliSubtitleController(service: service);
+    danmakuMask = DanmakuMaskController(dio: service.client.dio);
     _interactive = InteractiveSessionController(
       service: service,
       onNotify: () => _notify('interactive'),
@@ -45,6 +52,13 @@ class PlayerSession extends ChangeNotifier {
   final BiliPlaybackService service;
   final ShaderService shaders;
   late final InteractiveSessionController _interactive;
+  late final BiliSubtitleController subtitles;
+  late final DanmakuMaskController danmakuMask;
+  CancelToken? _playerV2Cancel;
+  BiliDanmakuMaskMeta? dmMaskMeta;
+  ValueChanged<BiliDanmakuMaskMeta?>? onDmMaskMetaChanged;
+  ValueChanged<bool>? onDanmakuSmartMaskChanged;
+  ValueChanged<bool>? onDanmakuSmartMaskFeatherChanged;
 
   Player? _player;
   VideoController? _videoController;
@@ -79,6 +93,32 @@ class PlayerSession extends ChangeNotifier {
   bool _startupParamsLogged = false;
   bool _startupPositionLogged = false;
   Timer? _firstFrameTimeout;
+  Timer? _mpvErrorTimer;
+  Duration? _mpvErrorBaselinePosition;
+  int _mpvErrorStreamEpoch = -1;
+  bool _playbackErrorFromMpv = false;
+  Duration? _mpvErrorShownPosition;
+  bool _userPaused = false;
+  bool _covered = false;
+  Duration _coveredPosition = Duration.zero;
+  bool _resumeAfterCover = false;
+  bool _pipActive = false;
+  bool _pipAudioOnly = false;
+  VideoController? _textureReadyController;
+  int? _textureReadyControllerId;
+  bool _pipSavedMaskEnabled = false;
+  UpscaleProfile? _pipSavedShaderProfile;
+  bool _pipSavedRtxVsr = false;
+  bool _startPausedOnNextLoad = false;
+  Future<bool>? _playerCreationGate;
+  bool Function()? _playerCreationAllowed;
+  bool _pipVideoOutputReady = true;
+  Future<void>? _pipVideoRebuildFuture;
+  Future<void> _audioOnlyTail = Future<void>.value();
+  int _audioOnlyRevision = 0;
+  bool _videoTrackDisabled = false;
+  int? _lastPipTargetWidth;
+  int? _lastPipTargetHeight;
   Timer? _hwdecProbeTimer;
   Timer? _shaderReplanTimer;
   Timer? _dropTimer;
@@ -93,6 +133,17 @@ class PlayerSession extends ChangeNotifier {
   bool _volumeRamping = false;
   bool _volumeFadingOut = false;
   int _volumeRamp = 0;
+  double? _lastAppliedMpvVolume;
+  bool audioNormalizationEnabled = false;
+  AudioNormalizationTarget audioNormalizationTarget =
+      AudioNormalizationTarget.standard;
+  ValueChanged<bool>? onAudioNormalizationChanged;
+  ValueChanged<AudioNormalizationTarget>? onAudioNormalizationTargetChanged;
+  ValueChanged<bool>? onHardwareDecodingChanged;
+
+  static const String _mpvPlaybackErrorMessage = '播放出错，请重试';
+  static const Duration _mpvErrorConfirmDelay = Duration(milliseconds: 1500);
+  static const Duration _mpvErrorRecoveryDelta = Duration(milliseconds: 250);
 
   VideoDetail? video;
   PlaybackStreamInfo? stream;
@@ -113,6 +164,11 @@ class PlayerSession extends ChangeNotifier {
 
   Duration position = Duration.zero;
   final ValueNotifier<Duration> positionNotifier = ValueNotifier(Duration.zero);
+
+  /// Dedicated playback-rate listenable so speed labels and the hold-boost
+  /// capsule can rebuild without notifying the whole player page / `Video`.
+  final ValueNotifier<double> rateNotifier = ValueNotifier<double>(1.0);
+  ValueListenable<double> get rateListenable => rateNotifier;
   Duration duration = Duration.zero;
   Duration initialPosition = Duration.zero;
   Duration? resumedFromPosition;
@@ -140,14 +196,16 @@ class PlayerSession extends ChangeNotifier {
   final Map<String, DanmakuLikeInfo> _likeStats = {};
   final Map<String, String> _cloudRuleIds = {};
   final Set<String> _likeStatsLoading = {};
+  final _DanmakuRepaintRelay _highLikeRepaint = _DanmakuRepaintRelay();
+  bool _hasHighLikeStats = false;
   DateTime _lastLikePrefetch = DateTime.fromMillisecondsSinceEpoch(0);
   static const double defaultDanmakuShadowBlurRadius = 2.2;
   static const int _asyncMergeThreshold = 4000;
 
   DanmakuOption danmakuOption = const DanmakuOption(
-    fontSize: 18,
+    fontSize: kDanmakuFontStandard,
     area: 1.0,
-    strokeWidth: 1.8,
+    strokeWidth: 2.0,
     fontWeight: 5,
     fontFamily: 'HarmonyOSSansSC',
     fontFamilyFallback: [
@@ -194,6 +252,10 @@ class PlayerSession extends ChangeNotifier {
   /// [immediate] is true for mute toggles and keyboard steps; slider/wheel
   /// changes are debounced by the page.
   void Function(double volume, bool muted, bool immediate)? onVolumeUserChanged;
+
+  /// Fired when playback jumps to a new media position/stream so optional
+  /// local realtime captions can clear stale text and reset their sidecar.
+  void Function(String reason)? onLocalCaptionReset;
   ValueChanged<DanmakuOption>? onDanmakuOptionChanged;
   void Function(DanmakuCommentMode mode, Color color)? onDanmakuSendChanged;
   ValueChanged<bool>? onDanmakuMergeDuplicatesChanged;
@@ -221,10 +283,33 @@ class PlayerSession extends ChangeNotifier {
   int sidebarTab = 0;
   int commentMode = 3;
 
-  VideoController? get videoController => _videoController;
+  VideoController? get videoController {
+    if (_pipActive && !_pipVideoOutputReady) return null;
+    return _videoController;
+  }
+
+  /// Whether the currently bound texture ID has rendered at least one real
+  /// frame. Unlike [firstFrameReady], this is scoped to the live controller
+  /// and texture and is cleared by every output rebuild or texture change.
+  bool get currentTextureReady {
+    final controller = videoController;
+    if (controller == null) return false;
+    final id = controller.id.value;
+    return id != null && controller.renderedTextureId.value == id;
+  }
+
+  /// Presentation readiness used by the PiP surface: requires both the
+  /// stream-level readiness and a frame actually rendered into the current
+  /// texture.
+  bool get pipVideoVisible =>
+      ready && currentTextureReady && videoController != null;
   bool get hasVideo => _player != null;
   int get danmakuCount => _comments.length;
   List<DanmakuComment> get comments => _comments;
+  int get sourceWidth => _sourceWidth;
+  int get sourceHeight => _sourceHeight;
+  bool get danmakuSmartMask => danmakuMask.enabled;
+
   bool get danmakuPerformanceMode => danmakuOption.shadowBlurRadius <= 0;
 
   List<DanmakuComment> get visibleComments {
@@ -263,12 +348,42 @@ class PlayerSession extends ChangeNotifier {
     _visibleTimesSource = null;
     _cachedVisibleDanmakuTimes = const [];
   }
+
   DanmakuLikeInfo? likeInfoFor(String dmid) => _likeStats[dmid];
+
+  int? _resolveLikeCount(DanmakuComment? comment) {
+    if (comment == null) return null;
+    return _likeStats[comment.dmid]?.likes ?? comment.likes;
+  }
+
+  void _syncHighLikeBadges() {
+    final controller = _danmakuController;
+    if (controller == null) return;
+    controller.syncHighLikeCounts(_resolveLikeCount);
+  }
+
+  Listenable get highLikeRepaintListenable => _highLikeRepaint;
+
+  void _onDanmakuTick() {
+    if (_hasHighLikeStats) _highLikeRepaint.pulse();
+  }
+
+  void _clearLikeStats({bool notifyHighLike = true}) {
+    _likeStats.clear();
+    _likeStatsLoading.clear();
+    _hasHighLikeStats = false;
+    if (notifyHighLike && !_disposed) _highLikeRepaint.pulse();
+  }
+
+  void _refreshHasHighLikeStats() {
+    _hasHighLikeStats = _likeStats.values.any((info) => info.likes >= 100);
+  }
 
   Iterable<DanmakuItem<DanmakuComment>> get highLikeDanmaku {
     final controller = _danmakuController;
-    if (controller == null) return const [];
-    return [...controller.scrollDanmaku, ...controller.staticDanmaku]
+    if (!_hasHighLikeStats || controller == null) return const [];
+    return controller.scrollDanmaku
+        .followedBy(controller.staticDanmaku)
         .where((item) {
           if (item.expired) return false;
           final comment = item.content.extra;
@@ -366,6 +481,17 @@ class PlayerSession extends ChangeNotifier {
   Player? get mpvPlayer => _player;
 
   bool get isExiting => _exiting;
+  bool get isClosed => _disposed;
+
+  /// True while this session is handed off to the global mini-PiP surface.
+  bool get pipActive => _pipActive;
+
+  /// True while the video track is disabled for the audio-only capsule.
+  bool get audioOnly => _pipAudioOnly;
+
+  /// True while another page is covering the player route; playback is paused
+  /// and engine events from any other session are ignored until it returns.
+  bool get isCovered => _covered;
 
   bool get isInteractive => _interactive.isInteractive;
   bool get isInteractiveEnded => _interactive.hasEnded;
@@ -379,8 +505,7 @@ class PlayerSession extends ChangeNotifier {
       _interactive.visibleVariables;
   List<InteractiveStoryNode> get interactiveStoryList => _interactive.storyList;
   bool get canBacktrackInteractive => _interactive.canBacktrack;
-  Duration get interactiveCountdownRemaining =>
-      _interactive.countdownRemaining;
+  Duration get interactiveCountdownRemaining => _interactive.countdownRemaining;
   Duration get interactiveCountdownTotal => _interactive.countdownTotal;
   bool get switchingInteractiveBranch => _interactive.switchingBranch;
   String? get interactiveError => _interactive.interactiveError;
@@ -395,6 +520,16 @@ class PlayerSession extends ChangeNotifier {
 
   bool get _inactive => _disposed || _exiting;
 
+  /// Binds the serialized ownership transition this session must await before
+  /// acquiring the shared engine. See [LiveSession.bindPlaybackTransition].
+  void bindPlaybackTransition({
+    required Future<bool> gate,
+    required bool Function() isCurrent,
+  }) {
+    _playerCreationGate = gate;
+    _playerCreationAllowed = isCurrent;
+  }
+
   Duration get frameDuration =>
       Duration(microseconds: (1000000 / frameRate).round());
 
@@ -405,6 +540,7 @@ class PlayerSession extends ChangeNotifier {
   }
 
   Future<void> load(String bvid, {int? cid}) async {
+    onLocalCaptionReset?.call('load');
     _bvid = bvid;
     _bvidCid = cid;
     final generation = ++_generation;
@@ -413,11 +549,16 @@ class PlayerSession extends ChangeNotifier {
     _startupGeneration = generation;
     _startupParamsLogged = false;
     _startupPositionLogged = false;
-    debugPrint('[startup] T0 load bvid=$bvid');
+    if (!kReleaseMode) {
+      debugPrint('[startup] T0 load bvid=$bvid');
+    }
     _loadCancel?.cancel();
     _danmakuCancel?.cancel();
     final loadCancel = _loadCancel = CancelToken();
     final danmakuCancel = _danmakuCancel = CancelToken();
+    final startPaused = _startPausedOnNextLoad;
+    _startPausedOnNextLoad = false;
+    _covered = false;
     loading = true;
     ready = false;
     firstFrameReady = false;
@@ -425,11 +566,13 @@ class PlayerSession extends ChangeNotifier {
     switchingQuality = false;
     switchLabel = null;
     error = null;
+    _resetMpvErrorState();
+    _userPaused = startPaused;
     playbackError = null;
     danmakuError = null;
     videoShot = null;
     videoShotLoading = false;
-    _likeStats.clear();
+    _clearLikeStats();
     _clearComments();
     _lastPosition = Duration.zero;
     _pendingRestorePosition = null;
@@ -448,20 +591,22 @@ class PlayerSession extends ChangeNotifier {
           ? _fetchStreamByCid(bvid, cid, loadCancel)
           : null;
       final detail = await detailFuture;
-      debugPrint(
-        '[startup] view ${startupWatch.elapsedMilliseconds}ms '
-        'cid=${detail.cid} aid=${detail.aid} '
-        'interactive=${detail.isInteractive}',
-      );
+      if (!kReleaseMode) {
+        debugPrint(
+          '[startup] view ${startupWatch.elapsedMilliseconds}ms '
+          'cid=${detail.cid} aid=${detail.aid} '
+          'interactive=${detail.isInteractive}',
+        );
+      }
       var effectiveCid = cid != null && cid > 0 ? cid : detail.cid;
       final autoResumeFuture =
           initialPosition == Duration.zero &&
               !detail.isInteractive &&
               onResolveResumePosition != null
-          ? onResolveResumePosition!(detail, effectiveCid).then(
-              (value) => value,
-              onError: (_) => null,
-            )
+          ? onResolveResumePosition!(
+              detail,
+              effectiveCid,
+            ).then((value) => value, onError: (_) => null)
           : null;
       if (detail.isInteractive) {
         final interactiveInit = await _interactive.initialize(
@@ -511,7 +656,8 @@ class PlayerSession extends ChangeNotifier {
         final resolved = await autoResumeFuture;
         if (_stale(generation)) return;
         final pos = resolved?.position ?? Duration.zero;
-        final pageDuration = _pageFor(detail, effectiveCid)?.duration ?? detail.duration;
+        final pageDuration =
+            _pageFor(detail, effectiveCid)?.duration ?? detail.duration;
         if (pos >= const Duration(seconds: 3) &&
             (pageDuration <= Duration.zero ||
                 pos < pageDuration - const Duration(seconds: 2))) {
@@ -519,10 +665,12 @@ class PlayerSession extends ChangeNotifier {
           resumedFromPosition = pos;
         }
       }
-      debugPrint(
-        '[startup] T1 playurl ${startupWatch.elapsedMilliseconds}ms '
-        '(view+playurl)',
-      );
+      if (!kReleaseMode) {
+        debugPrint(
+          '[startup] T1 playurl ${startupWatch.elapsedMilliseconds}ms '
+          '(view+playurl)',
+        );
+      }
       if (_stale(generation)) return;
       video = detail;
       stream = info;
@@ -550,13 +698,21 @@ class PlayerSession extends ChangeNotifier {
           duration: currentPage?.duration ?? detail.duration,
         ),
       );
-      await playerReady;
-      if (_stale(generation) || error != null) return;
+      unawaited(
+        _fetchPlayerV2Metadata(
+          bvid: detail.bvid,
+          cid: effectiveCid,
+          aid: detail.aid,
+          generation: generation,
+        ),
+      );
+      final playerReadyOk = await playerReady;
+      if (!playerReadyOk || _stale(generation) || error != null) return;
       // Mount the shared texture as soon as the controller exists, before the
       // stream itself is opened, so attaching it never competes with the first
       // decoded frame.
       _notify();
-      await _openStream(info);
+      await _openStream(info, generation: generation, startPaused: startPaused);
       if (_stale(generation)) return;
       if (error != null) {
         await PlayerEngine.pause(this);
@@ -618,10 +774,12 @@ class PlayerSession extends ChangeNotifier {
         // available for this video.
       }
     }
-    debugPrint(
-      '[quality] requested=$requested actual=${info.quality} '
-      'remembered=$remembered tier=$fallbackQn',
-    );
+    if (!kReleaseMode) {
+      debugPrint(
+        '[quality] requested=$requested actual=${info.quality} '
+        'remembered=$remembered tier=$fallbackQn',
+      );
+    }
     return info;
   }
 
@@ -656,7 +814,96 @@ class PlayerSession extends ChangeNotifier {
     }
     position = value;
     positionNotifier.value = value;
+    _onPlaybackHealthyProgress(value);
     return true;
+  }
+
+  void _cancelPendingMpvError() {
+    _mpvErrorTimer?.cancel();
+    _mpvErrorTimer = null;
+    _mpvErrorBaselinePosition = null;
+    _mpvErrorStreamEpoch = -1;
+  }
+
+  void _resetMpvErrorState() {
+    _cancelPendingMpvError();
+    _playbackErrorFromMpv = false;
+    _mpvErrorShownPosition = null;
+  }
+
+  @visibleForTesting
+  void setUserPausedForTest(bool paused) {
+    _userPaused = paused;
+    if (paused) _cancelPendingMpvError();
+  }
+
+  @visibleForTesting
+  void applySeekPositionForTest(Duration target) {
+    _applyLocalSeekState(_clampSeekTarget(target));
+  }
+
+  @visibleForTesting
+  void handleMpvError(
+    String message, {
+    Duration confirmDelay = _mpvErrorConfirmDelay,
+  }) {
+    final trimmed = message.trim();
+    if (trimmed.isEmpty) return;
+    debugPrint('mpv playback error: $trimmed');
+    if (_disposed || _inactive || switchingQuality || completed) return;
+    if (firstFrameReady && _userPaused) return;
+    if (playbackError != null) return;
+    if (_mpvErrorTimer != null && _mpvErrorStreamEpoch == _streamEpoch) {
+      return;
+    }
+    _cancelPendingMpvError();
+    final epoch = _streamEpoch;
+    final baseline = position;
+    _mpvErrorStreamEpoch = epoch;
+    _mpvErrorBaselinePosition = baseline;
+    _mpvErrorTimer = Timer(confirmDelay, () {
+      _mpvErrorTimer = null;
+      if (_disposed ||
+          _inactive ||
+          switchingQuality ||
+          completed ||
+          _streamEpoch != epoch ||
+          (firstFrameReady && _userPaused) ||
+          playbackError != null) {
+        return;
+      }
+      final trackedBaseline = _mpvErrorBaselinePosition ?? Duration.zero;
+      if (firstFrameReady &&
+          (position - trackedBaseline).abs() >= _mpvErrorRecoveryDelta) {
+        return;
+      }
+      playbackError = _mpvPlaybackErrorMessage;
+      _playbackErrorFromMpv = true;
+      _mpvErrorShownPosition = position;
+      _mpvErrorBaselinePosition = null;
+      _mpvErrorStreamEpoch = -1;
+      _notify('playback-error');
+    });
+  }
+
+  void _onPlaybackHealthyProgress(Duration value) {
+    if (_mpvErrorTimer != null) {
+      final baseline = _mpvErrorBaselinePosition ?? Duration.zero;
+      if ((value - baseline).abs() >= _mpvErrorRecoveryDelta) {
+        _cancelPendingMpvError();
+      }
+    }
+    if (_playbackErrorFromMpv &&
+        playbackError == _mpvPlaybackErrorMessage &&
+        playing &&
+        !buffering) {
+      final shownAt = _mpvErrorShownPosition ?? Duration.zero;
+      if ((value - shownAt).abs() >= _mpvErrorRecoveryDelta) {
+        playbackError = null;
+        _resetMpvErrorState();
+        _notify('playback-error-cleared');
+      }
+    }
   }
 
   @visibleForTesting
@@ -666,15 +913,43 @@ class PlayerSession extends ChangeNotifier {
     _advanceDanmaku(target);
   }
 
-  Future<void> _ensurePlayer() async {
-    if (_player != null) return;
+  bool _isCurrentEngine(Player? player) =>
+      !_inactive && !_covered && player != null && identical(_player, player);
+
+  Future<bool> _ensurePlayer() async {
+    if (_player != null) return true;
+    final generation = _generation;
+    bool allowed() =>
+        !_inactive &&
+        generation == _generation &&
+        (_playerCreationAllowed?.call() ?? true);
+    final gate = _playerCreationGate;
+    if (gate != null) {
+      final ready = await gate;
+      if (!ready || !allowed()) return false;
+    }
+    if (!allowed()) return false;
     final createWatch = Stopwatch()..start();
     final player = await PlayerEngine.acquire(this, stopPrevious: true);
+    if (!allowed()) {
+      await PlayerEngine.suspend(this);
+      return false;
+    }
     _player = player;
-    if (_inactive) return;
+    if (PlayerEngine.canManageVideoOutput &&
+        PlayerEngine.videoController == null) {
+      // The previous session may have been disposed while its output was
+      // detached in the audio capsule; reattach a fresh controller.
+      await PlayerEngine.replaceVideoOutput();
+      if (!allowed()) {
+        await PlayerEngine.suspend(this);
+        return false;
+      }
+    }
     _videoController = PlayerEngine.videoController;
     final controller = _videoController;
     if (controller != null) {
+      _attachVideoTextureReadyListener(controller);
       _renderer = SuperResolutionRenderer(videoController: controller);
       final viewport = _renderViewport;
       if (viewport != null) {
@@ -692,26 +967,31 @@ class PlayerSession extends ChangeNotifier {
       lastNonZeroVolume = volume > 0 ? volume : 80;
     }
     try {
-      await player.setVolume(volume);
+      await _writeMpvVolume(volume);
     } catch (error) {
       debugPrint('[player] initial volume failed: $error');
     }
     rate = player.state.rate;
+    _syncDanmakuMaskPlayback();
     await _applyDecoding();
     _subscriptions.add(
       player.stream.playing.listen((value) {
+        if (!_isCurrentEngine(player)) return;
         playing = value;
         if (value) {
+          _userPaused = false;
           completed = false;
           _danmakuController?.resume();
         } else {
           _danmakuController?.pause();
         }
+        _syncDanmakuMaskPlayback();
         _notify('playing');
       }),
     );
     _subscriptions.add(
       player.stream.completed.listen((value) {
+        if (!_isCurrentEngine(player)) return;
         completed = value;
         if (value) {
           _interactive.onPlaybackCompleted(duration);
@@ -721,6 +1001,7 @@ class PlayerSession extends ChangeNotifier {
     );
     _subscriptions.add(
       player.stream.position.listen((value) {
+        if (!_isCurrentEngine(player)) return;
         if (!acceptPositionSample(value)) return;
         _checkFirstFrame(player);
         if (value > Duration.zero) {
@@ -733,65 +1014,97 @@ class PlayerSession extends ChangeNotifier {
             }
             if (!_startupPositionLogged && _startupWatch != null) {
               _startupPositionLogged = true;
-              debugPrint(
-                '[startup] T4 position '
-                '${_startupWatch!.elapsedMilliseconds}ms',
-              );
+              if (!kReleaseMode) {
+                debugPrint(
+                  '[startup] T4 position '
+                  '${_startupWatch!.elapsedMilliseconds}ms',
+                );
+              }
             }
           }
         }
         _advanceDanmaku(value);
+        subtitles.updatePosition(value);
+        if (!_pipActive) danmakuMask.updatePosition(value);
         _interactive.onPositionUpdate(value, duration);
       }),
     );
     _subscriptions.add(
-      player.stream.playlist.listen((_) => _checkFirstFrame(player)),
+      player.stream.playlist.listen((_) {
+        if (!_isCurrentEngine(player)) return;
+        _checkFirstFrame(player);
+      }),
     );
     _subscriptions.add(
       player.stream.duration.listen((value) {
+        if (!_isCurrentEngine(player)) return;
         if (value > Duration.zero) duration = value;
         _notify('duration');
       }),
     );
     _subscriptions.add(
       player.stream.buffering.listen((value) {
+        if (!_isCurrentEngine(player)) return;
         buffering = value;
+        _syncDanmakuMaskPlayback();
         _notify('buffering');
       }),
     );
     _subscriptions.add(
       player.stream.volume.listen((value) {
+        if (!_isCurrentEngine(player)) return;
         if (_volumeRamping || _volumeFadingOut) return;
-        volume = value;
-        if (value > 0) lastNonZeroVolume = value;
+        final lastMpv = _lastAppliedMpvVolume;
+        if (lastMpv != null && (value - lastMpv).abs() < 0.25) return;
+        final logical = AudioLoudnessNormalizer.logicalFromMpvVolume(
+          value,
+          currentLoudnessGain,
+        );
+        volume = logical;
+        if (logical > 0) lastNonZeroVolume = logical;
         _notify('volume');
       }),
     );
     _subscriptions.add(
       player.stream.rate.listen((value) {
-        rate = value;
-        _notify();
+        if (!_isCurrentEngine(player)) return;
+        if ((rate - value).abs() < 0.001) return;
+        _applyRateState(value);
       }),
     );
     _subscriptions.add(
       player.stream.error.listen((message) {
-        debugPrint('mpv playback error: $message');
-        playbackError = '播放出错，请重试';
-        _notify();
+        if (!_isCurrentEngine(player)) return;
+        handleMpvError(message);
+      }),
+    );
+    _subscriptions.add(
+      player.stream.log.listen((log) {
+        if (!_isCurrentEngine(player)) return;
+        if (!PlayerEngine.isMissingAudioFilterLog(log.text)) return;
+        if (!PlayerEngine.supportsAudioDynamicsFilter) return;
+        PlayerEngine.disableAudioDynamicsFilter(log.text);
+        unawaited(_applyAudioFilter());
+        unawaited(_applyEffectiveVolume());
+        _notify('audio-filter-fallback');
       }),
     );
     _subscriptions.add(
       player.stream.videoParams.listen((params) {
+        if (!_isCurrentEngine(player)) return;
         final width = params.w ?? 0;
         final height = params.h ?? 0;
         if (width <= 0 || height <= 0) return;
+        final sizeChanged = width != _sourceWidth || height != _sourceHeight;
         _sourceWidth = width;
         _sourceHeight = height;
+        if (sizeChanged) _notify('video-size');
         _renderer?.update(
           enabled:
-              video == null ||
-              ShaderService.resolveProfile(shaderProfile, video!.tid) !=
-                  UpscaleProfile.off,
+              !_pipActive &&
+              (video == null ||
+                  ShaderService.resolveProfile(shaderProfile, video!.tid) !=
+                      UpscaleProfile.off),
           sourceWidth: width,
           sourceHeight: height,
           forceUpscale: forceUpscale,
@@ -805,10 +1118,12 @@ class PlayerSession extends ChangeNotifier {
             !_startupParamsLogged &&
             _startupWatch != null) {
           _startupParamsLogged = true;
-          debugPrint(
-            '[startup] T3 videoParams '
-            '${_startupWatch!.elapsedMilliseconds}ms ${width}x$height',
-          );
+          if (!kReleaseMode) {
+            debugPrint(
+              '[startup] T3 videoParams '
+              '${_startupWatch!.elapsedMilliseconds}ms ${width}x$height',
+            );
+          }
         }
         _checkFirstFrame(player);
         // Start with a shallow demuxer readahead so the first frame is not
@@ -816,10 +1131,13 @@ class PlayerSession extends ChangeNotifier {
         // buffer right after mpv reports a frame.
         if (!_shaderFramePending) return;
         _shaderFramePending = false;
-        debugPrint('[shader] first frame ${width}x$height, re-applying chain');
+        if (!kReleaseMode) {
+          debugPrint('[shader] first frame ${width}x$height, re-applying chain');
+        }
         unawaited(_applyShader());
       }),
     );
+    return true;
   }
 
   void _checkFirstFrame(Player player) {
@@ -842,6 +1160,12 @@ class PlayerSession extends ChangeNotifier {
     }
     firstFrameReady = true;
     _firstFrameTimeout?.cancel();
+    _cancelPendingMpvError();
+    if (_playbackErrorFromMpv && playbackError == _mpvPlaybackErrorMessage) {
+      playbackError = null;
+      _playbackErrorFromMpv = false;
+      _mpvErrorShownPosition = null;
+    }
     FirstFrameProfiler.instance.mark(
       'open_to_first_frame',
       milliseconds: _probeOpenWatch?.elapsedMilliseconds ?? -1,
@@ -877,22 +1201,32 @@ class PlayerSession extends ChangeNotifier {
   Future<void> _openStream(
     PlaybackStreamInfo info, {
     Duration? startAt,
+    bool startPaused = false,
+    int? generation,
   }) async {
     final player = _player;
     if (player == null) throw StateError('播放器尚未初始化');
     if (player.platform is! NativePlayer) {
       throw UnsupportedError('当前平台不支持内嵌播放');
     }
+    bool active() =>
+        !_inactive &&
+        !_covered &&
+        identical(_player, player) &&
+        (generation == null || generation == _generation);
+    if (!active()) return;
     final videoStream = info.videoFor(info.quality) ?? info.bestVideo;
     final audio = info.bestAudio;
     final videoUrl = videoStream.preferredUrl;
     final audioUrl = audio.preferredUrl;
     final headers = await service.streamHeaders(Uri.parse(videoUrl));
-    if (_inactive) return;
+    if (!active()) return;
     _shaderFramePending = true;
     _readAheadExpanded = false;
     _openedVideoUri = videoUrl;
     _streamEpoch++;
+    unawaited(_applyAudioFilter());
+    unawaited(_applyEffectiveVolume());
     final probeOpenWatch = _probeOpenWatch = Stopwatch()..start();
     FirstFrameProfiler.instance.mark('open_start');
     final result = await PlayerEngine.openBiliDash(
@@ -901,20 +1235,26 @@ class PlayerSession extends ChangeNotifier {
       audioUrl: audioUrl,
       headers: headers,
       startAt: startAt,
-      isActive: () => !_inactive,
+      startPaused: startPaused,
+      isActive: active,
     );
     FirstFrameProfiler.instance.mark(
       'open_returned',
       milliseconds: probeOpenWatch.elapsedMilliseconds,
       detail: 'inline=${result.inline}',
     );
-    debugPrint(
-      '[startup] T2 open ${_startupWatch?.elapsedMilliseconds ?? -1}ms '
-      'video=${Uri.tryParse(videoUrl)?.host} '
-      'audio=${Uri.tryParse(audioUrl)?.host} '
-      'gen=$_startupGeneration inline=${result.inline}',
-    );
+    if (!kReleaseMode) {
+      debugPrint(
+        '[startup] T2 open ${_startupWatch?.elapsedMilliseconds ?? -1}ms '
+        'video=${Uri.tryParse(videoUrl)?.host} '
+        'audio=${Uri.tryParse(audioUrl)?.host} '
+        'gen=$_startupGeneration inline=${result.inline}',
+      );
+    }
+    if (!active()) return;
+    if (_pipAudioOnly) await _applyVideoTrack(false);
     if (!result.audioMounted) {
+      _resetMpvErrorState();
       playbackError = '音频轨道加载失败';
       _notify();
     }
@@ -925,7 +1265,9 @@ class PlayerSession extends ChangeNotifier {
     if (native is! NativePlayer) return;
     try {
       await native.command(['set', 'demuxer-readahead-secs', '15']);
-      debugPrint('[player] readahead=15s (playback)');
+      if (!kReleaseMode) {
+        debugPrint('[player] readahead=15s (playback)');
+      }
     } catch (error) {
       debugPrint('[player] restore readahead failed: $error');
     }
@@ -1086,7 +1428,12 @@ class PlayerSession extends ChangeNotifier {
             changed = true;
           }
         }
-        if (changed) _notify();
+        if (changed) {
+          _refreshHasHighLikeStats();
+          _syncHighLikeBadges();
+          _highLikeRepaint.pulse();
+          _notify();
+        }
       } catch (_) {
         if (currentCid != cid) return;
       } finally {
@@ -1111,6 +1458,9 @@ class PlayerSession extends ChangeNotifier {
           .toInt(),
       liked: nextLiked,
     );
+    _refreshHasHighLikeStats();
+    _syncHighLikeBadges();
+    _highLikeRepaint.pulse();
     _notify();
   }
 
@@ -1150,7 +1500,14 @@ class PlayerSession extends ChangeNotifier {
   }
 
   void attachDanmakuController(DanmakuController<DanmakuComment> controller) {
+    final previous = _danmakuController;
+    if (previous != null && !identical(previous, controller)) {
+      previous.tickListenable.removeListener(_onDanmakuTick);
+    }
     _danmakuController = controller;
+    if (!identical(previous, controller)) {
+      controller.tickListenable.addListener(_onDanmakuTick);
+    }
     controller.updateOption(danmakuOption);
     _commentIndex = _lowerBound(position);
     _lastPosition = position;
@@ -1160,10 +1517,15 @@ class PlayerSession extends ChangeNotifier {
     } else {
       controller.pause();
     }
+    _highLikeRepaint.pulse();
   }
 
   void detachDanmakuController(DanmakuController<DanmakuComment> controller) {
-    if (identical(_danmakuController, controller)) _danmakuController = null;
+    controller.tickListenable.removeListener(_onDanmakuTick);
+    if (identical(_danmakuController, controller)) {
+      _danmakuController = null;
+      _highLikeRepaint.pulse();
+    }
   }
 
   DanmakuItem<DanmakuComment>? findDanmakuAt(Offset position) =>
@@ -1198,6 +1560,7 @@ class PlayerSession extends ChangeNotifier {
       final comment = content.extra;
       return comment != null && filter.blocks(comment);
     });
+    _highLikeRepaint.pulse();
     _notify();
   }
 
@@ -1210,7 +1573,421 @@ class PlayerSession extends ChangeNotifier {
     _danmakuController?.clear();
     _commentIndex = _lowerBound(position);
     _lastPosition = position;
+    _highLikeRepaint.pulse();
     _notify();
+  }
+
+  /// Toggles Bilibili `.webmask` smart anti-blocking danmaku clipping.
+  void setDanmakuSmartMask(bool value, {bool notifyCallback = true}) {
+    if (danmakuMask.enabled == value) return;
+    danmakuMask.setEnabled(value);
+    _syncDanmakuMaskPlayback();
+    if (notifyCallback) onDanmakuSmartMaskChanged?.call(value);
+    _notify('danmaku-mask');
+  }
+
+  /// Optional soft-edge `.webmask` feathering; defaults off.
+  bool danmakuSmartMaskFeather = false;
+
+  void setDanmakuSmartMaskFeather(bool value, {bool notifyCallback = true}) {
+    if (danmakuSmartMaskFeather == value) return;
+    danmakuSmartMaskFeather = value;
+    if (notifyCallback) onDanmakuSmartMaskFeatherChanged?.call(value);
+    _notify('danmaku-mask-feather');
+  }
+
+  void _syncDanmakuMaskPlayback() {
+    danmakuMask.setPlaybackState(
+      playing: playing && !_pipActive,
+      buffering: buffering && !_pipActive,
+      rate: rate,
+    );
+  }
+
+  void _suspendDanmakuForPip() {
+    final controller = _danmakuController;
+    if (controller == null) return;
+    controller.pause();
+    controller.clear();
+    controller.tickListenable.removeListener(_onDanmakuTick);
+    _danmakuController = null;
+    _highLikeRepaint.pulse();
+  }
+
+  Future<void> _clearEnhancementsForPip() async {
+    _heavyShaderActive = false;
+    _appliedShaderSignature = null;
+    _appliedUpscaleSkipped = null;
+    final player = _player;
+    if (player != null) {
+      await PlayerEngine.clearShaderChain(player);
+    }
+    // The native VideoController (and its mpv render context FBO pool) is
+    // replaced lazily on the first setPipTextureSize() call, once the PiP
+    // widget has laid out and the old detail page has left the tree. Dropping
+    // the old renderer here also detaches its rect listener before disposal.
+    final oldRenderer = _renderer;
+    _renderer = null;
+    oldRenderer?.dispose();
+    if (identical(_player, player)) {
+      PlayerEngine.shaderChainActive = false;
+      shaderBusy = false;
+      performanceHint = null;
+    }
+  }
+
+  /// Replaces the shared engine's VideoController with a fresh lightweight one
+  /// initialized at the PiP output size. This frees the previous render
+  /// context's shader/FBO pool without touching the Player or audio clock.
+  Future<void> _rebuildPipVideoOutput(int width, int height) {
+    final existing = _pipVideoRebuildFuture;
+    if (existing != null) return existing;
+    final future = _doRebuildPipVideoOutput(width, height);
+    _pipVideoRebuildFuture = future;
+    return future.whenComplete(() {
+      if (identical(_pipVideoRebuildFuture, future)) {
+        _pipVideoRebuildFuture = null;
+      }
+    });
+  }
+
+  Future<void> _doRebuildPipVideoOutput(int width, int height) async {
+    if (_disposed || !_pipActive) return;
+    if (!PlayerEngine.canManageVideoOutput) {
+      // Test/fake engine path: keep the legacy in-place sizing behavior.
+      _pipVideoOutputReady = true;
+      await _renderer?.applyPipSize(width: width, height: height);
+      if (!_disposed && !_pipAudioOnly) await _restoreVideoTrackForOutput();
+      return;
+    }
+    final oldRenderer = _renderer;
+    _renderer = null;
+    oldRenderer?.dispose();
+    final controller = await PlayerEngine.replaceVideoOutput(
+      width: width,
+      height: height,
+    );
+    if (_disposed) {
+      if (PlayerEngine.canManageVideoOutput) {
+        await PlayerEngine.detachVideoOutput();
+      }
+      return;
+    }
+    if (controller == null) return;
+    _videoController = controller;
+    final renderer = SuperResolutionRenderer(videoController: controller);
+    _renderer = renderer;
+    renderer.update(
+      enabled: false,
+      sourceWidth: _sourceWidth,
+      sourceHeight: _sourceHeight,
+    );
+    renderer.suspendForPip();
+    await renderer.applyPipSize(width: width, height: height);
+    if (_disposed) return;
+    _attachVideoTextureReadyListener(controller);
+    _pipVideoOutputReady = true;
+    // mpv force-disables video when the active render context is destroyed
+    // (deselecting the video track and resetting `vid` to its default `auto`).
+    // Selecting the track must happen after the new native output exists;
+    // applyPipSize awaited controller.platform.future above.
+    if (!_pipAudioOnly) {
+      await _restoreVideoTrackForOutput();
+      if (_disposed) return;
+    }
+    _notify('pip-video-output');
+  }
+
+  void _attachVideoTextureReadyListener(VideoController controller) {
+    if (identical(_textureReadyController, controller)) return;
+    _disposeVideoTextureReadyListener();
+    _textureReadyController = controller;
+    _textureReadyControllerId = controller.id.value;
+    controller.renderedTextureId.addListener(_onVideoTextureRendered);
+    controller.id.addListener(_onVideoTextureIdChanged);
+  }
+
+  void _disposeVideoTextureReadyListener() {
+    final controller = _textureReadyController;
+    if (controller == null) return;
+    controller.renderedTextureId.removeListener(_onVideoTextureRendered);
+    controller.id.removeListener(_onVideoTextureIdChanged);
+    _textureReadyController = null;
+    _textureReadyControllerId = null;
+  }
+
+  void _onVideoTextureIdChanged() {
+    final controller = _textureReadyController;
+    final id = controller?.id.value;
+    if (id != _textureReadyControllerId) {
+      _textureReadyControllerId = id;
+      if (!_disposed) _notify('texture-id');
+    }
+  }
+
+  void _onVideoTextureRendered() {
+    if (_disposed) return;
+    _notify('texture-frame');
+  }
+
+  Future<void> _detachPipVideoOutputForCapsule() async {
+    final pending = _pipVideoRebuildFuture;
+    if (pending != null) {
+      try {
+        await pending;
+      } catch (error) {
+        // Keep going; detaching must remain best-effort during teardown.
+        debugPrint('[player] pending PiP rebuild before detach failed: $error');
+      }
+    }
+    if (!PlayerEngine.canManageVideoOutput) {
+      _pipVideoOutputReady = true;
+      _renderer?.suspendForPip();
+      return;
+    }
+    _pipVideoOutputReady = false;
+    _disposeVideoTextureReadyListener();
+    final oldController = _videoController;
+    final oldRenderer = _renderer;
+    _renderer = null;
+    oldRenderer?.dispose();
+    _notify('pip-audio-detach');
+    await PlayerEngine.detachVideoOutput();
+    if (identical(_videoController, oldController) &&
+        !PlayerEngine.hasAttachedVideoOutput) {
+      _videoController = null;
+    }
+  }
+
+  /// Reattaches the shared engine's VideoController when returning to the
+  /// normal detail page (especially from the audio capsule where it was fully
+  /// detached).
+  Future<bool> _restoreVideoOutputForDetail() async {
+    final pending = _pipVideoRebuildFuture;
+    if (pending != null) {
+      try {
+        await pending;
+      } catch (error) {
+        // Continue restoring; fallback path below handles a missing controller.
+        debugPrint('[player] pending PiP rebuild before restore failed: $error');
+      }
+    }
+    if (!PlayerEngine.canManageVideoOutput) {
+      _pipVideoOutputReady = true;
+      return false;
+    }
+    if (_videoController == null) {
+      final controller = await PlayerEngine.replaceVideoOutput();
+      if (_disposed || controller == null) return false;
+      _videoController = controller;
+      _attachVideoTextureReadyListener(controller);
+      final renderer = SuperResolutionRenderer(videoController: controller);
+      _renderer = renderer;
+      renderer.update(
+        enabled: false,
+        sourceWidth: _sourceWidth,
+        sourceHeight: _sourceHeight,
+      );
+      final viewport = _renderViewport;
+      if (viewport != null) {
+        renderer.setViewport(viewport, _renderDevicePixelRatio);
+      }
+      renderer.setDisplayPhysicalSize(_displayPhysicalSize);
+      // Wait for the fresh native render context (texture ID) before the
+      // caller re-selects the video track on mpv.
+      try {
+        await controller.setSize(width: null, height: null);
+      } catch (error) {
+        debugPrint('[player] video output restore failed: $error');
+      }
+      _pipVideoOutputReady = true;
+      return true;
+    }
+    _pipVideoOutputReady = true;
+    return false;
+  }
+
+  /// Directly sizes the output texture to the mini-PiP surface, bypassing the
+  /// main viewport/shader target while the floating window is active.
+  Future<void> setPipTextureSize(
+    Size logicalSize,
+    double devicePixelRatio,
+  ) async {
+    if (_disposed || !_pipActive || logicalSize.isEmpty) return;
+    final ratio = devicePixelRatio > 0 ? devicePixelRatio : 1.0;
+    final width = (logicalSize.width * ratio).round();
+    final height = (logicalSize.height * ratio).round();
+    if (width <= 0 || height <= 0) return;
+    final targetWidth = math.max(2, (width ~/ 2) * 2);
+    final targetHeight = math.max(2, (height ~/ 2) * 2);
+    _lastPipTargetWidth = targetWidth;
+    _lastPipTargetHeight = targetHeight;
+    if (_videoController == null || !_pipVideoOutputReady) {
+      await _rebuildPipVideoOutput(targetWidth, targetHeight);
+      return;
+    }
+    await _renderer?.applyPipSize(width: width, height: height);
+  }
+
+  /// Enters the lightweight mini-PiP mode.
+  ///
+  /// Temporarily clears GLSL/RTX-VSR shaders (without touching the persisted
+  /// preference), suspends the smart-mask controller, detaches the danmaku
+  /// controller and stops mask/shader timers. Playback itself is untouched so
+  /// the transition never pauses or reloads the decoder.
+  Future<void> enterPipMode() async {
+    if (_pipActive || _disposed) return;
+    _pipActive = true;
+    _pipVideoOutputReady = false;
+    _lastPipTargetWidth = null;
+    _lastPipTargetHeight = null;
+    _pipSavedShaderProfile = shaderProfile;
+    _pipSavedRtxVsr = rtxVsr;
+    _pipSavedMaskEnabled = danmakuMask.enabled;
+    _shaderReplanTimer?.cancel();
+    _shaderReplanTimer = null;
+    _hwdecProbeTimer?.cancel();
+    _hwdecProbeTimer = null;
+    _stopDropMonitor();
+    _syncDanmakuMaskPlayback();
+    if (danmakuMask.enabled) danmakuMask.setEnabled(false);
+    danmakuMask.reset();
+    _suspendDanmakuForPip();
+    await _clearEnhancementsForPip();
+    _notify('pip-enter');
+  }
+
+  /// Restores shaders, smart mask and danmaku rendering after leaving PiP.
+  Future<void> exitPipMode() async {
+    if (!_pipActive) return;
+    _pipActive = false;
+    final wasAudioOnly = _pipAudioOnly;
+    _pipAudioOnly = false;
+    _audioOnlyRevision++;
+    await _audioOnlyTail;
+    if (_disposed) return;
+    final restoredFreshOutput = await _restoreVideoOutputForDetail();
+    if (_disposed) return;
+    if (wasAudioOnly || _videoTrackDisabled || restoredFreshOutput) {
+      await _restoreVideoTrackForOutput();
+      if (_disposed) return;
+    }
+    await _renderer?.exitPipSize();
+    final maskMeta = dmMaskMeta;
+    if (maskMeta != null) danmakuMask.setMetadata(maskMeta);
+    if (_pipSavedMaskEnabled) danmakuMask.setEnabled(true);
+    _syncDanmakuMaskPlayback();
+    if (_pipSavedMaskEnabled) danmakuMask.updatePosition(position);
+    shaderProfile = _pipSavedShaderProfile ?? shaderProfile;
+    rtxVsr = _pipSavedRtxVsr;
+    _appliedShaderSignature = null;
+    _appliedUpscaleSkipped = null;
+    _heavyShaderActive = false;
+    _notify('pip-exit');
+    await _applyShader();
+  }
+
+  Future<void> _applyVideoTrack(bool enabled) async {
+    final native = _player?.platform;
+    if (native is! NativePlayer) return;
+    try {
+      await native.command(['set', 'vid', enabled ? 'auto' : 'no']);
+      _videoTrackDisabled = !enabled;
+      if (!kReleaseMode) {
+        debugPrint('[player] vid=${enabled ? 'auto' : 'no'}');
+      }
+    } catch (error) {
+      debugPrint('[player] set vid ${enabled ? 'auto' : 'no'} failed: $error');
+    }
+  }
+
+  /// Re-selects the default video track on the freshly created render context.
+  ///
+  /// Destroying an active libmpv render context force-disables video and
+  /// resets `vid` to its default `auto`, so setting `auto` alone is a no-op;
+  /// and selecting a track before the replacement render context exists fails.
+  /// Toggling `no` -> `auto` once the new output is ready is a real change
+  /// that makes mpv rebuild the video chain (including paused frames).
+  Future<void> _restoreVideoTrackForOutput() async {
+    final native = _player?.platform;
+    if (native is! NativePlayer) return;
+    try {
+      await native.command(['set', 'vid', 'no']);
+      _videoTrackDisabled = true;
+      if (_disposed || _pipAudioOnly) return;
+      await native.command(['set', 'vid', 'auto']);
+      _videoTrackDisabled = false;
+      if (!kReleaseMode) {
+        debugPrint('[player] vid reselected after video output rebuild');
+      }
+    } catch (error) {
+      debugPrint('[player] vid reselect failed: $error');
+    }
+  }
+
+  /// Audio-only capsule mode: disable the video track entirely so libmpv stops
+  /// decoding and uploading frames while audio playback keeps running.
+  Future<void> setAudioOnly(bool value) {
+    if (_pipAudioOnly == value) return Future<void>.value();
+    _pipAudioOnly = value;
+    final revision = ++_audioOnlyRevision;
+    final operation = _audioOnlyTail.then((_) async {
+      if (_disposed || revision != _audioOnlyRevision) return;
+      await _applyAudioOnly(value);
+    });
+    _audioOnlyTail = operation.catchError((Object _) {});
+    return operation;
+  }
+
+  Future<void> _applyAudioOnly(bool value) async {
+    if (value) {
+      await _applyVideoTrack(false);
+      if (!_disposed && _pipActive) {
+        await _detachPipVideoOutputForCapsule();
+      }
+    } else {
+      if (_disposed) return;
+      if (_pipActive &&
+          (_videoController == null || !_pipVideoOutputReady)) {
+        final width = _lastPipTargetWidth;
+        final height = _lastPipTargetHeight;
+        if (width != null && height != null) {
+          // Rebuild the output first; _doRebuildPipVideoOutput re-selects the
+          // video track once the new native render context is ready.
+          await _rebuildPipVideoOutput(width, height);
+        } else if (_videoTrackDisabled) {
+          await _restoreVideoTrackForOutput();
+        }
+      } else if (_videoTrackDisabled) {
+        await _restoreVideoTrackForOutput();
+      }
+    }
+    _notify('audio-only');
+  }
+
+  /// Stops playback, clears shader chains, cancels timers and disposes this
+  /// session plus the shared engine immediately (used by mini-PiP close).
+  Future<void> closeAndRelease() async {
+    if (_disposed) return;
+    // stopAndRelease() performs the single mute/stop/clearShader pass.
+    requestExit(silencePlayer: false);
+    _playerV2Cancel?.cancel('player_close');
+    _playerV2Cancel = null;
+    _hwdecProbeTimer?.cancel();
+    _hwdecProbeTimer = null;
+    _shaderReplanTimer?.cancel();
+    _shaderReplanTimer = null;
+    final player = _player;
+    if (player != null && identical(PlayerEngine.player, player)) {
+      await PlayerEngine.stopAndRelease(this);
+    } else if (player != null) {
+      try {
+        await player.stop();
+      } catch (error) {
+        debugPrint('[player] close stop failed: $error');
+      }
+    }
+    dispose();
   }
 
   /// Toggles danmaku shadow blur so high-density sessions avoid Gaussian blurs.
@@ -1384,6 +2161,8 @@ class PlayerSession extends ChangeNotifier {
     return DanmakuContentItem<DanmakuComment>(
       comment.text,
       color: comment.color,
+      protocolFontSize: comment.fontSize,
+      likeCount: _resolveLikeCount(comment),
       count: entry.repeatCount > 1 ? entry.repeatCount : null,
       selfSend: comment.dmid.startsWith('local-'),
       type: switch (comment.mode) {
@@ -1413,46 +2192,90 @@ class PlayerSession extends ChangeNotifier {
     final player = _player;
     if (player == null || _inactive) return;
     if (playing) {
+      _userPaused = true;
+      _cancelPendingMpvError();
       await player.pause();
     } else {
+      _userPaused = false;
       await player.play();
     }
+  }
+
+  Duration _clampSeekTarget(Duration target) {
+    final total = duration;
+    var clamped = target;
+    if (clamped < Duration.zero) clamped = Duration.zero;
+    if (total > Duration.zero && clamped > total) clamped = total;
+    return clamped;
+  }
+
+  void _applyLocalSeekState(Duration clamped) {
+    position = clamped;
+    positionNotifier.value = clamped;
+    if (_mpvErrorBaselinePosition != null) {
+      _mpvErrorBaselinePosition = clamped;
+    }
+    if (_mpvErrorShownPosition != null) {
+      _mpvErrorShownPosition = clamped;
+    }
+    _commentIndex = _lowerBound(clamped);
+    _lastPosition = clamped;
+    danmakuMask.updatePosition(clamped);
   }
 
   Future<void> seek(Duration target) async {
     final player = _player;
     if (player == null || _inactive) return;
+    onLocalCaptionReset?.call('seek');
     _pendingRestorePosition = null;
     _pendingRestoreDeadline = null;
-    final total = duration;
-    var clamped = target;
-    if (clamped < Duration.zero) clamped = Duration.zero;
-    if (total > Duration.zero && clamped > total) clamped = total;
-    position = clamped;
-    positionNotifier.value = clamped;
-    _commentIndex = _lowerBound(clamped);
-    _lastPosition = clamped;
+    final clamped = _clampSeekTarget(target);
+    _applyLocalSeekState(clamped);
     _danmakuController?.clear();
+    _highLikeRepaint.pulse();
     await player.seek(clamped);
     _notify();
   }
 
   Future<void> stepFrame(int direction) async {
     if (direction == 0 || _player == null || _inactive) return;
-    if (playing) await _player?.pause();
+    if (playing) {
+      _userPaused = true;
+      _cancelPendingMpvError();
+      await _player?.pause();
+    }
     await seek(position + frameDuration * direction);
   }
 
-  Future<void> setRate(double value) async {
-    final next = value.clamp(0.5, 3.0).toDouble();
-    await _player?.setRate(next);
+  void _applyRateState(double next) {
     rate = next;
-    danmakuOption = danmakuOption.copyWith(
-      duration: 10 / next,
-      staticDuration: 5 / next,
-    );
-    _danmakuController?.updateOption(danmakuOption);
-    _notify();
+    if ((rateNotifier.value - next).abs() >= 0.0005) {
+      rateNotifier.value = next;
+    }
+    _syncDanmakuMaskPlayback();
+    if ((danmakuOption.rate - next).abs() >= 0.0005) {
+      danmakuOption = danmakuOption.copyWith(rate: next);
+      _danmakuController?.updateOption(danmakuOption);
+    }
+  }
+
+  Future<void> setRate(double value) async {
+    if (_disposed) return;
+    final next = value.clamp(0.5, 3.0).toDouble();
+    // Idempotent guard: ignore repeated / sub-0.001x targets so rapid clicks
+    // and key-repeat never re-send mpv `speed` or re-arm audio work.
+    if ((rate - next).abs() < 0.001) return;
+    // Optimistic local state first: labels, hold-boost badge and danmaku
+    // delta-time advance immediately without waiting for the platform reply or
+    // notifying the whole page. mpv has no seek / track / shader work here.
+    _applyRateState(next);
+    final player = _player;
+    if (player == null) return;
+    try {
+      await player.setRate(next);
+    } catch (error) {
+      debugPrint('[player] setRate failed: $error');
+    }
   }
 
   /// Locks the session synchronously and silences the shared mpv instance.
@@ -1461,7 +2284,7 @@ class PlayerSession extends ChangeNotifier {
   /// [lastNonZeroVolume] and the persistence callback keep the user's saved
   /// state, so an exit can never store volume 0. `stop()` stays in [dispose]
   /// so the route transition still shows the frozen last frame.
-  void requestExit() {
+  void requestExit({bool silencePlayer = true}) {
     if (_exiting) return;
     _exiting = true;
     _generation++;
@@ -1471,6 +2294,7 @@ class PlayerSession extends ChangeNotifier {
     _danmakuCancel = null;
     _firstFrameTimeout?.cancel();
     _firstFrameTimeout = null;
+    _resetMpvErrorState();
     _hwdecProbeTimer?.cancel();
     _hwdecProbeTimer = null;
     _shaderReplanTimer?.cancel();
@@ -1479,8 +2303,10 @@ class PlayerSession extends ChangeNotifier {
     _volumeRamp++;
     _volumeRamping = false;
     _volumeFadingOut = true;
+    danmakuMask.setEnabled(false);
+    _syncDanmakuMaskPlayback();
     final player = _player;
-    if (player != null) {
+    if (player != null && silencePlayer && PlayerEngine.isOwnedBy(this)) {
       unawaited(
         player.setVolume(0).catchError((Object error) {
           debugPrint('[player] exit mute failed: $error');
@@ -1500,6 +2326,312 @@ class PlayerSession extends ChangeNotifier {
     _subscriptions.clear();
   }
 
+  /// Pauses and detaches the session while another page covers the player.
+  ///
+  /// The shared [PlayerEngine] is muted/stopped later if another player needs
+  /// it; while covered this session ignores engine events so a newly opened
+  /// video cannot mutate this page's state.
+  void suspendForCover() {
+    if (_covered || _disposed || _exiting) return;
+    _covered = true;
+    _coveredPosition = position;
+    _resumeAfterCover = ready && playing && !completed;
+    _userPaused = true;
+    _generation++;
+    _loadCancel?.cancel('player_covered');
+    _loadCancel = null;
+    _danmakuCancel?.cancel('player_covered');
+    _danmakuCancel = null;
+    _firstFrameTimeout?.cancel();
+    _firstFrameTimeout = null;
+    _resetMpvErrorState();
+    _shaderReplanTimer?.cancel();
+    _shaderReplanTimer = null;
+    _hwdecProbeTimer?.cancel();
+    _hwdecProbeTimer = null;
+    _stopDropMonitor();
+    _danmakuController?.pause();
+    playing = false;
+    buffering = false;
+    _syncDanmakuMaskPlayback();
+    if (loading || !ready || _player == null) {
+      loading = false;
+      ready = false;
+      switchingQuality = false;
+      switchLabel = null;
+      _detachPlaybackForCover();
+    } else {
+      unawaited(PlayerEngine.pause(this));
+    }
+    _notify('cover-suspend');
+  }
+
+  @visibleForTesting
+  void seedPlaybackForCoverTest({
+    required Player player,
+    required VideoDetail detail,
+    required PlaybackStreamInfo info,
+    required int cid,
+    required Duration at,
+    required bool isPlaying,
+  }) {
+    _bvid = detail.bvid;
+    _bvidCid = cid;
+    _player = player;
+    video = detail;
+    stream = info;
+    currentCid = cid;
+    position = at;
+    positionNotifier.value = at;
+    ready = true;
+    playing = isPlaying;
+    completed = false;
+    _userPaused = !isPlaying;
+  }
+
+  /// Detaches stream subscriptions and releases the session's handle on the
+  /// shared engine without discarding video metadata, position or comments.
+  void _detachPlaybackForCover() {
+    for (final subscription in _subscriptions) {
+      unawaited(subscription.cancel());
+    }
+    _subscriptions.clear();
+    final player = _player;
+    _player = null;
+    _videoController = null;
+    _renderer?.dispose();
+    _renderer = null;
+    _shaderFramePending = false;
+    _readAheadExpanded = false;
+    _openedVideoUri = null;
+    _streamEpoch++;
+    playing = false;
+    buffering = false;
+    _syncDanmakuMaskPlayback();
+    if (player != null && identical(PlayerEngine.player, player)) {
+      unawaited(PlayerEngine.suspend(this));
+    }
+  }
+
+  /// Restores playback when the player route becomes visible again.
+  ///
+  /// If no other page took the shared engine this only resumes the paused
+  /// stream. Otherwise (e.g. the user opened another video from search) the
+  /// engine is reacquired and the same video is reopened at the saved position,
+  /// because the shared mpv instance no longer holds this session's stream.
+  Future<void> resumeAfterCover() async {
+    if (!_covered) return;
+    if (_disposed || _exiting) {
+      _covered = false;
+      return;
+    }
+    final bvid = _bvid;
+    if (bvid == null) {
+      _covered = false;
+      return;
+    }
+    final resumeAt = _coveredPosition;
+    final shouldResume = _resumeAfterCover && !completed;
+    final player = _player;
+    final stillOwner =
+        ready &&
+        player != null &&
+        identical(PlayerEngine.player, player) &&
+        PlayerEngine.isOwnedBy(this);
+    if (stillOwner) {
+      _covered = false;
+      _userPaused = !shouldResume;
+      if (shouldResume) {
+        _danmakuController?.resume();
+        await player.play();
+      }
+      _syncDanmakuMaskPlayback();
+      _notify('cover-resumed');
+      return;
+    }
+    final currentStream = stream;
+    final cid = currentCid ?? _bvidCid;
+    if (!ready || video == null || currentStream == null || cid == null) {
+      _covered = false;
+      initialPosition = resumeAt;
+      _startPausedOnNextLoad = !shouldResume;
+      await load(bvid, cid: cid);
+      return;
+    }
+    _covered = false;
+    final generation = ++_generation;
+    final cancel = _loadCancel = CancelToken();
+    _firstFrameTimeout?.cancel();
+    _firstFrameTimeout = null;
+    _resetMpvErrorState();
+    loading = true;
+    ready = false;
+    firstFrameReady = false;
+    switchingQuality = false;
+    switchLabel = null;
+    error = null;
+    playbackError = null;
+    completed = false;
+    _userPaused = !shouldResume;
+    position = resumeAt;
+    positionNotifier.value = resumeAt;
+    _detachPlaybackForCover();
+    _notify('cover-recover-start');
+    try {
+      final info = await _fetchStreamByCid(bvid, cid, cancel);
+      if (_stale(generation) || cancel.isCancelled) return;
+      stream = info;
+      selectedQuality = info.quality;
+      final playerReady = await _ensurePlayer();
+      if (!playerReady) return;
+      if (_stale(generation)) {
+        _detachPlaybackForCover();
+        return;
+      }
+      if (resumeAt > Duration.zero) {
+        _pendingRestorePosition = resumeAt;
+        _pendingRestoreDeadline = DateTime.now().add(
+          const Duration(seconds: 4),
+        );
+      }
+      _notify('cover-recover-player');
+      await _openStream(
+        info,
+        startAt: resumeAt > Duration.zero ? resumeAt : null,
+        startPaused: !shouldResume,
+        generation: generation,
+      );
+      if (_stale(generation)) return;
+      if (error != null) {
+        await PlayerEngine.pause(this);
+        return;
+      }
+      ready = true;
+      loading = false;
+      _commentIndex = _lowerBound(resumeAt);
+      _lastPosition = resumeAt;
+      _danmakuController?.clear();
+      if (shouldResume) _danmakuController?.resume();
+      _syncDanmakuMaskPlayback();
+      _notify('cover-resumed');
+      unawaited(_applyShader());
+    } catch (reason) {
+      if (_stale(generation)) return;
+      _firstFrameTimeout?.cancel();
+      _firstFrameTimeout = null;
+      error = _friendlyError(reason);
+      loading = false;
+      ready = false;
+      _notify();
+    }
+  }
+
+  LoudnessGainResult get currentLoudnessGain {
+    final useFilter =
+        audioNormalizationEnabled &&
+        PlayerEngine.supportsAudioDynamicsFilter &&
+        (stream?.volume?.isValid ?? false);
+    return AudioLoudnessNormalizer.compute(
+      stream?.volume,
+      enabled: audioNormalizationEnabled,
+      target: audioNormalizationTarget,
+      hasLimiter: useFilter,
+      gainInFilter: useFilter,
+    );
+  }
+
+  bool get audioDynamicsFilterActive =>
+      audioNormalizationEnabled && PlayerEngine.supportsAudioDynamicsFilter;
+
+  Future<void> _applyAudioFilter() async {
+    final player = _player;
+    if (player == null || _inactive) return;
+    final gain = currentLoudnessGain;
+    final filter = AudioLoudnessNormalizer.buildAudioFilterGraph(
+      enabled: audioNormalizationEnabled,
+      hasMetadata: stream?.volume?.isValid ?? false,
+      target: audioNormalizationTarget,
+      dynamicsSupported: PlayerEngine.supportsAudioDynamicsFilter,
+      gainDb: gain.applied ? gain.gainDb : 0.0,
+    );
+    await PlayerEngine.applySharedAudioFilter(player, filter);
+  }
+
+  Future<void> _writeMpvVolume(double logicalVolume) async {
+    final player = _player;
+    if (player == null || _volumeFadingOut) return;
+    final effective = AudioLoudnessNormalizer.effectiveMpvVolume(
+      logicalVolume,
+      currentLoudnessGain,
+    );
+    _lastAppliedMpvVolume = effective;
+    await player.setVolume(effective);
+  }
+
+  Future<void> _applyEffectiveVolume({
+    Duration duration = const Duration(milliseconds: 60),
+  }) async {
+    final player = _player;
+    if (player == null || _volumeFadingOut) return;
+    final targetMpv = AudioLoudnessNormalizer.effectiveMpvVolume(
+      volume,
+      currentLoudnessGain,
+    );
+    final startMpv = _lastAppliedMpvVolume ?? volume;
+    if ((startMpv - targetMpv).abs() < 0.1) {
+      await _writeMpvVolume(volume);
+      return;
+    }
+    final ramp = ++_volumeRamp;
+    _volumeRamping = true;
+    const steps = 4;
+    try {
+      for (var step = 1; step <= steps; step++) {
+        if (ramp != _volumeRamp || _volumeFadingOut) return;
+        final sample = startMpv + (targetMpv - startMpv) * step / steps;
+        _lastAppliedMpvVolume = sample;
+        await player.setVolume(sample);
+        if (step < steps) {
+          await Future<void>.delayed(
+            Duration(microseconds: duration.inMicroseconds ~/ steps),
+          );
+        }
+      }
+      if (ramp == _volumeRamp && !_volumeFadingOut) {
+        _lastAppliedMpvVolume = targetMpv;
+        await player.setVolume(targetMpv);
+      }
+    } catch (error) {
+      debugPrint('[player] loudness volume ramp failed: $error');
+    } finally {
+      if (ramp == _volumeRamp) _volumeRamping = false;
+    }
+  }
+
+  Future<void> updateAudioNormalization({
+    bool? enabled,
+    AudioNormalizationTarget? target,
+    bool notifyCallback = false,
+  }) async {
+    final nextEnabled = enabled ?? audioNormalizationEnabled;
+    final nextTarget = target ?? audioNormalizationTarget;
+    if (nextEnabled == audioNormalizationEnabled &&
+        nextTarget == audioNormalizationTarget) {
+      return;
+    }
+    final enabledChanged = nextEnabled != audioNormalizationEnabled;
+    final targetChanged = nextTarget != audioNormalizationTarget;
+    audioNormalizationEnabled = nextEnabled;
+    audioNormalizationTarget = nextTarget;
+    if (notifyCallback) {
+      if (enabledChanged) onAudioNormalizationChanged?.call(nextEnabled);
+      if (targetChanged) onAudioNormalizationTargetChanged?.call(nextTarget);
+    }
+    _notify();
+    await _applyAudioFilter();
+    await _applyEffectiveVolume();
+  }
+
   void _applyUserVolume(double next) {
     volume = next;
     if (next > 0) {
@@ -1516,7 +2648,7 @@ class PlayerSession extends ChangeNotifier {
     _volumeRamp++;
     _volumeRamping = false;
     _applyUserVolume(next);
-    await _player?.setVolume(next);
+    await _writeMpvVolume(next);
     _notify();
     onVolumeUserChanged?.call(lastNonZeroVolume, muted, immediate);
   }
@@ -1530,12 +2662,16 @@ class PlayerSession extends ChangeNotifier {
     if (_volumeFadingOut) return;
     final target = value.clamp(0, 100).toDouble();
     final player = _player;
-    final start = volume;
+    final gain = currentLoudnessGain;
+    final startMpv =
+        _lastAppliedMpvVolume ??
+        AudioLoudnessNormalizer.effectiveMpvVolume(volume, gain);
+    final targetMpv = AudioLoudnessNormalizer.effectiveMpvVolume(target, gain);
     final ramp = ++_volumeRamp;
     _applyUserVolume(target);
     _notify();
     onVolumeUserChanged?.call(lastNonZeroVolume, muted, true);
-    if (player == null || (start - target).abs() < 0.01) {
+    if (player == null || (startMpv - targetMpv).abs() < 0.01) {
       if (ramp == _volumeRamp) _volumeRamping = false;
       return;
     }
@@ -1544,14 +2680,19 @@ class PlayerSession extends ChangeNotifier {
     try {
       for (var step = 1; step <= steps; step++) {
         if (ramp != _volumeRamp) return;
-        await player.setVolume(start + (target - start) * step / steps);
+        final sample = startMpv + (targetMpv - startMpv) * step / steps;
+        _lastAppliedMpvVolume = sample;
+        await player.setVolume(sample);
         if (step < steps) {
           await Future<void>.delayed(
             Duration(microseconds: duration.inMicroseconds ~/ steps),
           );
         }
       }
-      if (ramp == _volumeRamp) await player.setVolume(target);
+      if (ramp == _volumeRamp) {
+        _lastAppliedMpvVolume = targetMpv;
+        await player.setVolume(targetMpv);
+      }
     } catch (error) {
       debugPrint('[player] volume ramp failed: $error');
     } finally {
@@ -1579,8 +2720,11 @@ class PlayerSession extends ChangeNotifier {
     final player = _player;
     if (detail == null || player == null || switchingQuality) return;
     if (qn == selectedQuality) return;
+    onLocalCaptionReset?.call('quality');
     switchingQuality = true;
     switchLabel = '正在切换至 ${qualityDisplayLabel(qn)}...';
+    _resetMpvErrorState();
+    _userPaused = false;
     playbackError = null;
     _notify();
     final previous = position;
@@ -1591,21 +2735,27 @@ class PlayerSession extends ChangeNotifier {
     }
     try {
       final info = await service.fetchPlayback(detail, cid: currentCid, qn: qn);
+      if (_inactive || _covered) return;
       stream = info;
       selectedQuality = info.quality;
       onQualityChanged?.call(info.quality);
       await _openStream(
         info,
         startAt: previous > Duration.zero ? previous : null,
+        generation: _generation,
       );
+      if (_inactive || _covered) return;
       if (previous > Duration.zero &&
           (player.state.position - previous).abs() >
               const Duration(seconds: 2)) {
         await player.seek(previous);
       }
       if (wasPlaying) {
+        _userPaused = false;
         await player.play();
       } else {
+        _userPaused = true;
+        _cancelPendingMpvError();
         await player.pause();
       }
       _commentIndex = _lowerBound(position);
@@ -1614,6 +2764,7 @@ class PlayerSession extends ChangeNotifier {
     } catch (reason) {
       _pendingRestorePosition = null;
       _pendingRestoreDeadline = null;
+      _resetMpvErrorState();
       playbackError = _friendlyError(reason);
     } finally {
       if (previous > Duration.zero &&
@@ -1632,8 +2783,10 @@ class PlayerSession extends ChangeNotifier {
     if (value == shaderProfile) return;
     shaderProfile = value;
     if (value != UpscaleProfile.off) preferredShaderProfile = value;
+    if (_pipActive) _pipSavedShaderProfile = value;
     onShaderProfileChanged?.call(value);
     _notify();
+    if (_pipActive) return;
     await _applyShader();
   }
 
@@ -1642,6 +2795,7 @@ class PlayerSession extends ChangeNotifier {
     shaderTier = value;
     onShaderTierChanged?.call(value);
     _notify();
+    if (_pipActive) return;
     await _applyShader();
   }
 
@@ -1650,8 +2804,22 @@ class PlayerSession extends ChangeNotifier {
     forceUpscale = value;
     onForceUpscaleChanged?.call(value);
     _notify();
+    if (_pipActive) return;
     await _applyShader();
     await _renderer?.reapply();
+  }
+
+  Future<void> setHardwareDecoding(
+    bool value, {
+    bool notifyCallback = true,
+  }) async {
+    if (hardwareDecoding == value) return;
+    hardwareDecoding = value;
+    if (notifyCallback) onHardwareDecodingChanged?.call(value);
+    _notify('hwdec');
+    if (_pipActive) return;
+    await _applyDecoding();
+    await _applyShader();
   }
 
   Future<void> applyPipeline({
@@ -1678,7 +2846,12 @@ class PlayerSession extends ChangeNotifier {
     rtxVsr = vsr;
     outputDriver = driver;
     hardwareDecoding = hardwareDecode;
+    if (_pipActive) {
+      _pipSavedShaderProfile = profile;
+      _pipSavedRtxVsr = vsr;
+    }
     _notify();
+    if (_pipActive) return;
     await _applyDecoding();
     await _applyShader();
     if (this.forceUpscale) await _renderer?.reapply();
@@ -1693,6 +2866,7 @@ class PlayerSession extends ChangeNotifier {
         page.cid == currentCid) {
       return;
     }
+    onLocalCaptionReset?.call('page');
     final previousCid = currentCid;
     final previousPage = currentPage;
     final generation = ++_generation;
@@ -1700,6 +2874,8 @@ class PlayerSession extends ChangeNotifier {
     final danmakuCancel = _danmakuCancel = CancelToken();
     switchingQuality = true;
     switchLabel = '正在切换至 P${page.page}...';
+    _resetMpvErrorState();
+    _userPaused = false;
     playbackError = null;
     danmakuError = null;
     currentCid = page.cid;
@@ -1708,7 +2884,7 @@ class PlayerSession extends ChangeNotifier {
     positionNotifier.value = Duration.zero;
     videoShot = null;
     videoShotLoading = false;
-    _likeStats.clear();
+    _clearLikeStats();
     _clearComments();
     _lastPosition = Duration.zero;
     _pendingRestorePosition = null;
@@ -1725,7 +2901,7 @@ class PlayerSession extends ChangeNotifier {
       stream = info;
       selectedQuality = info.quality;
       if (page.duration > Duration.zero) duration = page.duration;
-      await _openStream(info);
+      await _openStream(info, generation: generation);
       if (_stale(generation)) return;
       await _fetchDanmaku(
         page.cid,
@@ -1736,11 +2912,20 @@ class PlayerSession extends ChangeNotifier {
         duration: page.duration,
       );
       unawaited(_fetchVideoShot(detail, generation, cid: page.cid));
+      unawaited(
+        _fetchPlayerV2Metadata(
+          bvid: detail.bvid,
+          cid: page.cid,
+          aid: detail.aid,
+          generation: generation,
+        ),
+      );
       await _applyShader();
     } catch (reason) {
       if (!_stale(generation)) {
         currentCid = previousCid;
         currentPage = previousPage;
+        _resetMpvErrorState();
         playbackError = _friendlyError(reason);
       }
     } finally {
@@ -1765,6 +2950,8 @@ class PlayerSession extends ChangeNotifier {
     final danmakuCancel = _danmakuCancel = CancelToken();
     switchingQuality = true;
     switchLabel = edgeTitle.isNotEmpty ? '正在切换：$edgeTitle' : '正在切换分支...';
+    _resetMpvErrorState();
+    _userPaused = false;
     playbackError = null;
     danmakuError = null;
     completed = false;
@@ -1774,7 +2961,7 @@ class PlayerSession extends ChangeNotifier {
     positionNotifier.value = Duration.zero;
     videoShot = null;
     videoShotLoading = false;
-    _likeStats.clear();
+    _clearLikeStats();
     _clearComments();
     _lastPosition = Duration.zero;
     _pendingRestorePosition = null;
@@ -1784,7 +2971,7 @@ class PlayerSession extends ChangeNotifier {
     try {
       this.stream = stream;
       selectedQuality = stream.quality;
-      await _openStream(stream);
+      await _openStream(stream, generation: generation);
       if (_stale(generation)) return;
       if (startPosition > Duration.zero) {
         await seek(startPosition);
@@ -1801,9 +2988,18 @@ class PlayerSession extends ChangeNotifier {
         ),
       );
       unawaited(_fetchVideoShot(detail, generation, cid: cid));
+      unawaited(
+        _fetchPlayerV2Metadata(
+          bvid: detail.bvid,
+          cid: cid,
+          aid: detail.aid,
+          generation: generation,
+        ),
+      );
       await _applyShader();
     } catch (reason) {
       if (!_stale(generation)) {
+        _resetMpvErrorState();
         playbackError = _friendlyError(reason);
       }
     } finally {
@@ -1816,7 +3012,7 @@ class PlayerSession extends ChangeNotifier {
   Future<void> _applyShader() async {
     final player = _player;
     final detail = video;
-    if (player == null || detail == null || _disposed) return;
+    if (player == null || detail == null || _disposed || _pipActive) return;
     final needsFps = shaderProfile != UpscaleProfile.off || rtxVsr;
     final apiFps = double.tryParse(activeVideoStream?.frameRate ?? '');
     if (needsFps && (apiFps == null || apiFps <= 0) && _containerFps <= 0) {
@@ -1905,15 +3101,21 @@ class PlayerSession extends ChangeNotifier {
         forceUpscale: forceUpscale,
       );
       if (_disposed || !identical(_player, player)) return;
+      if (_pipActive) {
+        await _clearEnhancementsForPip();
+        return;
+      }
       _appliedShaderSignature = signature;
       PlayerEngine.shaderChainActive = application.files.isNotEmpty;
       _appliedUpscaleSkipped = application.plan.upscaleSkipped;
       _heavyShaderActive = application.plan.heavy;
       shaderNotice = application.plan.notice;
-      debugPrint(
-        '[shader] applied ${application.files.length} file(s) '
-        'notice=${application.plan.notice ?? '-'}',
-      );
+      if (!kReleaseMode) {
+        debugPrint(
+          '[shader] applied ${application.files.length} file(s) '
+          'notice=${application.plan.notice ?? '-'}',
+        );
+      }
       shaderError = null;
       _scheduleHwdecProbe(glslEnabled: application.plan.glslEnabled);
       _updateDropMonitor();
@@ -1937,7 +3139,9 @@ class PlayerSession extends ChangeNotifier {
   /// with every GLSL pass at the cost of a per-frame copy.
   void _scheduleHwdecProbe({required bool glslEnabled}) {
     _hwdecProbeTimer?.cancel();
-    if (!glslEnabled ||
+    _hwdecProbeTimer = null;
+    if (_pipActive ||
+        !glslEnabled ||
         !hardwareDecoding ||
         _hwdecFallbackTried ||
         shaders.forceCopyHwdec) {
@@ -1945,7 +3149,13 @@ class PlayerSession extends ChangeNotifier {
     }
     final epoch = _streamEpoch;
     _hwdecProbeTimer = Timer(const Duration(milliseconds: 1500), () async {
-      if (_disposed || epoch != _streamEpoch) return;
+      if (_disposed || _pipActive || epoch != _streamEpoch) return;
+      // Never re-apply decoding / shaders mid-boost or while at a non-1.0x
+      // rate; retry once playback returns to 1.0x.
+      if ((rate - 1.0).abs() >= 0.001) {
+        _scheduleHwdecProbe(glslEnabled: glslEnabled);
+        return;
+      }
       final player = _player;
       if (player == null) return;
       final native = player.platform;
@@ -1960,9 +3170,11 @@ class PlayerSession extends ChangeNotifier {
         try {
           dumb = (await native.getProperty('gpu-dumb-mode')).trim();
         } catch (_) {}
-        debugPrint(
-          '[shader] hwdec probe current=$current interop=$interop dumb=$dumb',
-        );
+        if (!kReleaseMode) {
+          debugPrint(
+            '[shader] hwdec probe current=$current interop=$interop dumb=$dumb',
+          );
+        }
         if (current == 'no' || dumb == 'yes') {
           _hwdecFallbackTried = true;
           shaders.markCopyFallback('current=$current dumb=$dumb');
@@ -2006,12 +3218,26 @@ class PlayerSession extends ChangeNotifier {
       _dropBaseline = null;
       return;
     }
+    // Speed changes alter the mpv output frame cadence; a 0.75x source looks
+    // like a "drop" versus sourceFps and 2.0x/3.0x long-press can legitimately
+    // exceed the display refresh. Never downgrade the shader chain while a
+    // non-1.0x rate is active or transitioning.
+    if ((rate - 1.0).abs() >= 0.001) {
+      _dropBaseline = null;
+      _badDropSamples = 0;
+      return;
+    }
     final native = player.platform;
     if (native is! NativePlayer) return;
     try {
       final rawDrops = await native.getProperty('frame-drop-count');
-      final drops = int.tryParse(rawDrops.trim());
-      if (drops == null) return;
+      final rawDecoderDrops = await native.getProperty(
+        'decoder-frame-drop-count',
+      );
+      final voDrops = int.tryParse(rawDrops.trim()) ?? 0;
+      final decoderDrops = int.tryParse(rawDecoderDrops.trim()) ?? 0;
+      final drops = voDrops + decoderDrops;
+      if (rawDrops.trim().isEmpty && rawDecoderDrops.trim().isEmpty) return;
       final baseline = _dropBaseline;
       if (baseline == null) {
         _dropBaseline = drops;
@@ -2021,6 +3247,8 @@ class PlayerSession extends ChangeNotifier {
       final delta = drops - baseline;
       final rawFps = await native.getProperty('estimated-vf-fps');
       final fps = double.tryParse(rawFps.trim()) ?? 0;
+      // High-frame-rate shader decisions use the source FPS only (never
+      // multiplied by playback rate); this monitor only runs at 1.0x now.
       final target = sourceFps;
       final bad = delta >= 6 || (fps > 0 && target > 0 && fps < target * 0.9);
       _badDropSamples = bad ? _badDropSamples + 1 : 0;
@@ -2042,7 +3270,7 @@ class PlayerSession extends ChangeNotifier {
   /// Re-applies the output texture size once per opened stream and confirms
   /// that mpv still has the GLSL chain mounted after the `loadfile` swap.
   Future<void> _reapplySuperResolution(int epoch) async {
-    if (_disposed || epoch != _streamEpoch) return;
+    if (_disposed || _pipActive || epoch != _streamEpoch) return;
     if (_renderReappliedEpoch == epoch) return;
     _renderReappliedEpoch = epoch;
     await _renderer?.reapply();
@@ -2071,7 +3299,7 @@ class PlayerSession extends ChangeNotifier {
         player,
         outputDriver: outputDriver,
         hardwareDecoding: hardwareDecoding,
-        upscaling: effective != UpscaleProfile.off,
+        upscaling: !_pipActive && effective != UpscaleProfile.off,
         preferZeroCopy: true,
       );
       pipelineError = null;
@@ -2102,7 +3330,7 @@ class PlayerSession extends ChangeNotifier {
   /// 400ms debounce plus the applied-state check keeps dragging from
   /// remounting shaders on every frame.
   void _scheduleShaderReplan() {
-    if (_disposed || !ready || _player == null) return;
+    if (_disposed || _pipActive || !ready || _player == null) return;
     // RTX VSR has no GLSL chain to re-plan; off has nothing to mount.
     if (rtxVsr || shaderProfile == UpscaleProfile.off) return;
     final applied = _appliedUpscaleSkipped;
@@ -2116,7 +3344,11 @@ class PlayerSession extends ChangeNotifier {
     if (nextSkipped == applied) return;
     _shaderReplanTimer?.cancel();
     _shaderReplanTimer = Timer(const Duration(milliseconds: 400), () {
-      if (_disposed || !ready) return;
+      if (_disposed || _pipActive || !ready) return;
+      if ((rate - 1.0).abs() >= 0.001) {
+        _scheduleShaderReplan();
+        return;
+      }
       unawaited(_applyShader());
     });
   }
@@ -2130,23 +3362,32 @@ class PlayerSession extends ChangeNotifier {
       _commentIndex = _lowerBound(position);
       _lastPosition = position;
     }
+    _highLikeRepaint.pulse();
     _notify();
   }
 
   void updateDanmakuOption(DanmakuOption option) {
-    danmakuOption = option;
-    _danmakuController?.updateOption(option);
-    onDanmakuOptionChanged?.call(option);
+    // Playback rate is session-owned; style updates keep the current rate so
+    // in-flight danmaku keep moving at the active mpv speed.
+    final normalized = (option.rate - rate).abs() < 0.001
+        ? option
+        : option.copyWith(rate: rate);
+    danmakuOption = normalized;
+    _danmakuController?.updateOption(normalized);
+    onDanmakuOptionChanged?.call(normalized);
+    _highLikeRepaint.pulse();
     _notify();
   }
 
   void clearPlaybackError() {
+    _resetMpvErrorState();
     playbackError = null;
     _notify();
   }
 
   Future<void> _disposePlayback() async {
     _interactive.reset();
+    _resetMpvErrorState();
     _hwdecProbeTimer?.cancel();
     _hwdecProbeTimer = null;
     _shaderReplanTimer?.cancel();
@@ -2181,12 +3422,15 @@ class PlayerSession extends ChangeNotifier {
     duration = Duration.zero;
     playing = false;
     buffering = false;
+    _syncDanmakuMaskPlayback();
     completed = false;
     _clearComments();
     _lastPosition = Duration.zero;
+    danmakuMask.reset();
   }
 
-  bool _stale(int generation) => _inactive || generation != _generation;
+  bool _stale(int generation) =>
+      _inactive || _covered || generation != _generation;
 
   VideoPageEntry? _pageFor(VideoDetail detail, int cid) {
     for (final page in detail.pages) {
@@ -2208,12 +3452,60 @@ class PlayerSession extends ChangeNotifier {
     return '视频加载失败，请重试';
   }
 
+  Future<void> _fetchPlayerV2Metadata({
+    required String bvid,
+    required int cid,
+    required int aid,
+    required int generation,
+  }) async {
+    _playerV2Cancel?.cancel('player_v2_replaced');
+    final cancel = _playerV2Cancel = CancelToken();
+    subtitles.reset();
+    danmakuMask.reset();
+    dmMaskMeta = null;
+    onDmMaskMetaChanged?.call(null);
+    try {
+      final meta = await service.fetchPlayerV2Meta(
+        bvid,
+        cid: cid,
+        aid: aid,
+        cancelToken: cancel,
+      );
+      if (_stale(generation) || cancel.isCancelled || _inactive) return;
+      subtitles.setTracks(
+        meta.subtitles,
+        loginRequiredForAi: meta.loginRequiredForAiSubtitle,
+      );
+      dmMaskMeta = meta.dmMask;
+      danmakuMask.setMetadata(meta.dmMask);
+      _syncDanmakuMaskPlayback();
+      onDmMaskMetaChanged?.call(meta.dmMask);
+      _notify();
+    } catch (error) {
+      if (_stale(generation) || cancel.isCancelled || _inactive) return;
+      debugPrint('[player-v2] fetch failed bvid=$bvid cid=$cid: $error');
+    }
+  }
+
   @override
   void dispose() {
     _disposed = true;
     _exiting = true;
+    _playerCreationGate = null;
+    _playerCreationAllowed = null;
+    _pipVideoOutputReady = true;
+    _pipVideoRebuildFuture = null;
+    _playerV2Cancel?.cancel('player_dispose');
+    _playerV2Cancel = null;
+    subtitles.dispose();
+    danmakuMask.dispose();
+    dmMaskMeta = null;
+    onDmMaskMetaChanged = null;
+    onDanmakuSmartMaskChanged = null;
+    onDanmakuSmartMaskFeatherChanged = null;
     _interactive.dispose();
     _firstFrameTimeout?.cancel();
+    _resetMpvErrorState();
     _hwdecProbeTimer?.cancel();
     _shaderReplanTimer?.cancel();
     _stopDropMonitor();
@@ -2227,11 +3519,11 @@ class PlayerSession extends ChangeNotifier {
     final player = _player;
     _player = null;
     _videoController = null;
+    _danmakuController?.tickListenable.removeListener(_onDanmakuTick);
     _danmakuController = null;
     _clearComments();
     videoShot = null;
-    _likeStats.clear();
-    _likeStatsLoading.clear();
+    _clearLikeStats(notifyHighLike: false);
     _cloudRuleIds.clear();
     video = null;
     stream = null;
@@ -2246,14 +3538,24 @@ class PlayerSession extends ChangeNotifier {
     onFilterChanged = null;
     onDanmakuMergeDuplicatesChanged = null;
     onDanmakuPerformanceModeChanged = null;
+    onAudioNormalizationChanged = null;
+    onAudioNormalizationTargetChanged = null;
+    onHardwareDecodingChanged = null;
+    _disposeVideoTextureReadyListener();
     _renderer?.dispose();
     _renderer = null;
     if (player != null && identical(PlayerEngine.player, player)) {
       unawaited(PlayerEngine.suspend(this));
     }
+    _highLikeRepaint.dispose();
     positionNotifier.dispose();
+    rateNotifier.dispose();
     super.dispose();
   }
+}
+
+class _DanmakuRepaintRelay extends ChangeNotifier {
+  void pulse() => notifyListeners();
 }
 
 List<MergedDanmakuEntry> _mergeDanmakuInIsolate(
@@ -2263,8 +3565,7 @@ List<MergedDanmakuEntry> _mergeDanmakuInIsolate(
   List<String> userRules,
   bool mergeDuplicates,
 ) {
-  final filter =
-      textRules.isEmpty && regexRules.isEmpty && userRules.isEmpty
+  final filter = textRules.isEmpty && regexRules.isEmpty && userRules.isEmpty
       ? null
       : DanmakuFilter(
           textRules: textRules,

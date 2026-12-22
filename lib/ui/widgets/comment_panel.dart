@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -57,6 +58,7 @@ class CommentPanel extends ConsumerStatefulWidget {
 
 class _CommentPanelState extends ConsumerState<CommentPanel> {
   final _scroll = ScrollController();
+  final ValueNotifier<bool> _showBackToTop = ValueNotifier<bool>(false);
   late int _mode;
   ProviderSubscription<AsyncValue<CommentFeedState>>? _feedSub;
   final Set<int> _pendingOffenderMids = {};
@@ -78,7 +80,10 @@ class _CommentPanelState extends ConsumerState<CommentPanel> {
     return '${buf.toString()} 条评论';
   }
 
-  Future<void> _sendTopLevelComment(String text) async {
+  Future<void> _sendTopLevelComment(
+    String text,
+    List<CommentEmote> emotes,
+  ) async {
     final service = await ref.read(contentServiceProvider.future);
     final rpid = await service.sendComment(
       aid: widget.aid,
@@ -96,7 +101,10 @@ class _CommentPanelState extends ConsumerState<CommentPanel> {
       uname: account?.name ?? '我',
       avatarUrl: account?.avatarUrl ?? '',
       message: text,
-      emotes: const [],
+      emotes: [
+        for (final emote in emotes)
+          if (text.contains(emote.key)) emote,
+      ],
       pictures: const [],
       likeCount: 0,
       replyCount: 0,
@@ -189,6 +197,7 @@ class _CommentPanelState extends ConsumerState<CommentPanel> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.aid != widget.aid) {
       if (_scroll.hasClients) _scroll.jumpTo(0);
+      _showBackToTop.value = false;
       _revealedRpids.clear();
       _mode = widget.mode ?? 3;
       _bindMode();
@@ -217,14 +226,45 @@ class _CommentPanelState extends ConsumerState<CommentPanel> {
 
   void _onScroll() {
     if (!_scroll.hasClients) return;
-    if (_scroll.position.extentAfter > 300) return;
+    final position = _scroll.positions.first;
+    final show = position.pixels > 480;
+    if (_showBackToTop.value != show) {
+      _showBackToTop.value = show;
+    }
+    if (position.extentAfter > 300) return;
     ref.read(commentFeedProvider(widget.aid).notifier).loadMore();
+  }
+
+  Future<void> _scrollToCommentTop() async {
+    if (!_scroll.hasClients) return;
+    final position = _scroll.positions.first;
+    final current = position.pixels;
+    if (current <= 0) return;
+    if (current > 1600) {
+      position.jumpTo(
+        1200.0
+            .clamp(position.minScrollExtent, position.maxScrollExtent)
+            .toDouble(),
+      );
+      await position.animateTo(
+        0,
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
+      );
+      return;
+    }
+    await position.animateTo(
+      0,
+      duration: const Duration(milliseconds: 280),
+      curve: Curves.easeOutCubic,
+    );
   }
 
   @override
   void dispose() {
     _feedSub?.close();
     _scroll.dispose();
+    _showBackToTop.dispose();
     super.dispose();
   }
 
@@ -447,6 +487,10 @@ class _CommentPanelState extends ConsumerState<CommentPanel> {
       );
     }
 
+    final listReady =
+        state != null &&
+        state.comments.isNotEmpty &&
+        !(hideMode && visibleIndices.isEmpty);
     return Column(
       children: [
         _buildHeader(
@@ -471,11 +515,117 @@ class _CommentPanelState extends ConsumerState<CommentPanel> {
             avatarUrl: account?.avatarUrl ?? '',
             avatarFallback: account?.name ?? '我',
             onInsertTimecode: widget.onInsertTimecode,
-            onSubmit: _sendTopLevelComment,
+            onSubmitWithEmotes: _sendTopLevelComment,
           ),
         ),
-        Expanded(child: body),
+        Expanded(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              body,
+              if (listReady)
+                Positioned(
+                  right: 16,
+                  bottom: 16 + MediaQuery.paddingOf(context).bottom,
+                  child: _CommentBackToTop(
+                    key: const Key('comment-back-to-top'),
+                    visibleListenable: _showBackToTop,
+                    onPressed: () => unawaited(_scrollToCommentTop()),
+                  ),
+                ),
+            ],
+          ),
+        ),
       ],
+    );
+  }
+}
+
+class _CommentBackToTop extends StatelessWidget {
+  const _CommentBackToTop({
+    super.key,
+    required this.visibleListenable,
+    required this.onPressed,
+  });
+
+  final ValueListenable<bool> visibleListenable;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: visibleListenable,
+      builder: (context, visible, _) {
+        return AnimatedOpacity(
+          opacity: visible ? 1 : 0,
+          duration: const Duration(milliseconds: 150),
+          curve: Curves.easeOut,
+          child: IgnorePointer(
+            ignoring: !visible,
+            child: _CommentBackToTopBody(onPressed: onPressed),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _CommentBackToTopBody extends StatefulWidget {
+  const _CommentBackToTopBody({required this.onPressed});
+
+  final VoidCallback onPressed;
+
+  @override
+  State<_CommentBackToTopBody> createState() => _CommentBackToTopBodyState();
+}
+
+class _CommentBackToTopBodyState extends State<_CommentBackToTopBody> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Semantics(
+      button: true,
+      label: '回到顶部',
+      child: Tooltip(
+        message: '回到顶部',
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) {
+            if (!_hovered) setState(() => _hovered = true);
+          },
+          onExit: (_) {
+            if (_hovered) setState(() => _hovered = false);
+          },
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onPressed,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOut,
+              width: 40,
+              height: 40,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(_hovered ? 14 : 20),
+                border: Border.all(
+                  color: cs.outlineVariant.withValues(
+                    alpha: _hovered ? 0.85 : 0.55,
+                  ),
+                  width: 1,
+                ),
+              ),
+              child: Icon(
+                Icons.vertical_align_top_rounded,
+                size: 20,
+                color: _hovered ? cs.onSurface : cs.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

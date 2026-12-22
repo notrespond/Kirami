@@ -43,12 +43,13 @@
 - 备用通道：**[GitHub Releases](https://github.com/notrespond/Kirami/releases/latest)**（或 [kirami-releases](https://github.com/notrespond/kirami-releases/releases/latest)）。
 - 历史版本与完整变更说明见 **[官网更新日志](https://kirami.otakusdremingworld.xyz/#/changelog)**。
 
-## v0.1.8 更新亮点
+## v0.3.0 更新亮点
 
-- **新功能**：顶部栏新增「上个视频」快捷返回按钮，支持一键回到上一个普通视频并恢复分 P 与播放进度
-- **直播中心重构**：吸顶分区栏 + 无外框「关注在播」紧凑预览卡 + 无框响应式网格，消除重复房间并修复关注主播二级分区错显
-- **内存占用大幅回落**：退出播放空闲后彻底释放 `libmpv` 与纹理（4K+超分退出静置 12s 提交内存 `2,651 MB → 371 MB`），隐藏 WebView2 子进程 `7 → 0`
-- **稳定性修复**：修复连续切换不同分辨率视频（1080P ↔ 4K）时底层 `media_kit_video` 纹理竞态崩溃（`0xc0000409`）；修复直播短号与鉴权心跳导致的无弹幕/弹幕稀少问题
+- **离线实时字幕（可选插件）**：支持轻量 CPU（中英双语）与精准 GPU Vulkan（多语种）双档位按需下载、独立卸载与损坏校验，自适应胶囊黑底、新字尾段渐入与静音自动清屏
+- **实时字幕 API 翻译**：支持 DeepSeek、通义千问、硅基流动、OpenAI 兼容、本地 Ollama 与自定义服务，提供仅译文/双语对照开关、上下文连贯、语种热切与 Windows DPAPI 密钥加密存储
+- **直播时移缓存回看**：有界内存缓存（关闭/64/128/256/512 MB 五档），支持暂停、回看与拖动进度，退出直播间即释放
+- **画中画与内存优化**：重构低占用小窗与音频胶囊，收紧图片解码尺寸与 Flutter 图片缓存上限（300 张 / 64 MB），移除启动时 `libmpv` 预热
+- **防挡弹幕与卸载体验**：智能防挡弹幕新增「边缘羽化」开关与扁平数据解析优化；卸载向导支持可选清理本地用户数据（默认保留）
 
 ## English Summary
 
@@ -78,8 +79,9 @@ flutter pub get
 # 2. 若无管理员符号链接权限，创建插件目录链接
 powershell -ExecutionPolicy Bypass -File scripts\prepare_windows.ps1
 
-# 3. 获取内置下载/混流工具并编译安装向导文件夹选择器（不随源码仓库提交）
+# 3. 获取内置下载/混流工具、完整 libmpv 运行时并编译文件夹选择器（不随源码仓库提交）
 powershell -ExecutionPolicy Bypass -File scripts\fetch_tools.ps1
+powershell -ExecutionPolicy Bypass -File scripts\prepare_libmpv.ps1
 
 # 4. 构建 Release 并打包 Inno Setup 安装程序（输出到 dist\）
 powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
@@ -106,7 +108,9 @@ flutter build windows --release `
 - 本地修改并随仓库分发的依赖包保留其原始许可证：
   - `packages/canvas_danmaku`：MIT License
   - `packages/webview_windows`：BSD 3-Clause License
-  - `media_kit_video`：MIT License（`0.1.8` 发行包已内置修复 Windows 分辨率切换纹理竞态崩溃）
+  - `packages/media_kit_video`：MIT License（本地补丁修复 Windows 分辨率切换纹理竞态崩溃与 `VideoState` 泄漏）
+- 可选离线字幕 Sidecar 源码位于 `tools/`（`kirami-asr` / `kirami-asr-common` / `kirami-asr-sensevoice`），不打包进主安装包，详见 [assets/licenses/ASR_NOTICE.md](assets/licenses/ASR_NOTICE.md)。
+- 打包阶段通过 `scripts/prepare_libmpv.ps1` 拉取的完整 `libmpv-2.dll` 含 GPLv3 组件，来源与哈希见 [assets/licenses/libmpv_NOTICE.md](assets/licenses/libmpv_NOTICE.md)。
 - 着色器资产说明见 [assets/shaders/README.md](assets/shaders/README.md)（包含 MIT 与 LGPL-3.0-or-later 许可的原始 `.glsl` 文件）。
 - 随包分发的 `HarmonyOS Sans SC` 字体文件受华为官方字体授权约束（免费商用、非 GPL 开源许可证），详见 [assets/licenses/HarmonyOS_Sans_NOTICE.md](assets/licenses/HarmonyOS_Sans_NOTICE.md)。
 - 外部运行时工具 `aria2c`（GPL-2.0+）与 `ffmpeg`（GPL/LGPL，取决于构建配置）在打包阶段通过 `scripts/fetch_tools.ps1` 获取，不直接提交至源码仓库。

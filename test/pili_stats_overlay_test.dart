@@ -166,4 +166,105 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('drop-frame telemetry sums VO+decoder, tracks live rate, and falls back fps', (
+    tester,
+  ) async {
+    final samples = <PiliMpvStats>[
+      // Static single startup VO drop at 24fps (estimated=0 falls back to 24).
+      const PiliMpvStats(
+        videoWidth: 1920,
+        videoHeight: 1080,
+        containerFps: 24,
+        estimatedFps: 0,
+        frameDropCount: 1,
+        decoderFrameDropCount: 0,
+        voDelayedFrameCount: 0,
+        positionSeconds: 1.0,
+      ),
+      // Active drop spike: +3 total drops (VO=2, decoder=2) over 0.5s => 6.0/s.
+      const PiliMpvStats(
+        videoWidth: 1920,
+        videoHeight: 1080,
+        containerFps: 24,
+        estimatedFps: 24,
+        frameDropCount: 2,
+        decoderFrameDropCount: 2,
+        voDelayedFrameCount: 3,
+        positionSeconds: 1.5,
+      ),
+      // Stream switch resets counters back to 0.
+      const PiliMpvStats(
+        videoWidth: 1920,
+        videoHeight: 1080,
+        containerFps: 24,
+        estimatedFps: 24,
+        frameDropCount: 0,
+        decoderFrameDropCount: 0,
+        voDelayedFrameCount: 0,
+        positionSeconds: 0.2,
+      ),
+    ];
+    var now = DateTime(2026, 12, 16, 16, 0, 0);
+    final reader = _SequenceStatsReader(samples);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 800,
+            height: 600,
+            child: PiliStatsOverlay(
+              metadata: _metadata,
+              reader: reader,
+              now: () => now,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('24.0 fps'), findsOneWidget);
+    expect(find.text('丢帧 1'), findsOneWidget);
+    expect(find.text('VO 1 · 解码 0 · 延迟 0'), findsOneWidget);
+    final staticColor = tester
+        .widget<Text>(find.byKey(const Key('pili-stats-drops-sub')))
+        .style
+        ?.color;
+    expect(staticColor, const Color(0xFF8E8E96));
+
+    // Poll 2: active drop spike (VO 2 + decoder 2 = 4, rate 6.0/s => danger).
+    now = now.add(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    expect(find.text('丢帧 4'), findsOneWidget);
+    expect(find.text('VO 2 · 解码 2 · 延迟 3 · 实时 6.0/s'), findsOneWidget);
+    final activeColor = tester
+        .widget<Text>(find.byKey(const Key('pili-stats-drops-sub')))
+        .style
+        ?.color;
+    expect(activeColor, const Color(0xFFF0A6A6));
+
+    // Poll 3: stream reset clears rate cleanly.
+    now = now.add(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    expect(find.text('丢帧 0'), findsOneWidget);
+    expect(find.text('VO 0 · 解码 0 · 延迟 0'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _SequenceStatsReader implements PiliMpvStatsReader {
+  _SequenceStatsReader(this.samples);
+
+  final List<PiliMpvStats> samples;
+  int _index = 0;
+
+  @override
+  Future<PiliMpvStats> read() async {
+    final i = _index < samples.length ? _index++ : samples.length - 1;
+    return samples[i];
+  }
 }

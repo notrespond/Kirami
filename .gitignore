@@ -59,3 +59,8 @@ app.*.map.json
 *.signed
 __pycache__/
 *.pyc
+
+# Optional pinned libmpv override fetched by scripts/prepare_libmpv.ps1
+/windows/third_party/libmpv/*.dll
+/build/kirami-asr*
+/build/sensevoice-poc/

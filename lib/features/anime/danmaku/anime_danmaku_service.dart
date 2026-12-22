@@ -20,6 +20,8 @@ class AnimeDanmakuQuery {
     required this.routeEpisodeCount,
     this.seasonId = 0,
     this.officialCid = 0,
+    this.officialAid = 0,
+    this.officialBvid = '',
     this.duration = Duration.zero,
   });
 
@@ -34,6 +36,11 @@ class AnimeDanmakuQuery {
   /// third-party M3U8.
   final int officialCid;
 
+  /// PGC episode AID and BVID, forwarded to Bilibili's WBI segment endpoint
+  /// and Referer header so official episodes behave like normal video requests.
+  final int officialAid;
+  final String officialBvid;
+
   /// Used to fetch all Bilibili danmaku segments; a known duration avoids
   /// requesting segments past the end of the episode.
   final Duration duration;
@@ -43,17 +50,22 @@ class AnimeDanmakuResult {
   const AnimeDanmakuResult({
     required this.comments,
     required this.providerLabel,
+    this.fetchedSegments = 0,
   });
 
   final List<DanmakuComment> comments;
   final String providerLabel;
+
+  /// Number of 6-minute Bilibili segments requested for this cached result.
+  /// `0` means segment count is unknown / not applicable (e.g. DanDanPlay).
+  final int fetchedSegments;
 }
 
 /// Resolves third-party anime episodes to public danmaku.
 ///
 /// Bilibili is tried first because it needs no credentials and reuses the
 /// existing player parser. DanDanPlay is an optional fallback served by the
-/// Kirami proxy; if the proxy is absent or disabled it is skipped silently.
+/// PiliPala proxy; if the proxy is absent or disabled it is skipped silently.
 class AnimeDanmakuService {
   AnimeDanmakuService({
     required this.catalog,
@@ -77,31 +89,57 @@ class AnimeDanmakuService {
   int get cachedEpisodeCount => _cache.length;
   int get cachedCommentCount => _cachedCommentCount;
 
+  static int _segmentCountFor(Duration duration) {
+    if (duration <= Duration.zero) return 1;
+    return (duration.inMilliseconds / Duration.millisecondsPerMinute / 6)
+        .ceil()
+        .clamp(1, 100);
+  }
+
   Future<AnimeDanmakuResult?> load(
     AnimeDanmakuQuery query, {
     CancelToken? cancelToken,
   }) async {
-    final cacheKey = [
-      query.title,
-      query.episodeTitle,
-      query.episodeIndex,
-      query.routeEpisodeCount,
-      query.seasonId,
-      query.officialCid,
-      query.duration.inSeconds,
-    ].join('|');
+    final cacheKey = query.officialCid > 0
+        ? 'official|${query.officialCid}'
+        : [
+            query.title,
+            query.episodeTitle,
+            query.episodeIndex,
+            query.routeEpisodeCount,
+            query.seasonId,
+          ].join('|');
+    final requestedSegments = _segmentCountFor(query.duration);
     final cached = _cache.remove(cacheKey);
     if (cached != null) {
-      _cache[cacheKey] = cached;
-      return cached;
+      final hasEnoughSegments =
+          query.duration <= Duration.zero ||
+          cached.fetchedSegments == 0 ||
+          cached.fetchedSegments >= requestedSegments;
+      if (hasEnoughSegments) {
+        _cache[cacheKey] = cached;
+        return cached;
+      }
+      _cachedCommentCount -= cached.comments.length;
     }
 
-    final bili = await _loadBili(query, cancelToken);
-    if (cancelToken?.isCancelled ?? false) return null;
-    if (bili != null && bili.isNotEmpty) {
-      final result = AnimeDanmakuResult(comments: bili, providerLabel: 'B站');
-      _remember(cacheKey, result);
-      return result;
+    Object? biliError;
+    try {
+      final bili = await _loadBiliOrThrow(query, cancelToken);
+      if (cancelToken?.isCancelled ?? false) return null;
+      if (bili != null && bili.isNotEmpty) {
+        final result = AnimeDanmakuResult(
+          comments: bili,
+          providerLabel: 'B站',
+          fetchedSegments: requestedSegments,
+        );
+        _remember(cacheKey, result);
+        return result;
+      }
+    } catch (error) {
+      if (cancelToken?.isCancelled ?? false) return null;
+      biliError = error;
+      debugPrint('[anime-danmaku] bili failed: $error');
     }
 
     final fallback = dandanplay;
@@ -115,6 +153,9 @@ class AnimeDanmakuService {
         _remember(cacheKey, result);
         return result;
       }
+    }
+    if (biliError != null) {
+      throw biliError;
     }
     return null;
   }
@@ -143,55 +184,52 @@ class AnimeDanmakuService {
     _cachedCommentCount = 0;
   }
 
-  Future<List<DanmakuComment>?> _loadBili(
+  Future<List<DanmakuComment>?> _loadBiliOrThrow(
     AnimeDanmakuQuery query,
     CancelToken? cancelToken,
   ) async {
-    try {
-      if (query.officialCid > 0) {
-        final official = await playback.fetchDanmaku(
-          query.officialCid,
-          duration: query.duration,
-          cancelToken: cancelToken,
-        );
-        if (official.isEmpty) return null;
-        return official;
-      }
-
-      var seasonId = query.seasonId;
-      if (seasonId <= 0) {
-        final items = await catalog.searchCatalog(query.title);
-        if (cancelToken != null && cancelToken.isCancelled) return null;
-        final match = bestTitleMatch(items, query.title);
-        seasonId = match?.seasonId ?? 0;
-      }
-      if (seasonId <= 0) return null;
-
-      final episodes = await seasons.fetchEpisodes(
-        seasonId,
-        cancelToken: cancelToken,
-      );
-      if (episodes.isEmpty) return null;
-      final index = matchBiliEpisodeIndex(
-        episodes: episodes,
-        episodeTitle: query.episodeTitle,
-        externalIndex: query.episodeIndex,
-        externalCount: query.routeEpisodeCount,
-      );
-      if (index == null) return null;
-
-      final comments = await playback.fetchDanmaku(
-        episodes[index].cid,
+    if (query.officialCid > 0) {
+      final official = await playback.fetchDanmaku(
+        query.officialCid,
+        aid: query.officialAid,
+        bvid: query.officialBvid,
         duration: query.duration,
         cancelToken: cancelToken,
       );
-      if (comments.isEmpty) return null;
-      return [...comments]..sort((a, b) => a.time.compareTo(b.time));
-    } catch (error) {
-      if (cancelToken?.isCancelled ?? false) return null;
-      debugPrint('[anime-danmaku] bili failed: $error');
-      return null;
+      if (official.isEmpty) return null;
+      return official;
     }
+
+    var seasonId = query.seasonId;
+    if (seasonId <= 0) {
+      final items = await catalog.searchCatalog(query.title);
+      if (cancelToken != null && cancelToken.isCancelled) return null;
+      final match = bestTitleMatch(items, query.title);
+      seasonId = match?.seasonId ?? 0;
+    }
+    if (seasonId <= 0) return null;
+
+    final episodes = await seasons.fetchEpisodes(
+      seasonId,
+      cancelToken: cancelToken,
+    );
+    if (episodes.isEmpty) return null;
+    final index = matchBiliEpisodeIndex(
+      episodes: episodes,
+      episodeTitle: query.episodeTitle,
+      externalIndex: query.episodeIndex,
+      externalCount: query.routeEpisodeCount,
+    );
+    if (index == null) return null;
+
+    final episode = episodes[index];
+    final comments = await playback.fetchDanmaku(
+      episode.cid,
+      duration: query.duration,
+      cancelToken: cancelToken,
+    );
+    if (comments.isEmpty) return null;
+    return [...comments]..sort((a, b) => a.time.compareTo(b.time));
   }
 }
 

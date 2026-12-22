@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'matte_popover.dart';
 import 'pili_popover_menu.dart';
 
 /// Shows the shared matte context menu at [globalPosition].
@@ -82,11 +83,18 @@ class _PiliContextMenuLayerState<T> extends State<_PiliContextMenuLayer<T>> {
   @override
   Widget build(BuildContext context) {
     final screen = MediaQuery.sizeOf(context);
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     final estimatedHeight = _estimatedHeight(widget.items);
     final maxLeft = math.max(8.0, screen.width - widget.width - 8);
-    final left = widget.position.dx.clamp(8.0, maxLeft).toDouble();
+    final left = snapPopoverCoordinate(
+      widget.position.dx.clamp(8.0, maxLeft).toDouble(),
+      dpr,
+    );
     final maxTop = math.max(8.0, screen.height - estimatedHeight - 8);
-    final top = widget.position.dy.clamp(8.0, maxTop).toDouble();
+    final top = snapPopoverCoordinate(
+      widget.position.dy.clamp(8.0, maxTop).toDouble(),
+      dpr,
+    );
     return Focus(
       focusNode: _focusNode,
       onKeyEvent: (node, event) {
@@ -239,6 +247,9 @@ class _PiliContextMenuCard<T> extends StatelessWidget {
                                     style: TextStyle(
                                       fontSize: 12.5,
                                       fontWeight: FontWeight.w500,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
                                       color: item.selected
                                           ? cs.primary
                                           : item.enabled

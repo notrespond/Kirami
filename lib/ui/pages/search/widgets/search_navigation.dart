@@ -1,70 +1,19 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../../core/widgets/pili_toast.dart';
 import '../../../../features/anime/models/anime_item.dart';
 import '../../../../features/anime/models/anime_stream_models.dart';
 import '../../../../features/anime/models/anime_subject_detail.dart';
-import '../../../../features/anime/models/anime_watch_progress.dart';
+import '../../../../features/anime/models/anime_watch_progress.dart'
+    show animeProgressKey;
 import '../../../../features/anime/pgc_navigation.dart';
-import '../../../../features/anime/state/anime_providers.dart';
 import '../../../../models/live_room.dart';
 import '../../../../models/player_route_preview.dart';
 import '../../../../models/search_items.dart';
 import '../../../../models/video_summary.dart';
 
-String followKeyForAnimeItem(AnimeItem item) => 'catalog:${item.key}';
-
-bool isAnimeFollowed(List<AnimeWatchProgress> records, AnimeItem item) =>
-    records.any(
-      (record) => record.key == followKeyForAnimeItem(item) && record.followed,
-    );
-
-void toggleAnimeFollow(BuildContext context, WidgetRef ref, AnimeItem item) {
-  final controller = ref.read(animeProgressProvider.notifier);
-  final records = ref.read(animeProgressProvider).asData?.value ?? const [];
-  final key = followKeyForAnimeItem(item);
-  final existing = records
-      .where((record) => record.key == key && record.followed)
-      .firstOrNull;
-  if (existing != null) {
-    controller.remove(key);
-    PiliToast.show(
-      context,
-      '已取消追番',
-      kind: PiliToastKind.success,
-      action: PiliToastAction(
-        label: '撤销',
-        onPressed: () => controller.recordProgress(existing),
-      ),
-    );
-    return;
-  }
-  controller.recordProgress(
-    AnimeWatchProgress(
-      key: key,
-      kind: 'catalog',
-      title: item.title,
-      coverUrl: item.coverUrl,
-      seasonId: item.seasonId,
-      ruleId: item.ruleId ?? '',
-      ruleName: item.ruleName ?? '',
-      detailUrl: item.detailUrl ?? '',
-      followed: true,
-      updatedAt: DateTime.now(),
-    ),
-  );
-  PiliToast.show(
-    context,
-    '已追番「${item.title}」',
-    kind: PiliToastKind.success,
-    action: PiliToastAction(
-      label: '撤销',
-      onPressed: () => controller.remove(key),
-    ),
-  );
-}
+export '../../../../features/anime/state/anime_follow_actions.dart'
+    show followKeyForAnimeItem, isAnimeFollowed, toggleAnimeFollow;
 
 AnimeItem animeItemFromPgc(BangumiSearchItem item) {
   final target = parsePgcTarget(item.url);

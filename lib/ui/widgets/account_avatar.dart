@@ -29,7 +29,7 @@ class AccountAvatar extends StatelessWidget {
       url: account?.avatarUrl ?? '',
       width: size,
       height: size,
-      memCacheWidth: 160,
+      memCacheWidth: size.ceil().clamp(32, 160),
       preset: BiliImagePreset.avatar,
       fallback: _fallback(context, radius),
     );

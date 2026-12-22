@@ -12,6 +12,7 @@ import 'package:bilipure/ui/widgets/comment_panel.dart';
 import 'package:bilipure/ui/widgets/comment_tile.dart';
 import 'package:bilipure/ui/widgets/skeleton/bili_matte_skeleton.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -235,6 +236,8 @@ void main() {
       );
       expect(rootText.style?.fontSize, 14);
       expect(subText.style?.fontSize, 13);
+      expect(subText.message, '长进度 1:05:12');
+      expect(find.textContaining('回复 @'), findsNothing);
 
       // Collapse via bottom 收起回复 button.
       await tester.tap(find.byKey(const Key('comment-collapse-thread-10')));
@@ -256,12 +259,20 @@ void main() {
   testWidgets('long comment over 4 lines folds with 展开更多 and 收起', (
     tester,
   ) async {
-    final longText = List.generate(8, (i) => '这是第${i + 1}行较长的测试评论内容用来验证折叠功能').join('\n');
+    const longText = '这是第1行 A4 测试短句\n'
+        '这是第2行 A4 测试短句\n'
+        '这是第3行 A4 测试短句\n'
+        '这是第4行 A4 用来触发省略号裁剪的长行文本测试内容验证\n'
+        '这是第5行 A4 测试短句\n'
+        '这是第6行 A4 测试短句\n'
+        '这是第7行 A4 测试短句\n'
+        '这是第8行 A4 测试短句';
     await tester.pumpWidget(
       MaterialApp(
+        theme: AppTheme.build(Brightness.dark),
         home: Scaffold(
           body: SizedBox(
-            width: 320,
+            width: 360,
             child: CommentMessage(
               message: longText,
               emotes: const [],
@@ -273,13 +284,57 @@ void main() {
     );
     await tester.pump();
     expect(find.text('展开更多'), findsOneWidget);
+    expect(find.byType(SelectionArea), findsOneWidget);
+
+    final selectionElement = tester.element(find.byType(SelectionArea));
+    final richTextFinder = find.descendant(
+      of: find.byType(SelectionArea),
+      matching: find.byType(RichText),
+    );
+    final lineOffsets = [
+      for (var i = 1; i <= 4; i++) longText.indexOf('这是第$i行'),
+    ];
+    List<({double top, double bottom})> measureFirstFourLines() {
+      final paragraph = tester.renderObject<RenderParagraph>(richTextFinder);
+      final originY = paragraph.localToGlobal(Offset.zero).dy;
+      return [
+        for (final offset in lineOffsets)
+          () {
+            final box = paragraph
+                .getBoxesForSelection(
+                  TextSelection(baseOffset: offset, extentOffset: offset + 1),
+                )
+                .first;
+            return (top: originY + box.top, bottom: originY + box.bottom);
+          }(),
+      ];
+    }
+
+    final foldedLines = measureFirstFourLines();
+
     await tester.tap(find.text('展开更多'));
     await tester.pump();
     expect(find.text('收起'), findsOneWidget);
     expect(find.byType(SelectionArea), findsOneWidget);
+    expect(identical(tester.element(find.byType(SelectionArea)), selectionElement), isTrue);
+
+    final expandedLines = measureFirstFourLines();
+    for (var i = 0; i < 4; i++) {
+      expect(expandedLines[i].top, closeTo(foldedLines[i].top, 0.01));
+      expect(expandedLines[i].bottom, closeTo(foldedLines[i].bottom, 0.01));
+    }
+
     await tester.tap(find.text('收起'));
     await tester.pump();
     expect(find.text('展开更多'), findsOneWidget);
+    expect(find.byType(SelectionArea), findsOneWidget);
+    expect(identical(tester.element(find.byType(SelectionArea)), selectionElement), isTrue);
+
+    final refoldedLines = measureFirstFourLines();
+    for (var i = 0; i < 4; i++) {
+      expect(refoldedLines[i].top, closeTo(foldedLines[i].top, 0.01));
+      expect(refoldedLines[i].bottom, closeTo(foldedLines[i].bottom, 0.01));
+    }
   });
 
   testWidgets('comment message only creates time chips when seek is wired', (
@@ -992,4 +1047,174 @@ void main() {
     expect(controller.text, '\uFFFC\uFFFC');
     expect(controller.rawCommentText, '[doge_金箍][tv_doge]');
   });
+
+  testWidgets('comment overflow menu uses matte PiliContextMenu with icons', (
+    tester,
+  ) async {
+    var allowed = false;
+    final comment = _comment(
+      rpid: 902,
+      mid: 42,
+      uname: '路人乙',
+      message: '测试更多菜单样式',
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        child: MaterialApp(
+          theme: AppTheme.build(Brightness.dark),
+          home: Scaffold(
+            body: SizedBox(
+              width: 420,
+              child: CommentTile(
+                comment: comment,
+                aid: 1,
+                onAllowMid: () => allowed = true,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.byKey(const Key('comment-more-902')));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const Key('pili-context-menu')), findsOneWidget);
+    expect(find.text('复制评论'), findsOneWidget);
+    expect(find.text('误判放行此用户'), findsOneWidget);
+    expect(find.text('举报评论'), findsOneWidget);
+    expect(find.byIcon(Icons.content_copy_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.verified_user_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.flag_outlined), findsOneWidget);
+
+    await tester.tap(find.text('误判放行此用户'));
+    await tester.pumpAndSettle();
+
+    expect(allowed, isTrue);
+    expect(find.byKey(const Key('pili-context-menu')), findsNothing);
+  });
+
+  test(
+    'BiliEmoteParser.stripLeadingReplyPrefix strips only leading reply prefix',
+    () {
+      expect(
+        BiliEmoteParser.stripLeadingReplyPrefix('回复 @小羊快来我岛 :确实如此'),
+        '确实如此',
+      );
+      expect(
+        BiliEmoteParser.stripLeadingReplyPrefix('回复 @张三：收到 @李四 来看看'),
+        '收到 @李四 来看看',
+      );
+      expect(
+        BiliEmoteParser.stripLeadingReplyPrefix('直接评论 @某人 本身不是前缀'),
+        '直接评论 @某人 本身不是前缀',
+      );
+      expect(
+        BiliEmoteParser.stripLeadingReplyPrefix('回复 @路人 :'),
+        '回复 @路人 :',
+      );
+    },
+  );
+
+  testWidgets(
+    'sub-reply tree hides leading @ prefix while reply submission still attaches target',
+    (tester) async {
+      CommentItem? submittedTarget;
+      String? submittedMessage;
+      final level1 = CommentItem(
+        rpid: 301,
+        root: 300,
+        parent: 300,
+        mid: 11,
+        uname: '一级甲',
+        avatarUrl: '',
+        message: '一级回复内容',
+        emotes: const [],
+        pictures: const [],
+        likeCount: 1,
+        replyCount: 0,
+        createdAt: DateTime(2026, 12, 9, 10),
+        previewReplies: const [],
+      );
+      final root = _comment(
+        rpid: 300,
+        mid: 7,
+        uname: '作者',
+        message: '主评论',
+        replyCount: 1,
+        previewReplies: [level1],
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            contentServiceProvider.overrideWith(
+              (ref) async => FakeContentService(
+                commentItems: [root],
+                replyItems: [level1],
+              ),
+            ),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.build(Brightness.dark),
+            home: Scaffold(
+              body: SizedBox(
+                width: 440,
+                child: SingleChildScrollView(
+                  child: CommentTile(
+                    comment: root,
+                    aid: 1,
+                    ownerMid: 7,
+                    onSubmitReply: (target, text, emotes) async {
+                      submittedTarget = target;
+                      submittedMessage = text;
+                      return CommentItem(
+                        rpid: 302,
+                        root: 300,
+                        parent: target.rpid,
+                        mid: 99,
+                        uname: '我',
+                        avatarUrl: '',
+                        message: text,
+                        emotes: const [],
+                        pictures: const [],
+                        likeCount: 0,
+                        replyCount: 0,
+                        createdAt: DateTime(2026, 12, 9, 10, 1),
+                        previewReplies: const [],
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.text('1 条回复'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('comment-quick-reply')).last);
+      await tester.pumpAndSettle();
+
+      final composer = find.byKey(const Key('inline-reply-301'));
+      expect(composer, findsOneWidget);
+      await tester.enterText(
+        find.descendant(of: composer, matching: find.byType(TextField)),
+        '赞同这个观点',
+      );
+      await tester.pump();
+      await tester.tap(find.descendant(of: composer, matching: find.text('回复')));
+      await tester.pumpAndSettle();
+
+      expect(submittedTarget?.rpid, 301);
+      expect(submittedMessage, '回复 @一级甲 : 赞同这个观点');
+      expect(find.text('赞同这个观点'), findsOneWidget);
+      expect(find.textContaining('回复 @'), findsNothing);
+    },
+  );
 }
