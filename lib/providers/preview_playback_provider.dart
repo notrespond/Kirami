@@ -183,6 +183,9 @@ class PreviewPlaybackController extends ChangeNotifier {
       notifyListeners();
     } catch (reason) {
       if (stale()) return;
+      // Release any libmpv player created before the failure so failed hover
+      // previews never keep decoders or GPU textures alive until pointer exit.
+      unawaited(_detachAndEnqueueDispose());
       loading = false;
       ready = false;
       error = reason is BiliApiException ? reason.message : '静音预览加载失败';
@@ -190,7 +193,31 @@ class PreviewPlaybackController extends ChangeNotifier {
     }
   }
 
+  /// Stops whichever hover preview is currently active or pending.
+  ///
+  /// Called when leaving the home route so an `Offstage` card never keeps a
+  /// live libmpv preview player or `VideoState` observer resident.
+  void stopAll({bool force = true}) {
+    if (_disposed) return;
+    final current = bvid;
+    if (current != null) {
+      stop(current, force: force);
+      return;
+    }
+    if (_player == null && _cancel == null && !loading && !ready) return;
+    _generation++;
+    _cancel?.cancel();
+    _cancel = null;
+    unawaited(_detachAndEnqueueDispose());
+    loading = false;
+    ready = false;
+    pinned = false;
+    error = null;
+    notifyListeners();
+  }
+
   void stop(String value, {bool force = false}) {
+    if (_disposed) return;
     if (bvid != value) return;
     if (pinned && !force) return;
     final hadPlayer = _player != null;

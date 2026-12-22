@@ -21,6 +21,7 @@ import '../../providers/global_search_provider.dart';
 import '../../providers/history_provider.dart';
 import '../../providers/mini_pip_provider.dart';
 import '../../providers/player_providers.dart';
+import '../../providers/preview_playback_provider.dart';
 import '../../providers/update_provider.dart';
 import '../pages/dynamic/dynamic_page.dart';
 import '../pages/history/history_page.dart';
@@ -153,8 +154,16 @@ class _AppShellState extends ConsumerState<AppShell> {
   void didUpdateWidget(covariant AppShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.location == widget.location) return;
+    final leavingHome = oldWidget.location == '/' && widget.location != '/';
+    final enteringPlayer =
+        widget.location == '/player' ||
+        widget.location.startsWith('/live/') ||
+        widget.location == '/anime/player';
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      if (leavingHome || enteringPlayer) {
+        ref.read(previewPlaybackProvider).stopAll(force: true);
+      }
       ref.read(globalSearchProvider.notifier).syncContext(widget.location);
       if (!isAccountLocation(widget.location)) {
         ref.read(accountAnchorProvider.notifier).clear();

@@ -113,6 +113,7 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
   bool _pressed = false;
   bool _watchLaterBusy = false;
   Timer? _previewTimer;
+  PreviewPlaybackController? _previewController;
   late final AnimationController _hoverController;
   late final Animation<double> _hoverOpacity;
   late final Animation<double> _hoverScale;
@@ -152,6 +153,15 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
   @override
   void dispose() {
     _previewTimer?.cancel();
+    final preview = _previewController;
+    final bvid = widget.video.bvid;
+    if (widget.enablePreview && preview != null && bvid.isNotEmpty) {
+      // Defer stop past dispose so Riverpod listeners never rebuild mid-unmount;
+      // PreviewPlaybackController.stop() ignores non-matching bvids safely.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        preview.stop(bvid);
+      });
+    }
     _hoverController.dispose();
     super.dispose();
   }
@@ -198,7 +208,9 @@ class _BiliVideoCardState extends ConsumerState<BiliVideoCard>
     try {
       final service = await ref.read(playbackServiceProvider.future);
       if (!mounted || !_isHovered) return;
-      await ref.read(previewPlaybackProvider).open(service, widget.video.bvid);
+      final preview = ref.read(previewPlaybackProvider);
+      _previewController = preview;
+      await preview.open(service, widget.video.bvid);
     } catch (_) {
       // The card keeps its cover; errors are surfaced by the preview state.
     }

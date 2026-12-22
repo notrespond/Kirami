@@ -38,11 +38,17 @@ class _FakeNativePlayer implements NativePlayer {
 }
 
 class _FakePlayer implements Player {
-  _FakePlayer(this.id, {this.disposeGate, this.fakePlatform});
+  _FakePlayer(
+    this.id, {
+    this.disposeGate,
+    this.fakePlatform,
+    this.throwOnOpen = false,
+  });
 
   final int id;
   final Completer<void>? disposeGate;
   final PlatformPlayer? fakePlatform;
+  final bool throwOnOpen;
   final _FakePlayerStream _stream = _FakePlayerStream();
   bool disposed = false;
   bool played = false;
@@ -63,6 +69,9 @@ class _FakePlayer implements Player {
   @override
   Future<void> open(Playable playable, {bool play = true}) async {
     await Future<void>.delayed(Duration.zero);
+    if (throwOnOpen) {
+      throw StateError('open failed');
+    }
   }
 
   @override
@@ -298,5 +307,43 @@ void main() {
     controller.stop('BV1BUF', force: true);
     await controller.waitForPendingDisposals();
     expect(PreviewPlaybackController.activePlayerCount, 0);
+  });
+
+  test('open failure after player creation disposes player and stopAll clears active preview', () async {
+    final created = <_FakePlayer>[];
+    final service = _FakePlaybackService();
+    final controller = PreviewPlaybackController(
+      ensureMediaKitReady: () async {},
+      createPlayer: () {
+        final p = _FakePlayer(created.length + 1, throwOnOpen: created.isEmpty);
+        created.add(p);
+        return p;
+      },
+      createVideoController: _FakeVideoController.new,
+    );
+
+    // Failed open must immediately dispose the created Player (no orphan).
+    await controller.open(service, 'BV1FAIL');
+    await controller.waitForPendingDisposals();
+    expect(created.length, 1);
+    expect(created.single.disposed, isTrue);
+    expect(controller.videoController, isNull);
+    expect(PreviewPlaybackController.activePlayerCount, 0);
+
+    // Active preview is torn down by stopAll() when leaving home route.
+    await controller.open(service, 'BV1OK');
+    expect(controller.ready, isTrue);
+    expect(PreviewPlaybackController.activePlayerCount, 1);
+    controller.stopAll();
+    await controller.waitForPendingDisposals();
+    expect(created.last.disposed, isTrue);
+    expect(controller.bvid, isNull);
+    expect(controller.videoController, isNull);
+    expect(PreviewPlaybackController.activePlayerCount, 0);
+
+    // Calling stop/stopAll after dispose must be a safe no-op.
+    controller.dispose();
+    expect(() => controller.stop('BV1OK'), returnsNormally);
+    expect(() => controller.stopAll(), returnsNormally);
   });
 }

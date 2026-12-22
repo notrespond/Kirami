@@ -40,9 +40,9 @@ abstract final class AsrDistribution {
   static const String sensevoiceModelId = 'sensevoice-small-q8-2026-12-21';
   static const String sensevoiceModelVersion = '2026-12-21';
   // Matches packaged zips produced by scripts/package_kirami_asr_sensevoice.ps1:
-  // runtime (16,852,089 B) + model/VAD (244,891,671 B).
-  static const int sensevoiceEstimatedDownloadBytes = 261743760;
-  static const int sensevoiceEstimatedInstalledBytes = 309899562;
+  // runtime (16,856,739 B) + model/VAD (244,891,671 B).
+  static const int sensevoiceEstimatedDownloadBytes = 261748410;
+  static const int sensevoiceEstimatedInstalledBytes = 309906218;
 
   static List<String> get manifestUrls => manifestOverride.trim().isNotEmpty
       ? [manifestOverride.trim()]

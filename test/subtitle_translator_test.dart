@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:bilipure/core/asr/builtin_subtitle_glossary.dart';
 import 'package:bilipure/core/asr/subtitle_translator.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -434,5 +435,102 @@ void main() {
     );
     expect(cached, '我们上吧');
     expect(adapter.requests.length, 1);
+  });
+
+  test('built-in glossary injects only matched terms and fixes unambiguous homophones', () async {
+    expect(
+      normalizeBuiltinAsrHomophones('昨天打一Q局，我们C T检查点位'),
+      '昨天打一局，我们CT检查点位',
+    );
+    // Unrelated ordinary sentence incurs zero extra glossary prompt tokens.
+    expect(
+      formatBuiltinGlossaryHint(
+        text: 'Please open the door for a second.',
+        context: const SubtitleTranslationContext(mediaTitle: '日常记录'),
+      ),
+      isEmpty,
+    );
+    // Gaming / CS2 / Japanese terms match accurately and cap prompt size.
+    final hint = formatBuiltinGlossaryHint(
+      text: 'We should call an eco round on Mirage with one AWP',
+      context: const SubtitleTranslationContext(mediaTitle: 'スパチャ配信'),
+    );
+    expect(hint, contains('Mirage=荒漠迷城'));
+    expect(hint, contains('eco round=经济局'));
+    expect(hint, contains('AWP=AWP'));
+    expect(hint, contains('スパチャ=SC'));
+    expect(hint, contains('配信=直播'));
+
+    // Expanded tech/hardware/AI and ACG terms match with word-boundary safety.
+    final techHint = formatBuiltinGlossaryHint(
+      text: 'This ray tracing benchmark uses DLSS and VRAM quantization on Vulkan',
+      context: const SubtitleTranslationContext(mediaTitle: 'FFmpeg GPU 测试'),
+    );
+    expect(techHint, contains('ray tracing=光线追踪'));
+    expect(techHint, contains('benchmark=跑分测试'));
+    expect(techHint, contains('DLSS=DLSS'));
+    expect(techHint, contains('VRAM=显存'));
+    expect(techHint, contains('quantization=量化'));
+    expect(techHint, contains('Vulkan=Vulkan'));
+    expect(techHint, contains('FFmpeg=FFmpeg'));
+    expect(techHint, contains('GPU=显卡'));
+
+    final acgHint = formatBuiltinGlossaryHint(
+      text: '神作画の切り抜きと声優の雑談アーカイブ，tsundere isekai',
+      context: const SubtitleTranslationContext(mediaTitle: 'light novel'),
+    );
+    expect(acgHint, contains('切り抜き=切片'));
+    expect(acgHint, contains('アーカイブ=回放'));
+    expect(acgHint, contains('雑談=杂谈'));
+    expect(acgHint, contains('神作画=神作画'));
+    expect(acgHint, contains('声優=声优'));
+    expect(acgHint, contains('tsundere=傲娇'));
+    expect(acgHint, contains('isekai=异世界'));
+    expect(acgHint, contains('light novel=轻小说'));
+
+    final gachaHint = formatBuiltinGlossaryHint(
+      text: 'ガチャ天井リセマラと完凸すり抜け',
+    );
+    expect(gachaHint, contains('ガチャ=抽卡'));
+    expect(gachaHint, contains('天井=保底'));
+    expect(gachaHint, contains('リセマラ=刷初始'));
+    expect(gachaHint, contains('完凸=满破'));
+    expect(gachaHint, contains('すり抜け=歪了'));
+
+    // Souls / action / indie terms match cleanly without polluting unrelated text.
+    final gameHint = formatBuiltinGlossaryHint(
+      text: 'Nice parry and stagger into riposte during this soulslike speedrun',
+    );
+    expect(gameHint, contains('parry=弹反'));
+    expect(gameHint, contains('stagger=失衡硬直'));
+    expect(gameHint, contains('riposte=处决反击'));
+    expect(gameHint, contains('soulslike=类魂'));
+    expect(gameHint, contains('speedrun=速通'));
+    expect(
+      formatBuiltinGlossaryHint(
+        text: 'We grabbed coffee and walked past the library yesterday.',
+      ),
+      isEmpty,
+    );
+
+    final adapter = _ScriptedAdapter((options, idx) async {
+      return _jsonReply('我们打荒漠迷城经济局');
+    });
+    final dio = Dio()..httpClientAdapter = adapter;
+    final translator = OpenAiSubtitleTranslator(
+      dio: dio,
+      apiKey: 'sk-test-key',
+    );
+    await translator.translateFinal(
+      text: '昨天打一Q局 on Mirage eco round',
+      sourceLang: 'en',
+      epoch: 1,
+      seq: 1,
+    );
+    final payload = adapter.requests.single.data as Map;
+    final messages = (payload['messages'] as List).cast<Map>();
+    expect(messages[0]['content'], contains('Mirage=荒漠迷城'));
+    expect(messages[0]['content'], contains('eco round=经济局'));
+    expect(messages[1]['content'], '昨天打一局 on Mirage eco round');
   });
 }

@@ -4,6 +4,8 @@ import 'dart:collection';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
+import 'builtin_subtitle_glossary.dart';
+
 /// Selectable model preset metadata for providers with fixed official lineups.
 class TranslatorModelOption {
   const TranslatorModelOption({required this.id, required this.label});
@@ -588,19 +590,30 @@ class OpenAiSubtitleTranslator extends SubtitleTranslator {
     return cleaned.substring(0, maxChars).trim();
   }
 
-  String _buildSystemPrompt(SubtitleTranslationContext? context) {
-    if (context == null) return _systemPrompt;
+  String _buildSystemPrompt({
+    required String text,
+    SubtitleTranslationContext? context,
+  }) {
     final buffer = StringBuffer(_systemPrompt);
-    final title = _sanitizePromptSnippet(context.mediaTitle, maxChars: 80);
-    if (title.isNotEmpty) {
-      buffer.write(' 视频背景：「$title」。');
+    if (context != null) {
+      final title = _sanitizePromptSnippet(context.mediaTitle, maxChars: 80);
+      if (title.isNotEmpty) {
+        buffer.write(' 视频背景：「$title」。');
+      }
+      final prevTarget = _sanitizePromptSnippet(
+        context.previousPartialTarget,
+        maxChars: 120,
+      );
+      if (prevTarget.isNotEmpty) {
+        buffer.write(' 当前句上一版草译：「$prevTarget」。续译时尽量沿用其前半句用词，仅向后补全或修正明显误译。');
+      }
     }
-    final prevTarget = _sanitizePromptSnippet(
-      context.previousPartialTarget,
-      maxChars: 120,
+    final glossaryHint = formatBuiltinGlossaryHint(
+      text: text,
+      context: context,
     );
-    if (prevTarget.isNotEmpty) {
-      buffer.write(' 当前句上一版草译：「$prevTarget」。续译时尽量沿用其前半句用词，仅向后补全或修正明显误译。');
+    if (glossaryHint.isNotEmpty) {
+      buffer.write(glossaryHint);
     }
     return buffer.toString();
   }
@@ -615,8 +628,12 @@ class OpenAiSubtitleTranslator extends SubtitleTranslator {
     final isDeepSeek =
         _preset == TranslatorProviderPreset.deepseek ||
         uri.host.toLowerCase().endsWith('deepseek.com');
+    final promptText = normalizeBuiltinAsrHomophones(text);
     final messages = <Map<String, String>>[
-      {'role': 'system', 'content': _buildSystemPrompt(context)},
+      {
+        'role': 'system',
+        'content': _buildSystemPrompt(text: promptText, context: context),
+      },
     ];
     final pairs = context?.recentPairs;
     if (pairs != null && pairs.isNotEmpty) {
@@ -630,7 +647,7 @@ class OpenAiSubtitleTranslator extends SubtitleTranslator {
         messages.add({'role': 'assistant', 'content': dst});
       }
     }
-    messages.add({'role': 'user', 'content': text});
+    messages.add({'role': 'user', 'content': promptText});
     return {
       'model': _model,
       'temperature': temperature,
