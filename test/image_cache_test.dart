@@ -16,6 +16,7 @@ void main() {
   late int requests;
 
   setUp(() async {
+    await disposeBiliImageCachesForTesting();
     root = await Directory.systemTemp.createTemp('bilipure-image-cache-');
     requests = 0;
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

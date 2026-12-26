@@ -113,14 +113,17 @@ void main() {
     await tester.pump();
 
     expect(find.byType(BangumiFollowSkeletonGrid), findsOneWidget);
+    final followRail = find.descendant(
+      of: find.byType(BangumiFollowSkeletonGrid),
+      matching: find.byType(ListView),
+    );
+    expect(followRail, findsOneWidget);
+    final rail = tester.widget<ListView>(followRail);
+    expect(rail.scrollDirection, Axis.horizontal);
     final grids = tester.widgetList<GridView>(find.byType(GridView)).toList();
-    expect(grids, hasLength(2));
-    final follow =
-        grids[0].gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
+    expect(grids, hasLength(1));
     final posters =
-        grids[1].gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
-    expect(follow.crossAxisCount, 3);
-    expect(follow.mainAxisExtent, 104);
+        grids[0].gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
     expect(posters.crossAxisCount, 6);
   });
 

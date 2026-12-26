@@ -43,7 +43,10 @@ class _TestProgressController extends AnimeProgressController {
   final List<AnimeWatchProgress> _seed;
 
   @override
-  Future<List<AnimeWatchProgress>> build() async => _seed;
+  Future<List<AnimeWatchProgress>> build() async {
+    final records = await super.build();
+    return [...records, ..._seed];
+  }
 }
 
 class _MemoryProgressStore extends AnimeProgressStore {
