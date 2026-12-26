@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -50,13 +51,22 @@ class BiliPureApp extends ConsumerWidget {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           WindowResizeController.instance.setBackgroundColor(background);
         });
-        return MemoryProbeDriver(
+        final appContent = MemoryProbeDriver(
           router: router,
           child: FirstFrameProbeDriver(
             router: router,
             child: child ?? const SizedBox.shrink(),
           ),
         );
+        // Work around Flutter 3.47.9 (engine 89c39edfdf) Windows crash in
+        // AccessibilityBridge::CreateRemoveReparentedNodesUpdate
+        // (accessibility_bridge.cc:249): when ui::AXTree drops a node during
+        // fullscreen/GlobalKey reparenting, std::find returns end() and passes
+        // (size_t)-4 to memmove, corrupting the heap (0xC0000005).
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
+          return ExcludeSemantics(child: appContent);
+        }
+        return appContent;
       },
       routerConfig: router,
     );

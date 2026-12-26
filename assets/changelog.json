@@ -1,6 +1,26 @@
 {
   "releases": [
     {
+      "version": "0.3.2",
+      "buildNumber": 14,
+      "channel": "stable",
+      "releaseDate": "2026-12-26",
+      "mandatory": false,
+      "highlights": "紧急修复 Windows 端在点播、直播与番剧页面点击退出全屏按钮时直接闪退的问题。",
+      "sections": {
+        "added": [],
+        "improved": [],
+        "fixed": [
+          "修复 Windows 端退出全屏时触发 Flutter 3.47.9 无障碍树重挂越界（0xC0000005）导致软件直接闪退的问题（临时禁用 Windows 语义树规避，不影响键盘、鼠标、中文输入法、快捷键与悬停提示）"
+        ]
+      },
+      "changelog": [
+        "紧急修复 Windows 端在点播、直播与番剧页面点击退出全屏按钮时直接闪退的问题。",
+        "修复 Windows 端退出全屏时触发 Flutter 3.47.9 无障碍树重挂越界（0xC0000005）导致软件直接闪退的问题（临时禁用 Windows 语义树规避，不影响键盘、鼠标、中文输入法、快捷键与悬停提示）"
+      ],
+      "releaseNotesUrl": "https://github.com/notrespond/pilipala-releases/releases/tag/v0.3.2"
+    },
+    {
       "version": "0.3.1",
       "buildNumber": 13,
       "channel": "stable",
