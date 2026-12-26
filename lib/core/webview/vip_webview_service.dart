@@ -97,8 +97,17 @@ class VipWebviewService {
   }
 
   static Future<void> clearSession() async {
-    // Logout must not create a WebView profile just to clear it.
-    if (_environment == null) return;
+    // Logout must not create a WebView profile when none exists on disk, but
+    // must still clear cookies persisted by a previous launch.
+    if (_environment == null) {
+      try {
+        final root = await AppStorage.resolveRoot();
+        final dir = Directory('${root.path}/vip_webview');
+        if (!await dir.exists()) return;
+      } catch (_) {
+        return;
+      }
+    }
     _cancelIdleRelease();
     try {
       final directory = await initialize();
@@ -111,8 +120,5 @@ class VipWebviewService {
     }
   }
 
-  static Future<void> clearIfInitialized() async {
-    if (_environment == null) return;
-    await clearSession();
-  }
+  static Future<void> clearIfInitialized() => clearSession();
 }

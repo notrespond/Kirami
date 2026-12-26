@@ -157,6 +157,8 @@ class FakeAsrChildProcess implements AsrChildProcess {
     int threads = 2,
     String? backend,
     String? deviceName,
+    String? mode,
+    List<String>? capabilities,
   }) {
     emitJson({
       'type': 'ready',
@@ -169,6 +171,44 @@ class FakeAsrChildProcess implements AsrChildProcess {
       'threads': threads,
       'backend': ?backend,
       'deviceName': ?deviceName,
+      'mode': ?mode,
+      'capabilities': ?capabilities,
+    });
+  }
+
+  void emitCue({
+    required int epoch,
+    required int seq,
+    required int startMs,
+    required int endMs,
+    required String text,
+    int sentenceId = 1,
+    String lang = '',
+  }) {
+    emitJson({
+      'type': 'cue',
+      'epoch': epoch,
+      'seq': seq,
+      'sentenceId': sentenceId,
+      'startMs': startMs,
+      'endMs': endMs,
+      'text': text,
+      if (lang.isNotEmpty) 'lang': lang,
+    });
+  }
+
+  void emitHorizon({
+    required int epoch,
+    required int decodedMs,
+    required int inferredMs,
+    bool eof = false,
+  }) {
+    emitJson({
+      'type': 'horizon',
+      'epoch': epoch,
+      'decodedMs': decodedMs,
+      'inferredMs': inferredMs,
+      'eof': eof,
     });
   }
 

@@ -117,10 +117,12 @@ class AppShell extends ConsumerStatefulWidget {
     required this.location,
     required this.child,
     this.currentPlayerBvid,
+    this.settingsTab = '',
   });
   final String location;
   final Widget child;
   final String? currentPlayerBvid;
+  final String settingsTab;
 
   @override
   ConsumerState<AppShell> createState() => _AppShellState();
@@ -327,7 +329,11 @@ class _AppShellState extends ConsumerState<AppShell> {
               offstage: index != activeIndex,
               child: TickerMode(
                 enabled: index == activeIndex,
-                child: RepaintBoundary(child: _primaryPages[index]),
+                child: RepaintBoundary(
+                  child: index == 6
+                      ? SettingsPage(initialTab: widget.settingsTab)
+                      : _primaryPages[index],
+                ),
               ),
             )
           else
@@ -530,8 +536,19 @@ class _AppShellState extends ConsumerState<AppShell> {
                                   ],
                                   Expanded(
                                     key: const ValueKey('main-content'),
-                                    child: FloatingMainStage(
-                                      compact: compact,
+                                    child: Consumer(
+                                      builder: (context, ref, stageChild) {
+                                        final ambientTint = ref.watch(
+                                          ambientGlowProvider.select(
+                                            (s) => s.active ? s.tint : null,
+                                          ),
+                                        );
+                                        return FloatingMainStage(
+                                          compact: compact,
+                                          ambientTint: ambientTint,
+                                          child: stageChild!,
+                                        );
+                                      },
                                       child: widget.location == '/player'
                                           ? widget.child
                                           : ResizeThrottleBoundary(

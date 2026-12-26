@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 
 import '../core/constants/update_constants.dart';
 import '../core/player/player_engine.dart';
@@ -474,6 +477,55 @@ class UpdateController extends Notifier<UpdateState> {
     state = state.copyWith(ignored: false, dismissed: false);
   }
 
+  Future<void> _verifyInstallerBeforeLaunch(String path) async {
+    final release = state.release;
+    if (release == null) {
+      throw UpdateException(
+        UpdateErrorKind.hashMismatch,
+        '缺少更新版本校验信息，请重新检查更新',
+      );
+    }
+    final expectedRoot = p.normalize(
+      p.absolute(p.join(Directory.systemTemp.path, 'KiramiUpdate')),
+    );
+    final resolvedPath = p.normalize(p.absolute(path));
+    if (!p.isWithin(expectedRoot, resolvedPath)) {
+      throw UpdateException(
+        UpdateErrorKind.hashMismatch,
+        '更新包路径异常，已拒绝执行',
+      );
+    }
+    final file = File(resolvedPath);
+    if (!await file.exists()) {
+      throw UpdateException(
+        UpdateErrorKind.downloadInterrupted,
+        '更新包不存在或已被清理，请重新下载',
+      );
+    }
+    if (release.fileSize > 0 && await file.length() != release.fileSize) {
+      try {
+        await file.delete();
+      } catch (_) {}
+      throw UpdateException(
+        UpdateErrorKind.hashMismatch,
+        '更新包大小校验未通过，已删除异常文件，请重新下载',
+      );
+    }
+    final expectedHash = release.sha256.trim().toLowerCase();
+    if (expectedHash.isNotEmpty) {
+      final actual = (await sha256.bind(file.openRead()).first).toString();
+      if (actual.toLowerCase() != expectedHash) {
+        try {
+          await file.delete();
+        } catch (_) {}
+        throw UpdateException(
+          UpdateErrorKind.hashMismatch,
+          '更新包校验和不一致，已拒绝安装，请重新下载',
+        );
+      }
+    }
+  }
+
   /// Releases the shared libmpv engine and hidden WebView2 sniffer, flushes
   /// queued config writes, then hands off to the installer and exits.
   Future<void> installDownloaded() async {
@@ -482,6 +534,7 @@ class UpdateController extends Notifier<UpdateState> {
     _installing = true;
     state = state.copyWith(installing: true, clearError: true);
     try {
+      await _verifyInstallerBeforeLaunch(path);
       await ref.read(appSettingsProvider.notifier).flush();
       await ref.read(profilePreferencesProvider.notifier).flush();
       await PlayerEngine.release();

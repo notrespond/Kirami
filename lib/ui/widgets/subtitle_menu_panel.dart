@@ -10,6 +10,7 @@ import '../../core/asr/local_asr_subtitle_controller.dart';
 import '../../core/asr/subtitle_translator.dart';
 import '../../core/player/player_session.dart';
 import '../../core/storage/storage_service.dart';
+import '../../core/widgets/matte_popover.dart';
 import '../../models/bili_subtitle.dart';
 import '../../models/download_task.dart' show formatDownloadSpeed;
 import 'bili_segmented_control.dart';
@@ -61,6 +62,7 @@ class SubtitleMenuPanel extends StatefulWidget {
 
 class _SubtitleMenuPanelState extends State<SubtitleMenuPanel> {
   final _trackScrollCtrl = ScrollController();
+  final _onlineScrollKey = GlobalKey();
   int _tab = 0;
   AsrProfileId? _guideProfile;
   AsrProfileId? _activateAfterInstallProfile;
@@ -218,6 +220,9 @@ class _SubtitleMenuPanelState extends State<SubtitleMenuPanel> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    double snap(double v) => snapPopoverCoordinate(v, dpr);
+    final dividerH = snap(1.0);
     final dividerColor = dark
         ? Colors.white.withValues(alpha: 0.06)
         : Colors.black.withValues(alpha: 0.06);
@@ -274,104 +279,113 @@ class _SubtitleMenuPanelState extends State<SubtitleMenuPanel> {
           ),
           child: Material(
             type: MaterialType.transparency,
-            child: Padding(
-              padding: const EdgeInsets.all(6),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(4, 2, 2, 6),
-                    child: Row(
-                      children: [
-                        BiliSegmentedControl<int>(
-                          values: const [0, 1],
-                          selected: _tab,
-                          label: (v) => v == 0 ? '字幕轨道' : '显示样式',
-                          scrollable: false,
-                          onSelected: (v) => setState(() {
-                            _tab = v;
-                            if (v == 1) _guideProfile = null;
-                          }),
-                        ),
-                        if (ctrl?.loading == true) ...[
-                          const SizedBox(width: 8),
+            child: PixelSnappedHeight(
+              devicePixelRatio: dpr,
+              child: Padding(
+                padding: EdgeInsets.all(snap(6.0)),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        snap(4),
+                        snap(2),
+                        snap(2),
+                        snap(6),
+                      ),
+                      child: Row(
+                        children: [
+                          BiliSegmentedControl<int>(
+                            values: const [0, 1],
+                            selected: _tab,
+                            label: (v) => v == 0 ? '字幕轨道' : '显示样式',
+                            scrollable: false,
+                            onSelected: (v) => setState(() {
+                              _tab = v;
+                              if (v == 1) _guideProfile = null;
+                            }),
+                          ),
+                          if (ctrl?.loading == true) ...[
+                            const SizedBox(width: 8),
+                            SizedBox(
+                              width: 11,
+                              height: 11,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 1.5,
+                                color: cs.primary,
+                              ),
+                            ),
+                          ],
+                          const Spacer(),
                           SizedBox(
-                            width: 11,
-                            height: 11,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 1.5,
-                              color: cs.primary,
+                            width: snap(26),
+                            height: snap(26),
+                            child: IconButton(
+                              tooltip: '关闭',
+                              padding: EdgeInsets.zero,
+                              iconSize: 15,
+                              onPressed: widget.onClose,
+                              icon: Icon(
+                                Icons.close_rounded,
+                                color: cs.onSurfaceVariant,
+                              ),
                             ),
                           ),
                         ],
-                        const Spacer(),
-                        SizedBox(
-                          width: 26,
-                          height: 26,
-                          child: IconButton(
-                            tooltip: '关闭',
-                            padding: EdgeInsets.zero,
-                            iconSize: 15,
-                            onPressed: widget.onClose,
-                            icon: Icon(
-                              Icons.close_rounded,
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
-                  ),
-                  Container(height: 1, color: dividerColor),
-                  Flexible(
-                    child: _tab == 0
-                        ? (showGuide
-                              ? _buildDownloadGuide(
-                                  cs,
-                                  dark,
-                                  dividerColor,
-                                  guideProfile,
-                                )
-                              : _buildTracksTab(
-                                  cs: cs,
-                                  dark: dark,
-                                  dividerColor: dividerColor,
-                                  tracks: tracks,
-                                  primary: primary,
-                                  secondary: secondary,
-                                  canPair: canPair,
-                                  loginRequiredForAi:
-                                      ctrl?.loginRequiredForAi ?? false,
-                                  error: ctrl?.error,
-                                  localSelected: localSelected,
-                                  showLocalRows: showLocalRows,
-                                ))
-                        : _buildStyleTab(
-                            cs: cs,
-                            dark: dark,
-                            fontSize: fontSize,
-                            bgOpacity: bgOpacity,
-                            hasSecondary: secondary != null,
-                            onFontSize: (value) {
-                              if (ctrl != null) {
-                                ctrl.setFontSize(value);
-                              } else {
-                                local?.updatePreferences(fontSize: value);
-                                widget.onLiveFontSizeChanged?.call(value);
-                              }
-                            },
-                            onBgOpacity: (value) {
-                              if (ctrl != null) {
-                                ctrl.setBgOpacity(value);
-                              } else {
-                                local?.updatePreferences(bgOpacity: value);
-                                widget.onLiveBgOpacityChanged?.call(value);
-                              }
-                            },
-                          ),
-                  ),
-                ],
+                    Container(height: dividerH, color: dividerColor),
+                    Flexible(
+                      child: _tab == 0
+                          ? (showGuide
+                                ? _buildDownloadGuide(
+                                    cs,
+                                    dark,
+                                    dividerColor,
+                                    guideProfile,
+                                  )
+                                : _buildTracksTab(
+                                    cs: cs,
+                                    dark: dark,
+                                    dpr: dpr,
+                                    dividerColor: dividerColor,
+                                    tracks: tracks,
+                                    primary: primary,
+                                    secondary: secondary,
+                                    canPair: canPair,
+                                    loginRequiredForAi:
+                                        ctrl?.loginRequiredForAi ?? false,
+                                    error: ctrl?.error,
+                                    localSelected: localSelected,
+                                    showLocalRows: showLocalRows,
+                                  ))
+                          : _buildStyleTab(
+                              cs: cs,
+                              dark: dark,
+                              fontSize: fontSize,
+                              bgOpacity: bgOpacity,
+                              hasSecondary: secondary != null,
+                              onFontSize: (value) {
+                                if (ctrl != null) {
+                                  ctrl.setFontSize(value);
+                                } else {
+                                  local?.updatePreferences(fontSize: value);
+                                  widget.onLiveFontSizeChanged?.call(value);
+                                }
+                              },
+                              onBgOpacity: (value) {
+                                if (ctrl != null) {
+                                  ctrl.setBgOpacity(value);
+                                } else {
+                                  local?.updatePreferences(bgOpacity: value);
+                                  widget.onLiveBgOpacityChanged?.call(value);
+                                }
+                              },
+                            ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -580,6 +594,7 @@ class _SubtitleMenuPanelState extends State<SubtitleMenuPanel> {
   Widget _buildTracksTab({
     required ColorScheme cs,
     required bool dark,
+    required double dpr,
     required Color dividerColor,
     required List<BiliSubtitleTrack> tracks,
     required BiliSubtitleTrack? primary,
@@ -590,6 +605,9 @@ class _SubtitleMenuPanelState extends State<SubtitleMenuPanel> {
     required bool localSelected,
     required bool showLocalRows,
   }) {
+    double snap(double v) => snapPopoverCoordinate(v, dpr);
+    final gap2 = snap(2.0);
+    final dividerH = snap(1.0);
     final scrollThumb = dark
         ? Colors.white.withValues(alpha: 0.22)
         : Colors.black.withValues(alpha: 0.18);
@@ -599,13 +617,61 @@ class _SubtitleMenuPanelState extends State<SubtitleMenuPanel> {
           widget.owner!,
           AsrProfileId.sensevoiceMultiVulkan,
         );
+    final onlineScrollContent = KeyedSubtree(
+      key: _onlineScrollKey,
+      child: RawScrollbar(
+        controller: _trackScrollCtrl,
+        thickness: 3.5,
+        radius: const Radius.circular(2),
+        thumbColor: scrollThumb,
+        child: SingleChildScrollView(
+          key: const Key('subtitle-online-scroll'),
+          controller: _trackScrollCtrl,
+          physics: const ClampingScrollPhysics(),
+          padding: EdgeInsets.fromLTRB(0, snap(4), 0, snap(10)),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < tracks.length; i++) ...[
+                if (i > 0) SizedBox(height: gap2),
+                _SubtitleTrackRow(
+                  key: ValueKey('subtitle-track-${tracks[i].lan}'),
+                  label: _baseLabel(tracks[i]),
+                  isAi: tracks[i].isAi,
+                  isPrimary: _sameTrack(primary, tracks[i]),
+                  isSecondary: _sameTrack(secondary, tracks[i]),
+                  showSecondaryToggle:
+                      canPair && !_sameTrack(primary, tracks[i]),
+                  showPrimaryTag:
+                      canPair && _sameTrack(primary, tracks[i]),
+                  secondaryKey: ValueKey(
+                    'subtitle-secondary-${tracks[i].lan}',
+                  ),
+                  dark: dark,
+                  onSelectPrimary: () => _selectOfficialPrimary(tracks[i]),
+                  onToggleSecondary: () {
+                    final active = _sameTrack(secondary, tracks[i]);
+                    unawaited(
+                      widget.videoSession!.subtitles.selectSecondary(
+                        active ? null : tracks[i],
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),
+          padding: EdgeInsets.fromLTRB(0, snap(6), 0, snap(4)),
           child: Column(
             key: const Key('subtitle-fixed-tracks'),
             mainAxisSize: MainAxisSize.min,
@@ -623,7 +689,7 @@ class _SubtitleMenuPanelState extends State<SubtitleMenuPanel> {
                 onSelectPrimary: () => _selectOfficialPrimary(null),
               ),
               if (showLocalRows) ...[
-                const SizedBox(height: 2),
+                SizedBox(height: gap2),
                 _LocalLiveTrackRow(
                   key: const Key('subtitle-track-local-live'),
                   profile: AsrProfileId.zipformerZhEnCpu,
@@ -640,7 +706,7 @@ class _SubtitleMenuPanelState extends State<SubtitleMenuPanel> {
                   ),
                   onRetry: () => unawaited(widget.localAsr!.retry()),
                 ),
-                const SizedBox(height: 2),
+                SizedBox(height: gap2),
                 _LocalLiveTrackRow(
                   key: const Key('subtitle-track-local-sensevoice'),
                   profile: AsrProfileId.sensevoiceMultiVulkan,
@@ -655,7 +721,7 @@ class _SubtitleMenuPanelState extends State<SubtitleMenuPanel> {
                   onRetry: () => unawaited(widget.localAsr!.retry()),
                 ),
                 if (localSelected) ...[
-                  const SizedBox(height: 3),
+                  SizedBox(height: snap(3)),
                   _LocalActiveSubPanel(
                     key: const Key('subtitle-local-subpanel'),
                     gpuSelected: gpuSelected,
@@ -670,88 +736,40 @@ class _SubtitleMenuPanelState extends State<SubtitleMenuPanel> {
         if (hasOnlineTracks) ...[
           Container(
             key: const Key('subtitle-online-divider'),
-            height: 1,
-            margin: const EdgeInsets.only(top: 2),
+            height: dividerH,
+            margin: EdgeInsets.only(top: gap2),
             color: dividerColor,
           ),
           Flexible(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 176),
-              child: NotificationListener<ScrollMetricsNotification>(
-                onNotification: (_) {
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    _syncTrackScrollFade();
-                  });
-                  return false;
-                },
-                child: ShaderMask(
-                  key: const Key('subtitle-online-scroll-mask'),
-                  blendMode: BlendMode.dstIn,
-                  shaderCallback: (bounds) {
-                    if (!_trackCanScrollDown) {
-                      return const LinearGradient(
-                        colors: [Colors.white, Colors.white],
-                      ).createShader(bounds);
-                    }
-                    return const LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      stops: [0.0, 0.78, 1.0],
-                      colors: [
-                        Colors.white,
-                        Colors.white,
-                        Colors.transparent,
-                      ],
-                    ).createShader(bounds);
+            child: RepaintBoundary(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: snap(176)),
+                child: NotificationListener<ScrollMetricsNotification>(
+                  onNotification: (_) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      _syncTrackScrollFade();
+                    });
+                    return false;
                   },
-                  child: RawScrollbar(
-                    controller: _trackScrollCtrl,
-                    thickness: 3.5,
-                    radius: const Radius.circular(2),
-                    thumbColor: scrollThumb,
-                    child: SingleChildScrollView(
-                      key: const Key('subtitle-online-scroll'),
-                      controller: _trackScrollCtrl,
-                      physics: const ClampingScrollPhysics(),
-                      padding: const EdgeInsets.fromLTRB(0, 4, 0, 10),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          for (var i = 0; i < tracks.length; i++) ...[
-                            if (i > 0) const SizedBox(height: 2),
-                            _SubtitleTrackRow(
-                              key: ValueKey('subtitle-track-${tracks[i].lan}'),
-                              label: _baseLabel(tracks[i]),
-                              isAi: tracks[i].isAi,
-                              isPrimary: _sameTrack(primary, tracks[i]),
-                              isSecondary: _sameTrack(secondary, tracks[i]),
-                              showSecondaryToggle:
-                                  canPair && !_sameTrack(primary, tracks[i]),
-                              showPrimaryTag:
-                                  canPair && _sameTrack(primary, tracks[i]),
-                              secondaryKey: ValueKey(
-                                'subtitle-secondary-${tracks[i].lan}',
-                              ),
-                              dark: dark,
-                              onSelectPrimary: () =>
-                                  _selectOfficialPrimary(tracks[i]),
-                              onToggleSecondary: () {
-                                final active =
-                                    _sameTrack(secondary, tracks[i]);
-                                unawaited(
-                                  widget.videoSession!.subtitles
-                                      .selectSecondary(
-                                        active ? null : tracks[i],
-                                      ),
-                                );
-                              },
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
+                  // Skip offscreen ShaderMask saveLayer when all tracks fit;
+                  // Windows ClearType text shimmers inside dstIn layers.
+                  child: _trackCanScrollDown
+                      ? ShaderMask(
+                          key: const Key('subtitle-online-scroll-mask'),
+                          blendMode: BlendMode.dstIn,
+                          shaderCallback: (bounds) => const LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            stops: [0.0, 0.78, 1.0],
+                            colors: [
+                              Colors.white,
+                              Colors.white,
+                              Colors.transparent,
+                            ],
+                          ).createShader(bounds),
+                          child: onlineScrollContent,
+                        )
+                      : onlineScrollContent,
                 ),
               ),
             ),
@@ -991,6 +1009,8 @@ class _LocalActiveSubPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    double snap(double v) => snapPopoverCoordinate(v, dpr);
     final panelBg = dark
         ? Colors.white.withValues(alpha: 0.035)
         : Colors.black.withValues(alpha: 0.025);
@@ -998,44 +1018,61 @@ class _LocalActiveSubPanel extends StatelessWidget {
         ? Colors.white.withValues(alpha: 0.06)
         : Colors.black.withValues(alpha: 0.06);
     final guideColor = cs.primary.withValues(alpha: dark ? 0.55 : 0.45);
+    final dividerH = snap(1.0);
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(2, 1, 2, 1),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(9),
-        child: Container(
-          color: panelBg,
-          child: Stack(
-            children: [
-              Positioned(
-                left: 0,
-                top: 0,
-                bottom: 0,
-                child: Container(width: 2.5, color: guideColor),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(10, 2, 8, 2),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (gpuSelected) ...[
-                      _SenseVoiceQuickBar(
-                        key: const Key('subtitle-sensevoice-microbar'),
+      padding: EdgeInsets.fromLTRB(snap(2), snap(1), snap(2), snap(1)),
+      child: PixelSnappedHeight(
+        devicePixelRatio: dpr,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(9),
+          child: Container(
+            color: panelBg,
+            child: Stack(
+              children: [
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  bottom: 0,
+                  child: Container(width: snap(2.5), color: guideColor),
+                ),
+                Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    snap(10),
+                    snap(2),
+                    snap(8),
+                    snap(2),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (gpuSelected) ...[
+                        _SenseVoiceQuickBar(
+                          key: const Key('subtitle-sensevoice-microbar'),
+                          localAsr: localAsr,
+                          dark: dark,
+                        ),
+                        Container(height: dividerH, color: innerDivider),
+                      ] else if (localAsr.isLookaheadMode ||
+                          localAsr.lookaheadFallbackReason != null) ...[
+                        _CpuLookaheadStatusBar(
+                          key: const Key('subtitle-cpu-lookahead-bar'),
+                          localAsr: localAsr,
+                          dark: dark,
+                        ),
+                        Container(height: dividerH, color: innerDivider),
+                      ],
+                      _LocalTranslationQuickBar(
+                        key: const Key('subtitle-translate-microbar'),
                         localAsr: localAsr,
                         dark: dark,
                       ),
-                      Container(height: 1, color: innerDivider),
                     ],
-                    _LocalTranslationQuickBar(
-                      key: const Key('subtitle-translate-microbar'),
-                      localAsr: localAsr,
-                      dark: dark,
-                    ),
-                  ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1126,6 +1163,66 @@ class _LocalTranslationQuickBar extends StatelessWidget {
   }
 }
 
+class _CpuLookaheadStatusBar extends StatelessWidget {
+  const _CpuLookaheadStatusBar({
+    super.key,
+    required this.localAsr,
+    required this.dark,
+  });
+
+  final LocalAsrController localAsr;
+  final bool dark;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    String bufferTag = '';
+    if (localAsr.isLookaheadActive) {
+      final aheadSec = (localAsr.lookaheadBufferedAheadMs / 1000).floor();
+      if (localAsr.lookaheadEof) {
+        bufferTag = ' · 已预读完';
+      } else if (aheadSec > 0) {
+        bufferTag = ' · +${aheadSec}s';
+      } else {
+        bufferTag = ' · 预读中';
+      }
+    } else if (localAsr.lookaheadFallbackReason != null) {
+      bufferTag = ' · 实时';
+    }
+    final statusColor = dark ? const Color(0xFF9FB0C4) : const Color(0xFF475B73);
+    return SizedBox(
+      height: 24,
+      child: Row(
+        children: [
+          Container(
+            width: 5,
+            height: 5,
+            margin: const EdgeInsets.only(right: 5),
+            decoration: BoxDecoration(
+              color: statusColor,
+              shape: BoxShape.circle,
+            ),
+          ),
+          Expanded(
+            child: Text(
+              'CPU$bufferTag',
+              key: const Key('subtitle-cpu-lookahead-status'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurfaceVariant,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _SenseVoiceQuickBar extends StatelessWidget {
   const _SenseVoiceQuickBar({
     super.key,
@@ -1151,6 +1248,19 @@ class _SenseVoiceQuickBar extends StatelessWidget {
       backendLabel = 'Vulkan';
       backendColor = dark ? const Color(0xFF8CC7A1) : const Color(0xFF2E7D5B);
     }
+    String bufferTag = '';
+    if (localAsr.isLookaheadActive) {
+      final aheadSec = (localAsr.lookaheadBufferedAheadMs / 1000).floor();
+      if (localAsr.lookaheadEof) {
+        bufferTag = ' · 已预读完';
+      } else if (aheadSec > 0) {
+        bufferTag = ' · +${aheadSec}s';
+      } else {
+        bufferTag = ' · 预读中';
+      }
+    } else if (localAsr.lookaheadFallbackReason != null) {
+      bufferTag = ' · 实时';
+    }
 
     return SizedBox(
       height: 28,
@@ -1167,7 +1277,7 @@ class _SenseVoiceQuickBar extends StatelessWidget {
           ),
           Expanded(
             child: Text(
-              backendLabel,
+              '$backendLabel$bufferTag',
               key: const Key('subtitle-sensevoice-backend'),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -1175,6 +1285,7 @@ class _SenseVoiceQuickBar extends StatelessWidget {
                 fontSize: 10.5,
                 fontWeight: FontWeight.w600,
                 color: backendColor,
+                fontFeatures: const [FontFeature.tabularFigures()],
               ),
             ),
           ),
@@ -1391,6 +1502,8 @@ class _LocalLiveTrackRowState extends State<_LocalLiveTrackRow> {
         ? const Key('subtitle-local-sensevoice-retry')
         : const Key('subtitle-local-live-retry');
 
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    double snap(double v) => snapPopoverCoordinate(v, dpr);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hover = true),
@@ -1398,95 +1511,101 @@ class _LocalLiveTrackRowState extends State<_LocalLiveTrackRow> {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          curve: Curves.easeOutCubic,
-          constraints: const BoxConstraints(minHeight: 32),
-          padding: const EdgeInsets.fromLTRB(8, 5, 6, 5),
-          decoration: BoxDecoration(
-            color: rowBg,
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
+        child: PixelSnappedHeight(
+          devicePixelRatio: dpr,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            curve: Curves.easeOutCubic,
+            constraints: BoxConstraints(minHeight: snap(32)),
+            padding: EdgeInsets.fromLTRB(snap(8), snap(5), snap(6), snap(5)),
+            decoration: BoxDecoration(
+              color: rowBg,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: PixelSnappedVerticalCenter(
+              devicePixelRatio: dpr,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(
-                    child: Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            widget.profile.trackLabel,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: widget.selected
-                                  ? FontWeight.w600
-                                  : FontWeight.w400,
-                              color: fg,
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                widget.profile.trackLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: widget.selected
+                                      ? FontWeight.w600
+                                      : FontWeight.w400,
+                                  color: fg,
+                                ),
+                              ),
                             ),
+                            const SizedBox(width: 6),
+                            _ProfileBadge(
+                              profile: widget.profile,
+                              dark: widget.dark,
+                              selected: widget.selected,
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (selectedForOwner && local.isStarting) ...[
+                        const SizedBox(width: 6),
+                        SizedBox(
+                          width: 10,
+                          height: 10,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.4,
+                            color: cs.primary,
                           ),
                         ),
+                      ] else if (selectedForOwner && local.hasError) ...[
                         const SizedBox(width: 6),
-                        _ProfileBadge(
-                          profile: widget.profile,
-                          dark: widget.dark,
-                          selected: widget.selected,
+                        _SubtitleFooterAction(
+                          key: retryKey,
+                          label: '重试',
+                          onTap: widget.onRetry,
+                        ),
+                      ] else if (widget.selected) ...[
+                        const SizedBox(width: 6),
+                        Icon(Icons.check_rounded, size: 14, color: cs.primary),
+                      ] else if (uninstalledIdle) ...[
+                        const SizedBox(width: 6),
+                        Text(
+                          '需下载',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.72),
+                          ),
                         ),
                       ],
-                    ),
+                    ],
                   ),
-                  if (selectedForOwner && local.isStarting) ...[
-                    const SizedBox(width: 6),
-                    SizedBox(
-                      width: 10,
-                      height: 10,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 1.4,
-                        color: cs.primary,
-                      ),
-                    ),
-                  ] else if (selectedForOwner && local.hasError) ...[
-                    const SizedBox(width: 6),
-                    _SubtitleFooterAction(
-                      key: retryKey,
-                      label: '重试',
-                      onTap: widget.onRetry,
-                    ),
-                  ] else if (widget.selected) ...[
-                    const SizedBox(width: 6),
-                    Icon(Icons.check_rounded, size: 14, color: cs.primary),
-                  ] else if (uninstalledIdle) ...[
-                    const SizedBox(width: 6),
+                  if (status != null) ...[
+                    SizedBox(height: snap(2)),
                     Text(
-                      '需下载',
+                      status,
+                      key: statusKey,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 10.5,
-                        color: cs.onSurfaceVariant.withValues(alpha: 0.72),
+                        height: 1.3,
+                        color: isErrorStatus ? cs.error : cs.onSurfaceVariant,
+                        fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
                   ],
                 ],
               ),
-              if (status != null) ...[
-                const SizedBox(height: 2),
-                Text(
-                  status,
-                  key: statusKey,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    height: 1.3,
-                    color: isErrorStatus ? cs.error : cs.onSurfaceVariant,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-            ],
+            ),
           ),
         ),
       ),
@@ -1538,114 +1657,122 @@ class _SubtitleTrackRowState extends State<_SubtitleTrackRow> {
     final badgeBg = widget.dark
         ? Colors.white.withValues(alpha: 0.08)
         : Colors.black.withValues(alpha: 0.07);
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    double snap(double v) => snapPopoverCoordinate(v, dpr);
     return MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 120),
-        curve: Curves.easeOutCubic,
-        constraints: const BoxConstraints(minHeight: 32),
-        padding: const EdgeInsets.fromLTRB(8, 3, 6, 3),
-        decoration: BoxDecoration(
-          color: rowBg,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Row(
-          children: [
-            Expanded(
-              child: MouseRegion(
-                cursor: SystemMouseCursors.click,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: widget.onSelectPrimary,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 3),
-                    child: Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            widget.label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: widget.isPrimary
-                                  ? FontWeight.w600
-                                  : FontWeight.w400,
-                              color: widget.isPrimary
-                                  ? cs.onSecondaryContainer
-                                  : cs.onSurface,
-                            ),
-                          ),
-                        ),
-                        if (widget.isAi) ...[
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 4,
-                              vertical: 1,
-                            ),
-                            decoration: BoxDecoration(
-                              color: badgeBg,
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text(
-                              'AI',
-                              style: TextStyle(
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w600,
-                                height: 1.2,
-                                color: widget.isPrimary
-                                    ? cs.onSecondaryContainer.withValues(
-                                        alpha: 0.82,
-                                      )
-                                    : cs.onSurfaceVariant,
+      child: PixelSnappedHeight(
+        devicePixelRatio: dpr,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          curve: Curves.easeOutCubic,
+          constraints: BoxConstraints(minHeight: snap(32)),
+          padding: EdgeInsets.fromLTRB(snap(8), snap(3), snap(6), snap(3)),
+          decoration: BoxDecoration(
+            color: rowBg,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: PixelSnappedVerticalCenter(
+            devicePixelRatio: dpr,
+            child: Row(
+              children: [
+                Expanded(
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: widget.onSelectPrimary,
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(vertical: snap(3)),
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                widget.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: widget.isPrimary
+                                      ? FontWeight.w600
+                                      : FontWeight.w400,
+                                  color: widget.isPrimary
+                                      ? cs.onSecondaryContainer
+                                      : cs.onSurface,
+                                ),
                               ),
                             ),
-                          ),
-                        ],
-                      ],
+                            if (widget.isAi) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: badgeBg,
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  'AI',
+                                  style: TextStyle(
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w600,
+                                    height: 1.2,
+                                    color: widget.isPrimary
+                                        ? cs.onSecondaryContainer.withValues(
+                                            alpha: 0.82,
+                                          )
+                                        : cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ),
-            if (widget.isPrimary) ...[
-              const SizedBox(width: 6),
-              if (widget.showPrimaryTag) ...[
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 5,
-                    vertical: 1.5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: cs.primaryContainer,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Text(
-                    '主',
-                    style: TextStyle(
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w600,
-                      height: 1.2,
-                      color: cs.onPrimaryContainer,
+                if (widget.isPrimary) ...[
+                  const SizedBox(width: 6),
+                  if (widget.showPrimaryTag) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5,
+                        vertical: 1.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: cs.primaryContainer,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        '主',
+                        style: TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w600,
+                          height: 1.2,
+                          color: cs.onPrimaryContainer,
+                        ),
+                      ),
                     ),
+                    const SizedBox(width: 4),
+                  ],
+                  Icon(Icons.check_rounded, size: 14, color: cs.primary),
+                ] else if (widget.showSecondaryToggle &&
+                    widget.onToggleSecondary != null) ...[
+                  const SizedBox(width: 6),
+                  _SubtitleSecondaryPill(
+                    key: widget.secondaryKey,
+                    selected: widget.isSecondary,
+                    dark: widget.dark,
+                    onTap: widget.onToggleSecondary!,
                   ),
-                ),
-                const SizedBox(width: 4),
+                ],
               ],
-              Icon(Icons.check_rounded, size: 14, color: cs.primary),
-            ] else if (widget.showSecondaryToggle &&
-                widget.onToggleSecondary != null) ...[
-              const SizedBox(width: 6),
-              _SubtitleSecondaryPill(
-                key: widget.secondaryKey,
-                selected: widget.isSecondary,
-                dark: widget.dark,
-                onTap: widget.onToggleSecondary!,
-              ),
-            ],
-          ],
+            ),
+          ),
         ),
       ),
     );

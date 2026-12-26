@@ -582,9 +582,12 @@ void main() {
         find.byKey(const Key('live-timeshift-preview')),
       );
       expect(previewText.data, matches(RegExp(r'^-\d{2}:\d{2}$')));
-      expect(session.seekFractions, isNotEmpty);
+      // Scrubbing live timeshift only previews during drag; a single coalesced
+      // seek commits when the pointer releases.
+      expect(session.seekFractions, isEmpty);
       await gesture.up();
       await tester.pump();
+      expect(session.seekFractions, hasLength(1));
       expect(find.byKey(const Key('live-timeshift-preview')), findsNothing);
       expect(geometry(), initial);
 

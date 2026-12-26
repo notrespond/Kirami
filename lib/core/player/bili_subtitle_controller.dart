@@ -191,7 +191,9 @@ class BiliSubtitleController extends ChangeNotifier
     }
     _error = null;
     _notify();
+    final generation = _generation;
     await _ensureTrackLoaded(track);
+    if (_disposed || generation != _generation) return;
     _refreshFrame();
   }
 
@@ -206,9 +208,11 @@ class BiliSubtitleController extends ChangeNotifier
     _secondaryTrack = track;
     _error = null;
     _notify();
+    final generation = _generation;
     if (track != null) {
       await _ensureTrackLoaded(track);
     }
+    if (_disposed || generation != _generation) return;
     _refreshFrame();
   }
 
@@ -248,6 +252,7 @@ class BiliSubtitleController extends ChangeNotifier
   }
 
   void _refreshFrame() {
+    if (_disposed) return;
     final primaryCues = _primaryTrack == null
         ? null
         : _cueCache[_primaryTrack!.subtitleUrl];

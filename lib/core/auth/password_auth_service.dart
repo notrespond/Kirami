@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -11,6 +10,7 @@ import 'package:dio_cookie_manager/dio_cookie_manager.dart';
 import '../../models/account.dart';
 import '../constants/api_constants.dart';
 import '../network/dio_client.dart';
+import '../webview/in_app_link_policy.dart';
 import 'captcha_local_server.dart';
 
 export 'captcha_local_server.dart';
@@ -322,14 +322,8 @@ class BiliAuthService {
   Dio? _sessionDio;
   CookieJar? _sessionJar;
 
-  static Future<void> _defaultLaunchBrowser(Uri url) async {
-    await Process.start('cmd', [
-      '/c',
-      'start',
-      '',
-      url.toString(),
-    ], runInShell: true);
-  }
+  static Future<void> _defaultLaunchBrowser(Uri url) =>
+      launchExternalBrowserUri(url);
 
   /// Ensures `buvid3` and `buvid4` exist in the shared CookieJar and Passport
   /// session jar before captcha, SMS, or password login requests run.

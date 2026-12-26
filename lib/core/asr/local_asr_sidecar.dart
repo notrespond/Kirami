@@ -25,6 +25,7 @@ class _IoAsrProcess implements AsrChildProcess {
           .transform(const LineSplitter());
 
   final Process _process;
+  Future<void> _writeTail = Future<void>.value();
 
   @override
   final Stream<String> stdoutLines;
@@ -36,13 +37,30 @@ class _IoAsrProcess implements AsrChildProcess {
   Future<int> get exitCode => _process.exitCode;
 
   @override
-  Future<void> sendLine(String line) async {
-    _process.stdin.add(utf8.encode('$line\n'));
-    await _process.stdin.flush();
+  Future<void> sendLine(String line) {
+    // Serialize writes so concurrent playback/seek/set_language calls never
+    // collide on Dart's IOSink.flush() and silently drop a seek command.
+    final completer = Completer<void>();
+    final encoded = utf8.encode('$line\n');
+    _writeTail = _writeTail.then((_) async {
+      try {
+        _process.stdin.add(encoded);
+        await _process.stdin.flush();
+        completer.complete();
+      } catch (error, stack) {
+        completer.completeError(error, stack);
+      }
+    });
+    return completer.future;
   }
 
   @override
-  Future<void> closeStdin() => _process.stdin.close();
+  Future<void> closeStdin() async {
+    try {
+      await _writeTail;
+    } catch (_) {}
+    await _process.stdin.close();
+  }
 
   @override
   void kill() {
@@ -161,6 +179,16 @@ class LocalAsrSidecar extends ChangeNotifier {
     bool? preferGpu,
     bool? stripPunctuation,
     int? windowIntervalMs,
+    String? mode,
+    String? mediaUrl,
+    String? backupUrl,
+    String? libmpvPath,
+    String? userAgent,
+    String? referer,
+    String? cookie,
+    List<String>? headers,
+    int? startMs,
+    int? lookaheadMs,
     int parentPid = 0,
   }) async {
     final previousProcess = _process;
@@ -242,6 +270,16 @@ class LocalAsrSidecar extends ChangeNotifier {
           preferGpu: preferGpu,
           stripPunctuation: stripPunctuation,
           windowIntervalMs: windowIntervalMs,
+          mode: mode,
+          mediaUrl: mediaUrl,
+          backupUrl: backupUrl,
+          libmpvPath: libmpvPath,
+          userAgent: userAgent,
+          referer: referer,
+          cookie: cookie,
+          headers: headers,
+          startMs: startMs,
+          lookaheadMs: lookaheadMs,
         ),
       );
       if (generation == _generation) _startSent = true;
@@ -333,6 +371,48 @@ class LocalAsrSidecar extends ChangeNotifier {
       await process.sendLine(encodeAsrReset(epoch));
     } catch (error) {
       _logMessage('Failed to send asr reset: $error');
+    }
+  }
+
+  Future<void> sendPlayback({
+    required int epoch,
+    required int positionMs,
+    required bool paused,
+    int? lookaheadMs,
+  }) async {
+    final process = _process;
+    if (process == null || !_startSent) return;
+    if (_state != LocalAsrSidecarState.running) return;
+    try {
+      await process.sendLine(
+        encodeAsrPlayback(
+          epoch: epoch,
+          positionMs: positionMs,
+          paused: paused,
+          lookaheadMs: lookaheadMs,
+        ),
+      );
+    } catch (error) {
+      _logMessage('Failed to send asr playback: $error');
+    }
+  }
+
+  Future<bool> sendSeek({
+    required int epoch,
+    required int positionMs,
+  }) async {
+    final process = _process;
+    if (process == null || !_startSent) return false;
+    if (_state != LocalAsrSidecarState.starting &&
+        _state != LocalAsrSidecarState.running) {
+      return false;
+    }
+    try {
+      await process.sendLine(encodeAsrSeek(epoch: epoch, positionMs: positionMs));
+      return true;
+    } catch (error) {
+      _logMessage('Failed to send asr seek: $error');
+      return false;
     }
   }
 

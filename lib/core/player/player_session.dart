@@ -18,6 +18,7 @@ import '../../models/danmaku_style.dart';
 import '../../models/danmaku_shot.dart';
 import '../../models/interactive_video.dart';
 import '../../models/playback_stream.dart';
+import '../../models/player_v2_meta.dart' show VideoChapter;
 import '../../models/video_detail.dart';
 import '../../utils/first_frame_profiler.dart';
 import '../../utils/memory_probe.dart';
@@ -56,7 +57,28 @@ class PlayerSession extends ChangeNotifier {
   late final DanmakuMaskController danmakuMask;
   CancelToken? _playerV2Cancel;
   BiliDanmakuMaskMeta? dmMaskMeta;
+  List<VideoChapter> chapters = const [];
   ValueChanged<BiliDanmakuMaskMeta?>? onDmMaskMetaChanged;
+
+  /// Returns the index of the chapter containing [position], or `-1` when no
+  /// chapter covers it (including when fewer than 2 chapters exist).
+  int chapterIndexAt(Duration position) {
+    if (chapters.length < 2) return -1;
+    final ms = position.inMilliseconds;
+    for (var i = 0; i < chapters.length; i++) {
+      final c = chapters[i];
+      if (ms >= c.from.inMilliseconds && ms < c.to.inMilliseconds) {
+        return i;
+      }
+    }
+    if (ms >= chapters.last.to.inMilliseconds) return chapters.length - 1;
+    return -1;
+  }
+
+  VideoChapter? chapterAt(Duration position) {
+    final idx = chapterIndexAt(position);
+    return idx >= 0 ? chapters[idx] : null;
+  }
   ValueChanged<bool>? onDanmakuSmartMaskChanged;
   ValueChanged<bool>? onDanmakuSmartMaskFeatherChanged;
 
@@ -129,6 +151,7 @@ class PlayerSession extends ChangeNotifier {
   bool? _appliedUpscaleSkipped;
   String? _appliedShaderSignature;
   bool _heavyShaderActive = false;
+  bool get heavyShaderActive => _heavyShaderActive;
   double _containerFps = 0;
   bool _volumeRamping = false;
   bool _volumeFadingOut = false;
@@ -147,6 +170,11 @@ class PlayerSession extends ChangeNotifier {
 
   VideoDetail? video;
   PlaybackStreamInfo? stream;
+  DashAudioStream? _openedAudioStream;
+  Map<String, String> _openedStreamHeaders = const {};
+  DashAudioStream? get activeAudioStream =>
+      _openedAudioStream ?? (stream != null && stream!.audios.isNotEmpty ? stream!.bestAudio : null);
+  Map<String, String> get activeStreamHeaders => _openedStreamHeaders;
   int? selectedQuality;
   int? currentCid;
   VideoPageEntry? currentPage;
@@ -256,6 +284,7 @@ class PlayerSession extends ChangeNotifier {
   /// Fired when playback jumps to a new media position/stream so optional
   /// local realtime captions can clear stale text and reset their sidecar.
   void Function(String reason)? onLocalCaptionReset;
+  void Function(Duration target)? onLocalSeek;
   ValueChanged<DanmakuOption>? onDanmakuOptionChanged;
   void Function(DanmakuCommentMode mode, Color color)? onDanmakuSendChanged;
   ValueChanged<bool>? onDanmakuMergeDuplicatesChanged;
@@ -1224,6 +1253,8 @@ class PlayerSession extends ChangeNotifier {
     _shaderFramePending = true;
     _readAheadExpanded = false;
     _openedVideoUri = videoUrl;
+    _openedAudioStream = audio;
+    _openedStreamHeaders = Map<String, String>.unmodifiable(headers);
     _streamEpoch++;
     unawaited(_applyAudioFilter());
     unawaited(_applyEffectiveVolume());
@@ -2230,6 +2261,7 @@ class PlayerSession extends ChangeNotifier {
     _pendingRestorePosition = null;
     _pendingRestoreDeadline = null;
     final clamped = _clampSeekTarget(target);
+    onLocalSeek?.call(clamped);
     _applyLocalSeekState(clamped);
     _danmakuController?.clear();
     _highLikeRepaint.pulse();
@@ -2720,6 +2752,7 @@ class PlayerSession extends ChangeNotifier {
     final player = _player;
     if (detail == null || player == null || switchingQuality) return;
     if (qn == selectedQuality) return;
+    final opGeneration = _generation;
     onLocalCaptionReset?.call('quality');
     switchingQuality = true;
     switchLabel = '正在切换至 ${qualityDisplayLabel(qn)}...';
@@ -2735,16 +2768,17 @@ class PlayerSession extends ChangeNotifier {
     }
     try {
       final info = await service.fetchPlayback(detail, cid: currentCid, qn: qn);
-      if (_inactive || _covered) return;
+      if (_inactive || _covered || opGeneration != _generation) return;
       stream = info;
       selectedQuality = info.quality;
       onQualityChanged?.call(info.quality);
       await _openStream(
         info,
         startAt: previous > Duration.zero ? previous : null,
-        generation: _generation,
+        startPaused: !wasPlaying,
+        generation: opGeneration,
       );
-      if (_inactive || _covered) return;
+      if (_inactive || _covered || opGeneration != _generation) return;
       if (previous > Duration.zero &&
           (player.state.position - previous).abs() >
               const Duration(seconds: 2)) {
@@ -2762,20 +2796,23 @@ class PlayerSession extends ChangeNotifier {
       _danmakuController?.clear();
       await _applyShader();
     } catch (reason) {
+      if (_inactive || _covered || opGeneration != _generation) return;
       _pendingRestorePosition = null;
       _pendingRestoreDeadline = null;
       _resetMpvErrorState();
       playbackError = _friendlyError(reason);
     } finally {
-      if (previous > Duration.zero &&
-          (player.state.position - previous).abs() <=
-              const Duration(seconds: 2)) {
-        _pendingRestorePosition = null;
-        _pendingRestoreDeadline = null;
+      if (opGeneration == _generation) {
+        if (previous > Duration.zero &&
+            (player.state.position - previous).abs() <=
+                const Duration(seconds: 2)) {
+          _pendingRestorePosition = null;
+          _pendingRestoreDeadline = null;
+        }
+        switchingQuality = false;
+        switchLabel = null;
+        _notify();
       }
-      switchingQuality = false;
-      switchLabel = null;
-      _notify();
     }
   }
 
@@ -3463,6 +3500,7 @@ class PlayerSession extends ChangeNotifier {
     subtitles.reset();
     danmakuMask.reset();
     dmMaskMeta = null;
+    chapters = const [];
     onDmMaskMetaChanged?.call(null);
     try {
       final meta = await service.fetchPlayerV2Meta(
@@ -3476,6 +3514,7 @@ class PlayerSession extends ChangeNotifier {
         meta.subtitles,
         loginRequiredForAi: meta.loginRequiredForAiSubtitle,
       );
+      chapters = meta.chapters;
       dmMaskMeta = meta.dmMask;
       danmakuMask.setMetadata(meta.dmMask);
       _syncDanmakuMaskPlayback();
@@ -3500,6 +3539,7 @@ class PlayerSession extends ChangeNotifier {
     subtitles.dispose();
     danmakuMask.dispose();
     dmMaskMeta = null;
+    chapters = const [];
     onDmMaskMetaChanged = null;
     onDanmakuSmartMaskChanged = null;
     onDanmakuSmartMaskFeatherChanged = null;
@@ -3527,6 +3567,9 @@ class PlayerSession extends ChangeNotifier {
     _cloudRuleIds.clear();
     video = null;
     stream = null;
+    _openedAudioStream = null;
+    _openedStreamHeaders = const {};
+    onLocalSeek = null;
     currentPage = null;
     onQualityChanged = null;
     onShaderProfileChanged = null;

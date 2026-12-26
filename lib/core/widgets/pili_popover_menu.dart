@@ -217,11 +217,13 @@ class _PiliPopoverMenuState<T> extends State<PiliPopoverMenu<T>>
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final frameInset = snapPopoverCoordinate(7.0, dpr);
     final shellPadding = (frameInset - 1.0).clamp(0.0, double.infinity);
-    final shellColor = dark ? const Color(0xFF1B1B1F) : Colors.white;
+    final shellColor = dark ? cs.surfaceContainer : Colors.white;
     final borderColor = dark
         ? Colors.white.withValues(alpha: 0.10)
         : Colors.black.withValues(alpha: 0.08);
-    final hoverColor = dark ? const Color(0xFF26262F) : cs.surfaceContainerHigh;
+    final hoverColor = dark
+        ? cs.surfaceContainerHighest
+        : cs.surfaceContainerHigh;
     final selectedColor = cs.primary.withValues(alpha: 0.14);
     final menu = Container(
       key: const Key('pili-popover-menu'),

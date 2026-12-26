@@ -38,6 +38,17 @@ const double kLiveEdgeExtrapolationToleranceSeconds = 8.0;
 /// Position arrival tolerance for a pending seek target.
 const double kLiveSeekArrivalToleranceSeconds = 1.5;
 
+/// Safety margin kept inside `seekableStart` once `bof-cached` is false
+/// (ring-buffer eviction active), so a backward seek near the left edge does
+/// not miss an advancing GOP boundary and trigger libmpv's fatal linear seek
+/// fallback (`Cannot seek backward in linear streams!`).
+const double kLiveSeekEvictionMarginSeconds = 4.0;
+
+/// Maximum time `_onPositionChanged` keeps holding a pending seek target
+/// before resynchronizing to libmpv's actual reported playback position.
+/// Evaluated on incoming position events (no timer).
+const Duration kLiveSeekPendingTimeout = Duration(seconds: 3);
+
 /// A cached window smaller than this is not useful for dragging/rewinding yet,
 /// so the timeshift progress bar stays hidden.
 const double kMinTimeshiftWindowSeconds = 2.0;
@@ -160,6 +171,7 @@ class LiveDemuxerCacheState {
     this.cacheDuration = 0,
     this.eof = false,
     this.idle = false,
+    this.bofCached = true,
   });
 
   final List<LiveSeekableRange> seekableRanges;
@@ -167,6 +179,7 @@ class LiveDemuxerCacheState {
   final double cacheDuration;
   final bool eof;
   final bool idle;
+  final bool bofCached;
 
   /// Deterministically picks the range containing [positionSeconds], falling
   /// back to the main continuous back-buffer segment (largest duration, then
@@ -245,6 +258,9 @@ class LiveDemuxerCacheState {
       cacheDuration: _asDouble(decoded['cache-duration']) ?? 0,
       eof: decoded['eof'] == true,
       idle: decoded['idle'] == true,
+      bofCached: decoded['bof-cached'] is bool
+          ? decoded['bof-cached'] as bool
+          : true,
     );
   }
 
@@ -301,6 +317,31 @@ class LiveTimeshiftWindow {
     return (seekableEnd - safeBehind)
         .clamp(seekableStart, seekableEnd)
         .toDouble();
+  }
+
+  /// Lower seek bound inside the live cache window. When ring-buffer eviction
+  /// is active (`bofCached == false`), keeps a bounded safety margin ahead of
+  /// the advancing `seekableStart` GOP boundary.
+  double safeSeekStart({required bool bofCached}) {
+    if (bofCached || cachedWindowSeconds <= kMinTimeshiftWindowSeconds) {
+      return seekableStart;
+    }
+    final margin = math.min(
+      kLiveSeekEvictionMarginSeconds,
+      cachedWindowSeconds * 0.15,
+    );
+    return (seekableStart + margin)
+        .clamp(seekableStart, seekableEnd)
+        .toDouble();
+  }
+
+  double safeTargetForProgress(double progress, {required bool bofCached}) {
+    final safeStart = safeSeekStart(bofCached: bofCached);
+    final span = seekableEnd > safeStart ? seekableEnd - safeStart : 0.0;
+    final fraction = progress.isFinite
+        ? progress.clamp(0.0, 1.0).toDouble()
+        : 0.0;
+    return safeStart + span * fraction;
   }
 
   double targetForProgress(double progress) {

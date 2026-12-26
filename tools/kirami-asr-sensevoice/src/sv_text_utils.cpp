@@ -55,9 +55,13 @@ void AppendUtf8(std::string& out, uint32_t cp) {
   }
 }
 
-bool IsCjkOrKana(uint32_t cp) {
+bool IsKana(uint32_t cp) {
   return (cp >= 0x3040 && cp <= 0x30FF) ||  // Hiragana + Katakana
-         (cp >= 0x31F0 && cp <= 0x31FF) ||  // Katakana Phonetic Extensions
+         (cp >= 0x31F0 && cp <= 0x31FF);    // Katakana Phonetic Extensions
+}
+
+bool IsCjkOrKana(uint32_t cp) {
+  return IsKana(cp) ||
          (cp >= 0x3400 && cp <= 0x4DBF) ||  // CJK Ext A
          (cp >= 0x4E00 && cp <= 0x9FFF) ||  // CJK Unified
          (cp >= 0xF900 && cp <= 0xFAFF) ||  // CJK Compatibility
@@ -286,6 +290,7 @@ SenseVoiceParsedText ParseAndNormalizeSenseVoice(
   out.reserve(stripped.size());
   size_t word_chars = 0;
   bool has_non_ascii_word = false;
+  bool has_kana = false;
   bool has_digit = false;
   for (size_t k = 0; k < cps.size(); ++k) {
     uint32_t cp = cps[k].cp;
@@ -299,6 +304,7 @@ SenseVoiceParsedText ParseAndNormalizeSenseVoice(
     } else {
       if (IsWordChar(cp)) {
         ++word_chars;
+        if (IsKana(cp)) has_kana = true;
         if (IsCjkOrKana(cp) || IsHangul(cp)) has_non_ascii_word = true;
         if (IsAsciiDigit(cp)) has_digit = true;
       }
@@ -312,7 +318,9 @@ SenseVoiceParsedText ParseAndNormalizeSenseVoice(
                           parsed.event != "<|Event_UNK|>";
   bool single_isolated_latin =
       word_chars == 1 && !has_non_ascii_word && !has_digit;
+  bool single_isolated_kana = word_chars == 1 && has_kana;
   if (parsed.lang == "<|nospeech|>" || word_chars == 0 ||
+      single_isolated_kana ||
       (non_speech_event && word_chars <= 3) ||
       (single_isolated_latin && parsed.event != "<|Speech|>")) {
     parsed.is_non_speech = true;

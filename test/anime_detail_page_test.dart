@@ -9,6 +9,7 @@ import 'package:bilipure/features/anime/models/bangumi_character_detail.dart';
 import 'package:bilipure/features/anime/state/anime_providers.dart';
 import 'package:bilipure/features/anime/ui/anime_detail_page.dart';
 import 'package:bilipure/features/anime/ui/character_detail_page.dart';
+import 'package:bilipure/ui/widgets/bili_network_image.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -408,6 +409,132 @@ void main() {
       expect(find.textContaining('160cm', findRichText: true), findsOneWidget);
       expect(find.text('未知'), findsNothing);
       expect(find.byType(BackdropFilter), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('character avatars align to topCenter to keep heads visible', (
+    tester,
+  ) async {
+    await _pump(
+      tester,
+      const AnimeSubjectDetail(
+        id: 'bangumi:1',
+        title: '测试番',
+        coverUrl: '',
+        summary: '',
+        characters: [
+          AnimeCharacter(
+            id: 1,
+            name: '佐藤こはる',
+            role: '主角',
+            avatarUrl: 'https://lain.bgm.tv/pic/crt/m/12/34/1.jpg',
+            cvName: '伊藤美来',
+          ),
+        ],
+        metadataSource: 'bangumi',
+      ),
+    );
+    final avatarFinder = find.byWidgetPredicate(
+      (widget) =>
+          widget is BiliNetworkImage &&
+          widget.url == 'https://lain.bgm.tv/pic/crt/m/12/34/1.jpg',
+    );
+    final avatarImage = tester.widget<BiliNetworkImage>(avatarFinder);
+    expect(avatarImage.alignment, Alignment.topCenter);
+    final renderedImage = tester.widget<Image>(
+      find.descendant(of: avatarFinder, matching: find.byType(Image)),
+    );
+    expect(renderedImage.alignment, Alignment.topCenter);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('tags are static display chips while +N expands and collapses', (
+    tester,
+  ) async {
+    final manyTags = [for (var i = 1; i <= 12; i++) '标签$i'];
+    await _pump(
+      tester,
+      AnimeSubjectDetail(
+        id: 'bangumi:2',
+        title: '测试番',
+        coverUrl: '',
+        summary: '',
+        tags: manyTags,
+        metadataSource: 'bangumi',
+      ),
+    );
+
+    expect(find.text('标签1'), findsOneWidget);
+    expect(find.text('标签11'), findsNothing);
+    expect(find.text('+2'), findsOneWidget);
+    expect(
+      find.ancestor(of: find.text('标签1'), matching: find.byType(InkWell)),
+      findsNothing,
+    );
+
+    // Tapping a tag does not open any source picker / dialog.
+    await tester.tap(find.text('标签1'));
+    await tester.pumpAndSettle();
+    expect(find.byType(Dialog), findsNothing);
+
+    // Expanding/collapsing hidden tags still works.
+    await tester.tap(find.text('+2'));
+    await tester.pumpAndSettle();
+    expect(find.text('标签11'), findsOneWidget);
+    expect(find.text('标签12'), findsOneWidget);
+    expect(find.text('收起'), findsOneWidget);
+
+    await tester.tap(find.text('收起'));
+    await tester.pumpAndSettle();
+    expect(find.text('标签11'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'full staff dialog separates core and production sections and filters cleanly',
+    (tester) async {
+      await _pump(tester, _staffDetail(), size: const Size(1100, 820));
+
+      final button = find.text('完整名单 (11)');
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+
+      expect(find.text('核心主创'), findsOneWidget);
+      expect(find.text('制作阵容'), findsOneWidget);
+      expect(find.byType(BackdropFilter), findsNothing);
+
+      final search = find.byKey(const Key('staff-dialog-search'));
+      expect(search, findsOneWidget);
+
+      await tester.enterText(search, '原画B');
+      await tester.pumpAndSettle();
+      final listScope = find.descendant(
+        of: find.byType(Dialog),
+        matching: find.byType(SingleChildScrollView),
+      );
+      expect(find.text('核心主创'), findsNothing);
+      expect(find.text('制作阵容'), findsOneWidget);
+      expect(
+        find.descendant(of: listScope, matching: find.text('原画')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: listScope, matching: find.text('原画B')),
+        findsOneWidget,
+      );
+      expect(find.text('摄影'), findsNothing);
+
+      await tester.enterText(search, '不存在的人名');
+      await tester.pumpAndSettle();
+      expect(find.text('未找到匹配的职位或人名'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('清空'));
+      await tester.pumpAndSettle();
+      expect(find.text('核心主创'), findsOneWidget);
+      expect(find.text('摄影'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

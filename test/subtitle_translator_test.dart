@@ -109,6 +109,9 @@ void main() {
       shouldSkipSubtitleTranslation('今天打一局 CS2 rank match', sourceLang: 'auto'),
       isFalse,
     );
+    expect(shouldSkipSubtitleTranslation('い', sourceLang: 'ja'), isTrue);
+    expect(shouldSkipSubtitleTranslation('あ！', sourceLang: 'auto'), isTrue);
+    expect(shouldSkipSubtitleTranslation('はい', sourceLang: 'ja'), isFalse);
   });
 
   test('cleans think tags, control tokens, and outer quotes', () {

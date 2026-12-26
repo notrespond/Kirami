@@ -39,6 +39,17 @@ class _BangumiFollowCardState extends ConsumerState<BangumiFollowCard> {
     final cs = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final item = widget.item;
+    final bg = dark
+        ? Colors.white.withValues(alpha: _hovered ? 0.08 : 0.04)
+        : (_hovered ? cs.surfaceContainerHigh : cs.surfaceContainerLow);
+    final border = _hovered
+        ? cs.primary.withValues(alpha: 0.38)
+        : (dark
+              ? Colors.white.withValues(alpha: 0.07)
+              : Colors.black.withValues(alpha: 0.06));
+    final subtitle = item.seasonType == 4
+        ? '国创 · ${item.progressText}'
+        : item.progressText;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: _enter,
@@ -47,34 +58,57 @@ class _BangumiFollowCardState extends ConsumerState<BangumiFollowCard> {
         behavior: HitTestBehavior.opaque,
         onTap: widget.onTap,
         child: MediaCardSurface(
-          padding: const EdgeInsets.all(8),
+          padding: const EdgeInsets.all(7),
           decoration: BoxDecoration(
-            color: _hovered ? cs.surfaceContainer : cs.surfaceContainerLow,
+            color: bg,
             borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              width: 1,
-              color: _hovered
-                  ? cs.primary.withValues(alpha: 0.45)
-                  : dark
-                  ? Colors.white.withValues(alpha: 0.06)
-                  : cs.outlineVariant,
-            ),
+            border: Border.all(width: 1, color: border),
           ),
           child: Row(
             children: [
               ClipRRect(
-                borderRadius: BorderRadius.circular(7),
+                borderRadius: BorderRadius.circular(8),
                 child: SizedBox(
-                  width: 64,
-                  height: 85,
-                  child: RepaintBoundary(
-                    child: BiliNetworkImage(
-                      url: item.coverUrl,
-                      fit: BoxFit.cover,
-                      memCacheWidth: 128,
-                      preset: BiliImagePreset.bangumiPoster,
-                      fallback: ColoredBox(color: cs.surfaceContainerHigh),
-                    ),
+                  width: 56,
+                  height: 74,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      RepaintBoundary(
+                        child: BiliNetworkImage(
+                          url: item.coverUrl,
+                          fit: BoxFit.cover,
+                          memCacheWidth: 128,
+                          preset: BiliImagePreset.bangumiPoster,
+                          fallback: ColoredBox(color: cs.surfaceContainerHigh),
+                        ),
+                      ),
+                      IgnorePointer(
+                        child: AnimatedOpacity(
+                          opacity: _hovered ? 1 : 0,
+                          duration: const Duration(milliseconds: 160),
+                          curve: Curves.easeOutCubic,
+                          child: ColoredBox(
+                            color: Colors.black.withValues(alpha: 0.38),
+                            child: Center(
+                              child: Container(
+                                width: 28,
+                                height: 28,
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.56),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(
+                                  Icons.play_arrow_rounded,
+                                  color: Colors.white,
+                                  size: 18,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -84,67 +118,35 @@ class _BangumiFollowCardState extends ConsumerState<BangumiFollowCard> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Row(
-                      children: [
-                        Container(
-                          height: 15,
-                          padding: const EdgeInsets.symmetric(horizontal: 5),
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            color: cs.primary.withValues(alpha: 0.13),
-                            borderRadius: BorderRadius.circular(3),
-                          ),
-                          child: Text(
-                            item.categoryLabel,
-                            style: TextStyle(
-                              color: cs.primary,
-                              fontSize: 8.5,
-                              height: 1,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 5),
                     Text(
                       item.title,
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: cs.onSurface,
                         fontSize: 12.5,
+                        height: 1.3,
                         fontWeight: FontWeight.w500,
                       ),
                     ),
                     const SizedBox(height: 5),
                     Text(
-                      item.progressText,
+                      subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: cs.primary,
-                        fontSize: 10.5,
+                        color: _hovered
+                            ? cs.primary
+                            : cs.onSurfaceVariant.withValues(alpha: 0.88),
+                        fontSize: 11,
+                        height: 1.2,
                         fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
                   ],
                 ),
               ),
-              const SizedBox(width: 8),
-              Container(
-                width: 32,
-                height: 32,
-                decoration: BoxDecoration(
-                  color: cs.primary,
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(
-                  Icons.play_arrow_rounded,
-                  color: cs.onPrimary,
-                  size: 19,
-                ),
-              ),
+              const SizedBox(width: 4),
             ],
           ),
         ),

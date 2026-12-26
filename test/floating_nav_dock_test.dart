@@ -160,12 +160,15 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    final theme = AppTheme.build(Brightness.dark);
     final surface = tester.widget<Container>(
       find.byKey(const Key('nav-rail-surface')),
     );
     expect(
       (surface.decoration! as BoxDecoration).color,
-      const Color(0xFF141418),
+      theme.colorScheme.surfaceContainerLow.withValues(
+        alpha: AppTheme.darkSurfaceGlowOpacity,
+      ),
     );
 
     final dividerFinder = find.byKey(const Key('nav-rail-divider'));

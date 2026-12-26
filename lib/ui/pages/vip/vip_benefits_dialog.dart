@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:dio/dio.dart';
@@ -10,6 +9,7 @@ import '../../../core/constants/api_constants.dart';
 import '../../../core/content/vip_privilege_service.dart';
 import '../../../core/network/api_exception.dart';
 import '../../../core/router/kirami_page_transitions.dart';
+import '../../../core/webview/in_app_link_policy.dart';
 import '../../../core/widgets/pili_toast.dart';
 import '../../../models/account.dart';
 import '../../../models/vip_privilege.dart';
@@ -214,12 +214,7 @@ class _VipBenefitsDialogState extends ConsumerState<VipBenefitsDialog> {
       return;
     }
     try {
-      await Process.start('cmd', [
-        '/c',
-        'start',
-        '',
-        ApiConstants.vipCenter,
-      ], runInShell: true);
+      await launchExternalBrowserUrl(ApiConstants.vipCenter);
     } catch (_) {
       if (!mounted) return;
       PiliToast.show(context, '无法打开浏览器，请手动访问 B 站大会员中心');

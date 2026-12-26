@@ -12,6 +12,13 @@ class AccountCacheStore {
   AccountCacheStore({this.directory});
 
   final Directory? directory;
+  Future<void> _queue = Future<void>.value();
+
+  Future<T> _serialized<T>(Future<T> Function() action) {
+    final next = _queue.catchError((Object _) {}).then((_) => action());
+    _queue = next.then((_) {}, onError: (Object _) {});
+    return next;
+  }
 
   Future<File> _file() async {
     final root = directory ?? await AppStorage.resolveRoot();
@@ -35,24 +42,23 @@ class AccountCacheStore {
     }
   }
 
-  Future<void> save(Account account) async {
+  Future<void> save(Account account) => _serialized(() async {
     try {
       final file = await _file();
-      final temp = File('${file.path}.tmp');
-      await temp.writeAsString(jsonEncode(account.toJson()), flush: true);
-      if (await file.exists()) await file.delete();
-      await temp.rename(file.path);
+      await AppStorage.writeFileAtomically(file, jsonEncode(account.toJson()));
     } catch (_) {
       // The cache is best-effort; failing to persist must not block auth.
     }
-  }
+  });
 
-  Future<void> clear() async {
+  Future<void> clear() => _serialized(() async {
     try {
       final file = await _file();
-      if (await file.exists()) await file.delete();
+      if (await file.exists()) {
+        await AppStorage.retryFileSystem(() => file.delete());
+      }
     } catch (_) {
       // Ignore cleanup failures.
     }
-  }
+  });
 }

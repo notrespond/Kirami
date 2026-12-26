@@ -148,6 +148,113 @@ void main() {
     expect(ready.deviceName, 'RTX 4050 Laptop GPU');
   });
 
+  test('encodes lookahead commands and parses cue/horizon/capabilities', () {
+    final start = jsonDecode(
+      encodeAsrStart(
+        epoch: 1,
+        pid: 42,
+        modelDir: r'C:\sv',
+        threads: 2,
+        mode: 'lookahead',
+        mediaUrl: 'https://cdn.example/a.m4s',
+        backupUrl: 'https://cdn2.example/a.m4s',
+        libmpvPath: r'C:\app\libmpv-2.dll',
+        userAgent: 'UA',
+        referer: 'https://www.bilibili.com/',
+        cookie: 'SESSDATA=abc',
+        headers: ['Origin: https://www.bilibili.com'],
+        startMs: 12000,
+        lookaheadMs: 25000,
+      ),
+    ) as Map<String, dynamic>;
+    expect(start['mode'], 'lookahead');
+    expect(start['mediaUrl'], 'https://cdn.example/a.m4s');
+    expect(start['backupUrl'], 'https://cdn2.example/a.m4s');
+    expect(start['libmpvPath'], r'C:\app\libmpv-2.dll');
+    expect(start['startMs'], 12000);
+    expect(start['lookaheadMs'], 25000);
+    expect(start['headers'], ['Origin: https://www.bilibili.com']);
+
+    expect(
+      jsonDecode(encodeAsrPlayback(epoch: 2, positionMs: 5000, paused: true)),
+      {'type': 'playback', 'epoch': 2, 'positionMs': 5000, 'paused': true},
+    );
+    expect(
+      jsonDecode(
+        encodeAsrPlayback(
+          epoch: 2,
+          positionMs: 5000,
+          paused: false,
+          lookaheadMs: 50000,
+        ),
+      ),
+      {
+        'type': 'playback',
+        'epoch': 2,
+        'positionMs': 5000,
+        'paused': false,
+        'lookaheadMs': 50000,
+      },
+    );
+    expect(
+      jsonDecode(encodeAsrSeek(epoch: 3, positionMs: 45000)),
+      {'type': 'seek', 'epoch': 3, 'positionMs': 45000},
+    );
+
+    final ready = parseAsrEventLine(
+      jsonEncode({
+        'type': 'ready',
+        'epoch': 1,
+        'mode': 'lookahead',
+        'capabilities': ['lookahead'],
+      }),
+    ) as AsrReadyEvent;
+    expect(ready.mode, 'lookahead');
+    expect(ready.supportsLookahead, isTrue);
+
+    final cue = parseAsrEventLine(
+      jsonEncode({
+        'type': 'cue',
+        'epoch': 1,
+        'seq': 3,
+        'sentenceId': 2,
+        'startMs': 1500,
+        'endMs': 4800,
+        'text': 'Hello world',
+        'lang': 'en',
+      }),
+    ) as AsrCueEvent;
+    expect(cue.startMs, 1500);
+    expect(cue.endMs, 4800);
+    expect(cue.text, 'Hello world');
+    expect(cue.lang, 'en');
+
+    final horizon = parseAsrEventLine(
+      jsonEncode({
+        'type': 'horizon',
+        'epoch': 1,
+        'decodedMs': 24000,
+        'inferredMs': 18500,
+        'eof': true,
+      }),
+    ) as AsrHorizonEvent;
+    expect(horizon.decodedMs, 24000);
+    expect(horizon.inferredMs, 18500);
+    expect(horizon.eof, isTrue);
+
+    final backend = parseAsrEventLine(
+      jsonEncode({
+        'type': 'backend',
+        'epoch': 2,
+        'backend': 'cpu',
+        'deviceName': 'CPU Fallback',
+      }),
+    ) as AsrBackendEvent;
+    expect(backend.epoch, 2);
+    expect(backend.backend, 'cpu');
+    expect(backend.deviceName, 'CPU Fallback');
+  });
+
   test('parses legacy manifest without profiles and dual-profile manifest', () {
     const sha =
         'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';

@@ -967,6 +967,7 @@ void main() {
       await tester.tap(find.byKey(const Key('player-subtitle')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
 
       final panel = find.byKey(const Key('subtitle-menu-panel'));
       expect(panel, findsOneWidget);
@@ -1103,6 +1104,7 @@ void main() {
       await tester.tap(find.byKey(const Key('player-subtitle')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
       await tester.tap(find.byKey(const Key('subtitle-track-local-live')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
@@ -1554,6 +1556,322 @@ void main() {
       expect(find.text('今天天气非常好'), findsOneWidget);
       await controller.disable(owner: owner);
       await tester.pump();
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'CC GPU micro-bar shows lookahead buffer status and fallback tag',
+    (tester) async {
+      final manager = FakePluginManager(gpuInstalledValue: true);
+      final children = <FakeAsrChildProcess>[];
+      final sidecar = LocalAsrSidecar(
+        processStarter: (_, _) async {
+          final child = FakeAsrChildProcess(id: 3100 + children.length);
+          children.add(child);
+          return child;
+        },
+        jobAttacher: (_) => FakeAsrJobHandle(),
+      );
+      final controller = LocalAsrController(
+        manager: manager,
+        sidecar: sidecar,
+        libmpvPathResolver: () => r'C:\app\libmpv-2.dll',
+      );
+      addTearDown(() {
+        controller.dispose();
+        manager.dispose();
+      });
+      final owner = Object();
+      controller.setLookaheadSource(
+        owner,
+        const AsrLookaheadSource(mediaUrl: 'https://cdn.example/a.m4s'),
+      );
+      await controller.activate(
+        owner: owner,
+        targetPid: 42,
+        profile: AsrProfileId.sensevoiceMultiVulkan,
+      );
+      await settleAsr(tester);
+      children.first.emitReady(
+        epoch: 1,
+        backend: 'vulkan',
+        mode: 'lookahead',
+        capabilities: const ['lookahead'],
+      );
+      await settleAsr(tester);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.build(Brightness.dark),
+          home: Scaffold(
+            body: Center(
+              child: SubtitleMenuPanel(
+                videoSession: null,
+                localAsr: controller,
+                pluginManager: manager,
+                owner: owner,
+                threads: 2,
+                onClose: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Vulkan · 预读中'), findsOneWidget);
+
+      children.first.emitHorizon(epoch: 1, decodedMs: 24000, inferredMs: 22500);
+      await settleAsr(tester);
+      expect(find.text('Vulkan · +22s'), findsOneWidget);
+
+      children.first.emitHorizon(
+        epoch: 1,
+        decodedMs: 30000,
+        inferredMs: 30000,
+        eof: true,
+      );
+      await settleAsr(tester);
+      expect(find.text('Vulkan · 已预读完'), findsOneWidget);
+
+      final backendText = tester.widget<Text>(
+        find.byKey(const Key('subtitle-sensevoice-backend')),
+      );
+      expect(
+        backendText.style?.fontFeatures,
+        contains(const FontFeature.tabularFigures()),
+      );
+
+      children.first.emitError(
+        code: 'LOOKAHEAD_OPEN_FAILED',
+        epoch: 1,
+        fatal: true,
+      );
+      await settleAsr(tester);
+      children[1].emitReady(epoch: 2, backend: 'vulkan');
+      await settleAsr(tester);
+      expect(find.text('Vulkan · 实时'), findsOneWidget);
+      await controller.disable(owner: owner);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'CC CPU status bar shows lookahead buffer progress and fallback tag',
+    (tester) async {
+      final manager = FakePluginManager(installedValue: true);
+      final children = <FakeAsrChildProcess>[];
+      final sidecar = LocalAsrSidecar(
+        processStarter: (_, _) async {
+          final child = FakeAsrChildProcess(id: 3200 + children.length);
+          children.add(child);
+          return child;
+        },
+        jobAttacher: (_) => FakeAsrJobHandle(),
+      );
+      final controller = LocalAsrController(
+        manager: manager,
+        sidecar: sidecar,
+        libmpvPathResolver: () => r'C:\app\libmpv-2.dll',
+      );
+      addTearDown(() {
+        controller.dispose();
+        manager.dispose();
+      });
+      final owner = Object();
+      controller.setLookaheadSource(
+        owner,
+        const AsrLookaheadSource(mediaUrl: 'https://cdn.example/cpu.m4s'),
+      );
+      await controller.activate(
+        owner: owner,
+        targetPid: 42,
+        profile: AsrProfileId.zipformerZhEnCpu,
+      );
+      await settleAsr(tester);
+      children.first.emitReady(
+        epoch: 1,
+        backend: 'cpu',
+        mode: 'lookahead',
+        capabilities: const ['lookahead'],
+      );
+      await settleAsr(tester);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.build(Brightness.dark),
+          home: Scaffold(
+            body: Center(
+              child: SubtitleMenuPanel(
+                videoSession: null,
+                localAsr: controller,
+                pluginManager: manager,
+                owner: owner,
+                threads: 2,
+                onClose: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('CPU · 预读中'), findsOneWidget);
+      children.first.emitHorizon(epoch: 1, decodedMs: 20000, inferredMs: 18500);
+      await settleAsr(tester);
+      expect(find.text('CPU · +18s'), findsOneWidget);
+      final statusText = tester.widget<Text>(
+        find.byKey(const Key('subtitle-cpu-lookahead-status')),
+      );
+      expect(
+        statusText.style?.fontFeatures,
+        contains(const FontFeature.tabularFigures()),
+      );
+      children.first.emitError(
+        code: 'LOOKAHEAD_OPEN_FAILED',
+        epoch: 1,
+        fatal: true,
+      );
+      await settleAsr(tester);
+      children[1].emitReady(epoch: 2, backend: 'cpu');
+      await settleAsr(tester);
+      expect(find.text('CPU · 实时'), findsOneWidget);
+      await controller.disable(owner: owner);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'CC menu aligns panel, rows, and non-scrolling online track to integer physical pixels at 125% DPR',
+    (tester) async {
+      final loader = FontLoader('HarmonyOSSansSC')
+        ..addFont(rootBundle.load('assets/fonts/HarmonyOS_Sans_SC_Regular.ttf'))
+        ..addFont(rootBundle.load('assets/fonts/HarmonyOS_Sans_SC_Medium.ttf'));
+      await loader.load();
+
+      const dpr = 1.25;
+      tester.view.physicalSize = const Size(1600, 900);
+      tester.view.devicePixelRatio = dpr;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const zhTrack = BiliSubtitleTrack(
+        id: 1,
+        lan: 'zh-CN',
+        lanDoc: '中文',
+        subtitleUrl: 'https://example.com/zh.json',
+      );
+      final service = _StubPlaybackService(const {});
+      addTearDown(() => service.client.close());
+      final session = PlayerSession(service: service);
+      addTearDown(session.dispose);
+      session.subtitles.setTracks(const [zhTrack], loginRequiredForAi: false);
+      await session.subtitles.selectPrimary(zhTrack, persist: false);
+      final harness = _Harness(installed: true, gpuInstalled: true);
+      addTearDown(harness.dispose);
+
+      final playerBoxKey = GlobalKey();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.build(Brightness.dark),
+          home: Scaffold(
+            body: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    flex: 68,
+                    child: Column(
+                      children: [
+                        const SizedBox(height: 47.4),
+                        ClipRRect(
+                          key: playerBoxKey,
+                          borderRadius: BorderRadius.circular(16),
+                          child: AspectRatio(
+                            aspectRatio: 16 / 9,
+                            child: FloatingGlassPlayerDock(
+                              session: session,
+                              playerBoxKey: playerBoxKey,
+                              localAsrController: harness.controller,
+                              localAsrPluginManager: harness.manager,
+                              localAsrThreads: 2,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 20),
+                  const Expanded(flex: 32, child: SizedBox.shrink()),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('player-subtitle')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+
+      final menu = find.byKey(const Key('subtitle-menu-panel'));
+      expect(menu, findsOneWidget);
+      // Single non-scrolling track must not be wrapped in an offscreen ShaderMask.
+      expect(
+        find.byKey(const Key('subtitle-online-scroll-mask')),
+        findsNothing,
+      );
+
+      final misalignments = <String>[];
+      void checkPixel(double logical, String label) {
+        final px = logical * dpr;
+        if ((px - px.roundToDouble()).abs() >= 1e-5) {
+          misalignments.add('$label=$logical (${px.toStringAsFixed(4)}px)');
+        }
+      }
+
+      void auditCurrent(String stateTag) {
+        final menuRect = tester.getRect(menu);
+        checkPixel(menuRect.left, '$stateTag.menu.left');
+        checkPixel(menuRect.top, '$stateTag.menu.top');
+        checkPixel(menuRect.bottom, '$stateTag.menu.bottom');
+        for (final key in const [
+          Key('subtitle-track-off'),
+          Key('subtitle-track-local-live'),
+          Key('subtitle-track-local-sensevoice'),
+          ValueKey('subtitle-track-zh-CN'),
+        ]) {
+          final r = tester.getRect(find.byKey(key));
+          checkPixel(r.left, '$stateTag.${key.toString()}.left');
+          checkPixel(r.top, '$stateTag.${key.toString()}.top');
+        }
+        for (final label in const [
+          '关闭字幕',
+          '轻量实时字幕',
+          '精准实时字幕',
+          '中文',
+        ]) {
+          final r = tester.getRect(
+            find.descendant(of: menu, matching: find.text(label)),
+          );
+          checkPixel(r.left, '$stateTag.text[$label].left');
+          checkPixel(r.top, '$stateTag.text[$label].top');
+        }
+      }
+
+      auditCurrent('zh');
+      // Now activate GPU track (matches screenshot 2 with subpanel above 中文).
+      await tester.tap(find.byKey(const Key('subtitle-track-local-sensevoice')));
+      await settleAsr(tester);
+      await tester.pump(const Duration(milliseconds: 200));
+      auditCurrent('gpu');
+
+      expect(
+        misalignments,
+        isEmpty,
+        reason: 'Misaligned CC menu @ DPR $dpr: ${misalignments.join(', ')}',
+      );
       expect(tester.takeException(), isNull);
     },
   );

@@ -34,19 +34,25 @@ class _ActiveCaptchaRequest {
   final PasswordAuthService service;
 }
 
-Future<bool?> showQrLogin(BuildContext context) => showDialog<bool>(
+Future<bool?> showQrLogin(
+  BuildContext context, {
+  bool isAddingAccount = false,
+}) => showDialog<bool>(
   context: context,
   barrierDismissible: false,
-  builder: (_) => const QrLoginDialog(),
+  builder: (_) => QrLoginDialog(isAddingAccount: isAddingAccount),
 );
 
 class QrLoginDialog extends ConsumerStatefulWidget {
   const QrLoginDialog({
     super.key,
+    this.isAddingAccount = false,
     @visibleForTesting this.passwordServiceOverride,
     @visibleForTesting this.captchaBackendFactoryOverride,
     @visibleForTesting this.captchaServerOverride,
   });
+
+  final bool isAddingAccount;
 
   @visibleForTesting
   final PasswordAuthService? passwordServiceOverride;
@@ -62,12 +68,10 @@ class QrLoginDialog extends ConsumerStatefulWidget {
 }
 
 class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
-  var _smsPanelKey = GlobalKey<PasswordLoginPanelState>();
-  var _passwordPanelKey = GlobalKey<PasswordLoginPanelState>();
+  var _formPanelKey = GlobalKey<PasswordLoginPanelState>();
   final _captchaOverlayKey = GlobalKey<CaptchaOverlayState>();
   int _qrVisit = 0;
-  int _smsVisit = 0;
-  int _passwordVisit = 0;
+  int _formVisit = 0;
 
   QrLoginController? _controller;
   Object? _error;
@@ -75,6 +79,7 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
   int _attempt = 0;
   Timer? _initializationTimer;
   _LoginTab _tab = _LoginTab.qr;
+  int _tabDirection = 1;
   _ActiveCaptchaRequest? _activeCaptcha;
 
   CaptchaLocalServer get _captchaServer =>
@@ -83,16 +88,12 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
   bool get _allowDesktopAuthTabs =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
 
-  PasswordLoginPanelState? get _currentFormPanel => switch (_tab) {
-    _LoginTab.sms => _smsPanelKey.currentState,
-    _LoginTab.password => _passwordPanelKey.currentState,
-    _LoginTab.qr => null,
-  };
+  PasswordLoginPanelState? get _currentFormPanel =>
+      _tab == _LoginTab.qr ? null : _formPanelKey.currentState;
 
   bool get _isCommitting =>
       (_controller?.committing ?? false) ||
-      (_smsPanelKey.currentState?.isCommitting ?? false) ||
-      (_passwordPanelKey.currentState?.isCommitting ?? false);
+      (_formPanelKey.currentState?.isCommitting ?? false);
 
   @override
   void initState() {
@@ -162,8 +163,11 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
     }
   }
 
+  bool _disposing = false;
+
   @override
   void dispose() {
+    _disposing = true;
     _attempt++;
     _initializationTimer?.cancel();
     _cancelActiveCaptcha();
@@ -218,7 +222,7 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
     if (active != null) {
       _currentFormPanel?.cancelOngoingVerification();
     }
-    if (mounted && _activeCaptcha != null) {
+    if (!_disposing && mounted && _activeCaptcha != null) {
       setState(() => _activeCaptcha = null);
     }
   }
@@ -234,14 +238,14 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
       _controller?.resumePolling();
     }
     setState(() {
+      _tabDirection = activeTab.index > _tab.index ? 1 : -1;
+      final enteringFormFromQr =
+          _tab == _LoginTab.qr && activeTab != _LoginTab.qr;
       if (activeTab == _LoginTab.qr) {
         _qrVisit++;
-      } else if (activeTab == _LoginTab.sms) {
-        _smsVisit++;
-        _smsPanelKey = GlobalKey<PasswordLoginPanelState>();
-      } else if (activeTab == _LoginTab.password) {
-        _passwordVisit++;
-        _passwordPanelKey = GlobalKey<PasswordLoginPanelState>();
+      } else if (enteringFormFromQr) {
+        _formVisit++;
+        _formPanelKey = GlobalKey<PasswordLoginPanelState>();
       }
       _tab = activeTab;
     });
@@ -289,6 +293,17 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
         ? math.min(448.0, math.max(320.0, screenSize.width - 32))
         : math.min(400.0, math.max(280.0, screenSize.width - 48));
     final captcha = _activeCaptcha;
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final tabKey = activeTab == _LoginTab.qr
+        ? ValueKey('qr-login-tab-$_qrVisit')
+        : ValueKey('auth-form-tab-$_formVisit');
+    final titleText = widget.isAddingAccount
+        ? '添加哔哩哔哩账号'
+        : switch (activeTab) {
+            _LoginTab.qr => '哔哩哔哩扫码登录',
+            _LoginTab.sms => '哔哩哔哩短信登录',
+            _LoginTab.password => '哔哩哔哩密码登录',
+          };
 
     return CallbackShortcuts(
       bindings: {
@@ -331,27 +346,64 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
                           children: [
                             Row(
                               children: [
-                                Icon(
-                                  switch (activeTab) {
-                                    _LoginTab.qr =>
-                                      Icons.qr_code_scanner_rounded,
-                                    _LoginTab.sms => Icons.sms_outlined,
-                                    _LoginTab.password =>
-                                      Icons.lock_outline_rounded,
-                                  },
-                                  color: scheme.primary,
+                                AnimatedSwitcher(
+                                  duration: disableAnimations
+                                      ? Duration.zero
+                                      : const Duration(milliseconds: 180),
+                                  switchInCurve: Curves.easeOutCubic,
+                                  switchOutCurve: Curves.easeInCubic,
+                                  transitionBuilder: (child, anim) =>
+                                      FadeTransition(
+                                        opacity: anim,
+                                        child: ScaleTransition(
+                                          scale: Tween<double>(
+                                            begin: 0.88,
+                                            end: 1.0,
+                                          ).animate(anim),
+                                          child: child,
+                                        ),
+                                      ),
+                                  child: Icon(
+                                    switch (activeTab) {
+                                      _LoginTab.qr =>
+                                        Icons.qr_code_scanner_rounded,
+                                      _LoginTab.sms => Icons.sms_outlined,
+                                      _LoginTab.password =>
+                                        Icons.lock_outline_rounded,
+                                    },
+                                    key: ValueKey(activeTab),
+                                    color: scheme.primary,
+                                  ),
                                 ),
                                 const SizedBox(width: 10),
                                 Expanded(
-                                  child: Text(
-                                    switch (activeTab) {
-                                      _LoginTab.qr => '哔哩哔哩扫码登录',
-                                      _LoginTab.sms => '哔哩哔哩短信登录',
-                                      _LoginTab.password => '哔哩哔哩密码登录',
-                                    },
-                                    style: const TextStyle(
-                                      fontSize: 17,
-                                      fontWeight: FontWeight.w500,
+                                  child: AnimatedSwitcher(
+                                    duration: disableAnimations
+                                        ? Duration.zero
+                                        : const Duration(milliseconds: 180),
+                                    switchInCurve: Curves.easeOutCubic,
+                                    switchOutCurve: Curves.easeInCubic,
+                                    layoutBuilder:
+                                        (currentChild, previousChildren) =>
+                                            Stack(
+                                              alignment: Alignment.centerLeft,
+                                              children: [
+                                                ...previousChildren,
+                                                ?currentChild,
+                                              ],
+                                            ),
+                                    transitionBuilder: (child, anim) =>
+                                        FadeTransition(
+                                          opacity: anim,
+                                          child: child,
+                                        ),
+                                    child: Text(
+                                      titleText,
+                                      key: ValueKey(titleText),
+                                      style: const TextStyle(
+                                        fontSize: 17,
+                                        fontWeight: FontWeight.w500,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -362,6 +414,19 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
                                 ),
                               ],
                             ),
+                            if (widget.isAddingAccount) ...[
+                              const SizedBox(height: 6),
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  '当前账号会保留在本地，登录后可在账号资料卡随时切换',
+                                  style: TextStyle(
+                                    color: scheme.onSurfaceVariant,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                            ],
                             if (showSwitcher) ...[
                               const SizedBox(height: 14),
                               _LoginModeSwitcher(
@@ -372,11 +437,15 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
                             const SizedBox(height: 16),
                             ClipRect(
                               child: AnimatedSize(
-                                duration: const Duration(milliseconds: 220),
+                                duration: disableAnimations
+                                    ? Duration.zero
+                                    : const Duration(milliseconds: 220),
                                 curve: Curves.easeOutCubic,
                                 alignment: Alignment.topCenter,
                                 child: AnimatedSwitcher(
-                                  duration: const Duration(milliseconds: 200),
+                                  duration: disableAnimations
+                                      ? Duration.zero
+                                      : const Duration(milliseconds: 240),
                                   switchInCurve: Curves.easeOutCubic,
                                   switchOutCurve: Curves.easeInCubic,
                                   layoutBuilder:
@@ -393,56 +462,52 @@ class _QrLoginDialogState extends ConsumerState<QrLoginDialog> {
                                           ?currentChild,
                                         ],
                                       ),
-                                  transitionBuilder: (child, anim) =>
-                                      FadeTransition(
-                                        opacity: anim,
+                                  transitionBuilder: (child, anim) {
+                                    if (disableAnimations) return child;
+                                    final isIncoming = child.key == tabKey;
+                                    final dx = isIncoming
+                                        ? 0.08 * _tabDirection
+                                        : -0.08 * _tabDirection;
+                                    return FadeTransition(
+                                      opacity: anim,
+                                      child: SlideTransition(
+                                        position: Tween<Offset>(
+                                          begin: Offset(dx, 0),
+                                          end: Offset.zero,
+                                        ).animate(anim),
                                         child: child,
                                       ),
-                                  child: switch (activeTab) {
-                                    _LoginTab.qr => RepaintBoundary(
-                                      key: ValueKey('qr-login-tab-$_qrVisit'),
-                                      child: _buildQrBody(
-                                        scheme,
-                                        controller,
-                                        status,
-                                        failed,
-                                      ),
-                                    ),
-                                    _LoginTab.sms => RepaintBoundary(
-                                      key: ValueKey('sms-login-tab-$_smsVisit'),
-                                      child: PasswordLoginPanel(
-                                        key: _smsPanelKey,
-                                        mode: DesktopAuthMode.sms,
-                                        serviceOverride:
-                                            widget.passwordServiceOverride,
-                                        isCaptchaActive: () =>
-                                            _activeCaptcha != null,
-                                        onRequestCaptcha: _requestCaptcha,
-                                        onSuccess: _onDesktopAuthSuccess,
-                                        onSwitchToQr: () =>
-                                            _selectTab(_LoginTab.qr),
-                                        onCancelRequested: _handleEscOrClose,
-                                      ),
-                                    ),
-                                    _LoginTab.password => RepaintBoundary(
-                                      key: ValueKey(
-                                        'password-login-tab-$_passwordVisit',
-                                      ),
-                                      child: PasswordLoginPanel(
-                                        key: _passwordPanelKey,
-                                        mode: DesktopAuthMode.password,
-                                        serviceOverride:
-                                            widget.passwordServiceOverride,
-                                        isCaptchaActive: () =>
-                                            _activeCaptcha != null,
-                                        onRequestCaptcha: _requestCaptcha,
-                                        onSuccess: _onDesktopAuthSuccess,
-                                        onSwitchToQr: () =>
-                                            _selectTab(_LoginTab.qr),
-                                        onCancelRequested: _handleEscOrClose,
-                                      ),
-                                    ),
+                                    );
                                   },
+                                  child: activeTab == _LoginTab.qr
+                                      ? RepaintBoundary(
+                                          key: tabKey,
+                                          child: _buildQrBody(
+                                            scheme,
+                                            controller,
+                                            status,
+                                            failed,
+                                          ),
+                                        )
+                                      : RepaintBoundary(
+                                          key: tabKey,
+                                          child: PasswordLoginPanel(
+                                            key: _formPanelKey,
+                                            mode: activeTab == _LoginTab.sms
+                                                ? DesktopAuthMode.sms
+                                                : DesktopAuthMode.password,
+                                            serviceOverride:
+                                                widget.passwordServiceOverride,
+                                            isCaptchaActive: () =>
+                                                _activeCaptcha != null,
+                                            onRequestCaptcha: _requestCaptcha,
+                                            onSuccess: _onDesktopAuthSuccess,
+                                            onSwitchToQr: () =>
+                                                _selectTab(_LoginTab.qr),
+                                            onCancelRequested:
+                                                _handleEscOrClose,
+                                          ),
+                                        ),
                                 ),
                               ),
                             ),
@@ -717,7 +782,10 @@ class _LoginModeSwitcherState extends State<_LoginModeSwitcher> {
                 duration: const Duration(milliseconds: 180),
                 style: TextStyle(
                   fontSize: 13,
-                  fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                  // Keep weight constant on discrete HarmonyOSSansSC faces so
+                  // switching tabs never snaps mid-transition; w600 stays crisp
+                  // on the dark pill background.
+                  fontWeight: FontWeight.w600,
                   color: active
                       ? scheme.onSecondaryContainer
                       : scheme.onSurfaceVariant,

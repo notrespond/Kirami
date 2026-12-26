@@ -8,11 +8,13 @@ import 'package:go_router/go_router.dart';
 import '../../core/content/content_text.dart';
 import '../../core/router/kirami_page_transitions.dart';
 import '../../models/account.dart';
+import '../../models/saved_account.dart';
 import '../../providers/account_provider.dart';
 import '../../providers/profile_provider.dart';
 import '../pages/vip/qr_login_dialog.dart';
 import '../pages/vip/vip_benefits_dialog.dart';
 import 'account_avatar.dart';
+import 'account_switcher_list.dart';
 import 'bili_level_badge.dart';
 import 'bili_motion.dart';
 
@@ -97,6 +99,8 @@ class _AccountPopover extends ConsumerStatefulWidget {
 
 class _AccountPopoverState extends ConsumerState<_AccountPopover> {
   bool _hover = false;
+  bool _switchingView = false;
+  int? _switchingMid;
 
   Account get _account => widget.account;
 
@@ -122,8 +126,62 @@ class _AccountPopoverState extends ConsumerState<_AccountPopover> {
   }
 
   void _switchAccount() {
+    setState(() => _switchingView = true);
+    unawaited(ref.read(savedAccountsProvider.notifier).reload());
+  }
+
+  Future<void> _addAccount() async {
+    final origin = widget.originContext;
+    await ref.read(accountProvider.notifier).snapshotCurrentAccount();
+    if (!mounted) return;
     Navigator.of(context).pop();
-    unawaited(showQrLogin(widget.originContext));
+    if (origin.mounted) {
+      unawaited(showQrLogin(origin, isAddingAccount: true));
+    }
+  }
+
+  Future<void> _selectSavedAccount(SavedAccountRecord record) async {
+    if (record.mid == _account.mid) {
+      setState(() => _switchingView = false);
+      return;
+    }
+    if (record.sessionExpired || !record.hasSession) {
+      await _addAccount();
+      return;
+    }
+    setState(() => _switchingMid = record.mid);
+    final result = await ref
+        .read(accountProvider.notifier)
+        .switchAccount(record.mid);
+    if (!mounted) return;
+    if (result.ok) {
+      final origin = widget.originContext;
+      Navigator.of(context).pop();
+      if (origin.mounted && result.status == AccountSwitchStatus.switched) {
+        PiliToast.show(
+          origin,
+          '已切换至「${result.account?.name ?? record.account.name}」',
+        );
+      }
+      return;
+    }
+    setState(() => _switchingMid = null);
+    PiliToast.show(context, result.message ?? '切换账号失败，请重试');
+  }
+
+  Future<void> _removeSavedAccount(SavedAccountRecord record) async {
+    final confirmed = await confirmRemoveSavedAccount(context, record);
+    if (!confirmed || !mounted) return;
+    final removingActive = record.mid == _account.mid;
+    await ref.read(accountProvider.notifier).removeSavedAccount(record.mid);
+    if (!mounted) return;
+    if (removingActive) {
+      final origin = widget.originContext;
+      Navigator.of(context).pop();
+      if (origin.mounted) PiliToast.show(origin, '已移除账号记录');
+    } else {
+      PiliToast.show(context, '已移除「${record.account.name}」');
+    }
   }
 
   Future<void> _signOut() async {
@@ -204,7 +262,102 @@ class _AccountPopoverState extends ConsumerState<_AccountPopover> {
                 ),
               ],
             ),
-            child: Column(
+            child: AnimatedSize(
+              duration: const Duration(milliseconds: 200),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: _switchingView
+                  ? _buildSwitcherContent(cs)
+                  : _buildProfileContent(
+                      cs,
+                      level: level,
+                      sign: sign,
+                      follower: follower,
+                      following: following,
+                      expValue: expValue,
+                      expLabel: expLabel,
+                    ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSwitcherContent(ColorScheme cs) {
+    final saved = ref.watch(savedAccountsProvider).asData?.value ?? const [];
+    final records = saved.isNotEmpty
+        ? saved
+        : [
+            SavedAccountRecord(
+              account: _account,
+              lastUsedAtMs: 0,
+              hasSession: true,
+            ),
+          ];
+    return Column(
+      key: const Key('account-popover-switcher'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Tooltip(
+              message: '返回账号资料',
+              child: InkWell(
+                key: const Key('account-popover-switcher-back'),
+                borderRadius: BorderRadius.circular(14),
+                onTap: _switchingMid != null
+                    ? null
+                    : () => setState(() => _switchingView = false),
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Icon(
+                    Icons.arrow_back_rounded,
+                    size: 18,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                '切换账号',
+                style: TextStyle(
+                  color: cs.onSurface,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            _PopoverCloseButton(visible: true),
+          ],
+        ),
+        const SizedBox(height: 12),
+        AccountSwitcherList(
+          records: records,
+          activeMid: _account.mid,
+          switchingMid: _switchingMid,
+          compact: true,
+          onSelect: (record) => unawaited(_selectSavedAccount(record)),
+          onRemove: (record) => unawaited(_removeSavedAccount(record)),
+          onAdd: () => unawaited(_addAccount()),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildProfileContent(
+    ColorScheme cs, {
+    required int level,
+    required String sign,
+    required int follower,
+    required int following,
+    required double expValue,
+    required String expLabel,
+  }) {
+    return Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -345,11 +498,7 @@ class _AccountPopoverState extends ConsumerState<_AccountPopover> {
                   ],
                 ),
               ],
-            ),
-          ),
-        ),
-      ),
-    );
+            );
   }
 }
 

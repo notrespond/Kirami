@@ -658,6 +658,29 @@ void main() {
         expect(res.challenge, 'ch_msg');
         expect(res.validate, 'val_msg');
         expect(res.seccode, 'sec_msg');
+        // Matching nonce webMessage close carries widget_closed reason
+        final closeHandle = await server.startChallenge(
+          gt: 'gt_local_2',
+          challenge: 'ch_local_2',
+        );
+        final closeExpect = expectLater(
+          closeHandle.future,
+          throwsA(
+            isA<GeetestCancelledException>().having(
+              (e) => e.reason,
+              'reason',
+              'widget_closed',
+            ),
+          ),
+        );
+        expect(
+          server.handleWebMessage({
+            'type': 'close',
+            'nonce': closeHandle.nonce,
+          }),
+          isTrue,
+        );
+        await closeExpect;
       } finally {
         await server.shutdown();
       }

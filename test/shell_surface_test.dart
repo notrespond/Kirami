@@ -11,14 +11,22 @@ void main() {
     );
   }
 
-  testWidgets('dark main stage uses the #1B1B20 canvas and a 1px hairline', (
+  testWidgets('dark main stage uses tinted translucent canvas, top light and 1px hairline', (
     tester,
   ) async {
+    final theme = AppTheme.build(Brightness.dark);
     await tester.pumpWidget(stageHost(Brightness.dark));
     final canvas = tester.widget<ColoredBox>(
       find.byKey(const Key('floating-main-stage-canvas')),
     );
-    expect(canvas.color, const Color(0xff1b1b20));
+    expect(
+      canvas.color,
+      theme.colorScheme.surfaceContainer.withValues(
+        alpha: AppTheme.darkSurfaceGlowOpacity,
+      ),
+    );
+    expect(find.byKey(const Key('floating-main-stage-light')), findsOneWidget);
+    expect(find.byKey(const Key('floating-main-stage-grain')), findsNothing);
     final stage = tester.widget<Container>(
       find.byKey(const Key('floating-main-stage')),
     );
@@ -26,21 +34,21 @@ void main() {
     expect(foreground.borderRadius, BorderRadius.circular(22));
     final border = foreground.border! as Border;
     expect(border.top.width, 1);
-    expect(border.top.color, Colors.white.withValues(alpha: 0.06));
+    expect(border.top.color, Colors.white.withValues(alpha: 0.08));
     final shadow = (stage.decoration! as BoxDecoration).boxShadow!.single;
     expect(shadow.blurRadius, lessThanOrEqualTo(18));
     expect(shadow.color.a, lessThanOrEqualTo(0.12));
-    expect(canvas.color, isNot(const Color(0xff121214)));
   });
 
-  testWidgets('light main stage keeps the light canvas token', (tester) async {
+  testWidgets('light main stage keeps the light canvas token without dark overlays', (tester) async {
     final theme = AppTheme.build(Brightness.light);
     await tester.pumpWidget(stageHost(Brightness.light));
     final canvas = tester.widget<ColoredBox>(
       find.byKey(const Key('floating-main-stage-canvas')),
     );
     expect(canvas.color, theme.colorScheme.surfaceContainerLow);
-    expect(canvas.color, isNot(const Color(0xff1b1b20)));
+    expect(find.byKey(const Key('floating-main-stage-light')), findsNothing);
+    expect(find.byKey(const Key('floating-main-stage-grain')), findsNothing);
     final stage = tester.widget<Container>(
       find.byKey(const Key('floating-main-stage')),
     );

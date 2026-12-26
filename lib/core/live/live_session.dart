@@ -50,12 +50,18 @@ class LiveSession extends ChangeNotifier {
        _createVideoController =
            createVideoController ?? ((player) => VideoController(player)),
        _usesCustomVideoController = createVideoController != null,
+       _timeshiftMonotonicNow = timeshiftMonotonicNow ?? _createMonotonicNow(),
        _timeshiftTimeline = LiveTimeshiftTimeline(now: timeshiftMonotonicNow),
        _timeshiftTier = liveTimeshiftCacheTier {
     _timeshiftNotifier = ValueNotifier<LiveTimeshiftSnapshot>(
       LiveTimeshiftSnapshot.initial(_timeshiftTier),
     );
     MemoryProbe.trackLiveSession(this);
+  }
+
+  static LiveMonotonicNow _createMonotonicNow() {
+    final stopwatch = Stopwatch()..start();
+    return () => stopwatch.elapsed;
   }
 
   static Player _defaultCreatePlayer() => Player(
@@ -237,11 +243,13 @@ class LiveSession extends ChangeNotifier {
   LiveTimeshiftCacheTier _timeshiftTier;
   late final ValueNotifier<LiveTimeshiftSnapshot> _timeshiftNotifier;
   final LiveTimeshiftTracker _timeshiftTracker = LiveTimeshiftTracker();
+  final LiveMonotonicNow _timeshiftMonotonicNow;
   final LiveTimeshiftTimeline _timeshiftTimeline;
   LiveDemuxerCacheState? _timeshiftCacheState;
   double? _timeshiftPositionSeconds;
   double? _pendingSeekTargetSeconds;
   double? _pendingSeekFromSeconds;
+  Duration? _pendingSeekIssuedAt;
   String? _timeshiftBlockedReason;
   String? _timeshiftTransientReason;
   bool _liveEdgeAlignmentPending = false;
@@ -532,22 +540,28 @@ class LiveSession extends ChangeNotifier {
   Future<void> setQuality(int qn) async {
     final roomId = info?.roomId;
     if (_inactive || roomId == null || qn == activeSource?.qn) return;
+    final opGeneration = ++_generation;
     onLocalCaptionReset?.call('quality');
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _errorProbeTimer?.cancel();
     _errorProbeTimer = null;
-    await _resetTimeshiftForStreamOpen();
-    if (_inactive) return;
     switching = true;
     switchLabel = '正在切换至 ${qualityLabel(qn)}...';
     error = null;
     _notify();
     try {
       final next = await service.playInfo(roomId, qn: qn);
-      if (_inactive) return;
+      if (_inactive || opGeneration != _generation) return;
+      final ordered = _orderedSources(next.sources);
+      if (ordered.isEmpty) {
+        error = '切换清晰度失败，未返回可用线路';
+        return;
+      }
+      await _resetTimeshiftForStreamOpen();
+      if (_inactive || opGeneration != _generation) return;
       final previous = activeSource;
-      _sources = _orderedSources(next.sources);
+      _sources = ordered;
       info = next;
       final selected = _sources.firstWhere(
         (source) =>
@@ -558,11 +572,12 @@ class LiveSession extends ChangeNotifier {
         orElse: () => next.bestSource ?? _sources.first,
       );
       await _openSource(selected);
+      if (_inactive || opGeneration != _generation) return;
       final started = await _awaitFirstFrame(
         _generation,
         timeout: const Duration(seconds: 6),
       );
-      if (_inactive) return;
+      if (_inactive || opGeneration != _generation) return;
       if (started) {
         activeSource = selected;
         streamFormat = selected.format.toUpperCase();
@@ -582,12 +597,15 @@ class LiveSession extends ChangeNotifier {
         ready = false;
       }
     } catch (_) {
+      if (_inactive || opGeneration != _generation) return;
       error = '切换清晰度失败，请重试';
       ready = false;
     } finally {
-      switching = false;
-      switchLabel = null;
-      _notify();
+      if (!_inactive && opGeneration == _generation) {
+        switching = false;
+        switchLabel = null;
+        _notify();
+      }
     }
   }
 
@@ -767,6 +785,7 @@ class LiveSession extends ChangeNotifier {
   }
 
   void _publishTimeshiftSnapshot([LiveTimeshiftSnapshot? explicit]) {
+    if (_inactive) return;
     final snapshot = explicit ?? _computeTimeshiftSnapshot();
     final previous = _timeshiftNotifier.value;
     if (previous == snapshot) return;
@@ -788,13 +807,30 @@ class LiveSession extends ChangeNotifier {
     }
   }
 
+  void _clearPendingSeek() {
+    _pendingSeekTargetSeconds = null;
+    _pendingSeekFromSeconds = null;
+    _pendingSeekIssuedAt = null;
+  }
+
+  void _setPendingSeek({required double target, required double from}) {
+    _pendingSeekFromSeconds = from;
+    _pendingSeekTargetSeconds = target;
+    _pendingSeekIssuedAt = _timeshiftMonotonicNow();
+  }
+
+  static bool _isNonFatalSeekError(String message) {
+    final lower = message.toLowerCase();
+    return lower.contains('cannot seek backward') ||
+        lower.contains('cannot seek in linear');
+  }
+
   void _clearTimeshiftPlaybackState({bool publish = true}) {
     _timeshiftTracker.reset();
     _timeshiftTimeline.reset();
     _timeshiftCacheState = null;
     _timeshiftPositionSeconds = null;
-    _pendingSeekTargetSeconds = null;
-    _pendingSeekFromSeconds = null;
+    _clearPendingSeek();
     _timeshiftTransientReason = null;
     _timeshiftBlockedReason = null;
     if (publish) _publishTimeshiftSnapshot();
@@ -833,8 +869,7 @@ class LiveSession extends ChangeNotifier {
     if (player == null) return;
     _liveEdgeAlignmentPending = false;
     final target = window.targetForBehind(0);
-    _pendingSeekTargetSeconds = target;
-    _pendingSeekFromSeconds = _timeshiftPositionSeconds ?? target;
+    _setPendingSeek(target: target, from: _timeshiftPositionSeconds ?? target);
     _publishTimeshiftSnapshot();
     unawaited(() async {
       try {
@@ -846,8 +881,7 @@ class LiveSession extends ChangeNotifier {
       } catch (error) {
         debugPrint('[live-timeshift] initial live-edge align failed: $error');
         if (_pendingSeekTargetSeconds == target) {
-          _pendingSeekTargetSeconds = null;
-          _pendingSeekFromSeconds = null;
+          _clearPendingSeek();
           _publishTimeshiftSnapshot();
         }
       }
@@ -1013,7 +1047,7 @@ class LiveSession extends ChangeNotifier {
     if (_inactive) return;
     _timeshiftTransientReason = null;
     _timeshiftCacheState = parsed;
-    if (_userPaused && (parsed.eof || parsed.idle)) {
+    if (_userPaused && parsed.eof) {
       _needsReconnectOnResume = true;
     }
     _publishTimeshiftSnapshot();
@@ -1032,14 +1066,23 @@ class LiveSession extends ChangeNotifier {
     final seconds = position.inMicroseconds / Duration.microsecondsPerSecond;
     final pending = _pendingSeekTargetSeconds;
     if (pending != null) {
-      if (!_pendingSeekArrived(seconds, pending)) {
+      final issuedAt = _pendingSeekIssuedAt;
+      final timedOut =
+          issuedAt != null &&
+          (_timeshiftMonotonicNow() - issuedAt) >= kLiveSeekPendingTimeout;
+      if (!_pendingSeekArrived(seconds, pending) && !timedOut) {
         // Keep the explicit seeking target state; a stale pre-seek position
         // event must not pull progress back before the target frame lands.
         _publishTimeshiftSnapshot();
         return;
       }
-      _pendingSeekTargetSeconds = null;
-      _pendingSeekFromSeconds = null;
+      _clearPendingSeek();
+      if (timedOut && _timeshiftTracker.isEngaged) {
+        final range = _timeshiftCacheState?.selectRange(seconds);
+        if (range != null && range.end - seconds <= kLiveEdgeSnapSeconds) {
+          _timeshiftTracker.returnToLiveEdge();
+        }
+      }
     }
     _timeshiftPositionSeconds = seconds;
     _publishTimeshiftSnapshot();
@@ -1199,8 +1242,10 @@ class LiveSession extends ChangeNotifier {
     onLocalCaptionReset?.call('timeshift');
     final window = _currentTimeshiftWindow();
     if (window == null) return false;
+    final bofCached = _timeshiftCacheState?.bofCached ?? true;
+    final safeStart = window.safeSeekStart(bofCached: bofCached);
     final clampedTarget = target
-        .clamp(window.seekableStart, window.seekableEnd)
+        .clamp(safeStart, window.seekableEnd)
         .toDouble();
     if ((clampedTarget - window.clampedPosition).abs() < 0.05 &&
         _pendingSeekTargetSeconds == null) {
@@ -1216,8 +1261,10 @@ class LiveSession extends ChangeNotifier {
     _timeshiftTracker.anchorSeek(
       (trackerWindow ?? window).behindForTarget(clampedTarget),
     );
-    _pendingSeekFromSeconds = _timeshiftPositionSeconds ?? clampedTarget;
-    _pendingSeekTargetSeconds = clampedTarget;
+    _setPendingSeek(
+      target: clampedTarget,
+      from: _timeshiftPositionSeconds ?? clampedTarget,
+    );
     _publishTimeshiftSnapshot();
     try {
       await player.seek(
@@ -1229,8 +1276,7 @@ class LiveSession extends ChangeNotifier {
     } catch (error) {
       debugPrint('[live-timeshift] seek to $clampedTarget failed: $error');
       _timeshiftTracker.reset();
-      _pendingSeekTargetSeconds = null;
-      _pendingSeekFromSeconds = null;
+      _clearPendingSeek();
       _timeshiftBlockedReason = '当前直播流不支持回看跳转';
       _publishTimeshiftSnapshot();
       return false;
@@ -1243,7 +1289,11 @@ class LiveSession extends ChangeNotifier {
     final safeFraction = fraction.isFinite
         ? fraction.clamp(0.0, 1.0).toDouble()
         : 0.0;
-    final target = window.targetForProgress(safeFraction);
+    final bofCached = _timeshiftCacheState?.bofCached ?? true;
+    final target = window.safeTargetForProgress(
+      safeFraction,
+      bofCached: bofCached,
+    );
     if (safeFraction >= kLiveEdgeSnapFraction ||
         window.behindForTarget(target) <= kLiveEdgeSnapSeconds) {
       await returnToLiveEdge();
@@ -1286,8 +1336,7 @@ class LiveSession extends ChangeNotifier {
   void _disengageTimeshift() {
     _timeshiftTracker.returnToLiveEdge();
     _liveEdgeAlignmentPending = false;
-    _pendingSeekTargetSeconds = null;
-    _pendingSeekFromSeconds = null;
+    _clearPendingSeek();
   }
 
   Future<void> returnToLiveEdge() async {
@@ -1317,8 +1366,7 @@ class LiveSession extends ChangeNotifier {
     _disengageTimeshift();
     // Keep the pending target only so stall hysteresis does not re-engage
     // while the edge seek is landing; state stays AtEdge/100% immediately.
-    _pendingSeekFromSeconds = _timeshiftPositionSeconds ?? target;
-    _pendingSeekTargetSeconds = target;
+    _setPendingSeek(target: target, from: _timeshiftPositionSeconds ?? target);
     _publishTimeshiftSnapshot();
     var ok = true;
     try {
@@ -1332,8 +1380,7 @@ class LiveSession extends ChangeNotifier {
       ok = false;
     }
     if (!ok) {
-      _pendingSeekTargetSeconds = null;
-      _pendingSeekFromSeconds = null;
+      _clearPendingSeek();
       _publishTimeshiftSnapshot();
       await _reconnectFromPaused();
       return;
@@ -1601,6 +1648,14 @@ class LiveSession extends ChangeNotifier {
     _subscriptions.add(
       player.stream.error.listen((value) {
         if (value.isEmpty) return;
+        if (_isNonFatalSeekError(value)) {
+          debugPrint('[live-timeshift] ignored non-fatal seek error: $value');
+          if (_pendingSeekTargetSeconds != null) {
+            _clearPendingSeek();
+            _publishTimeshiftSnapshot();
+          }
+          return;
+        }
         debugPrint('[live] mpv error: $value');
         if (_userPaused) {
           _needsReconnectOnResume = true;
@@ -3498,9 +3553,7 @@ class LiveSession extends ChangeNotifier {
     final wasPlaying = playing;
     final previousUserPaused = _userPaused;
     if (!wasPlaying &&
-        (_needsReconnectOnResume ||
-            _timeshiftCacheState?.eof == true ||
-            _timeshiftCacheState?.idle == true)) {
+        (_needsReconnectOnResume || _timeshiftCacheState?.eof == true)) {
       _userPaused = false;
       _disengageTimeshift();
       _publishTimeshiftSnapshot();

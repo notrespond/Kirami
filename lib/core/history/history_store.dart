@@ -82,22 +82,19 @@ class HistoryStore {
 
   Future<void> saveState(HistoryLocalState state) async {
     final file = await _file();
-    final temp = File('${file.path}.tmp');
     final prunedDismissed = _pruneDismissed(
       state.dismissedAtMs,
       state.clearedAtMs,
     );
-    await temp.writeAsString(
+    await AppStorage.writeFileAtomically(
+      file,
       jsonEncode({
         'version': 2,
         'items': [for (final e in state.items) e.toJson()],
         if (prunedDismissed.isNotEmpty) 'dismissed': prunedDismissed,
         if (state.clearedAtMs > 0) 'clearedAt': state.clearedAtMs,
       }),
-      flush: true,
     );
-    if (await file.exists()) await file.delete();
-    await temp.rename(file.path);
   }
 
   static Map<String, int> _pruneDismissed(

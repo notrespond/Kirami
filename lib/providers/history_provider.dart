@@ -95,6 +95,7 @@ class HistoryController extends AsyncNotifier<List<HistoryEntry>> {
   int? _shadowCheckedMid;
   DateTime _shadowCheckedAt = DateTime.fromMillisecondsSinceEpoch(0);
   Future<bool>? _shadowCheckInFlight;
+  int? _shadowCheckInFlightMid;
 
   @override
   Future<List<HistoryEntry>> build() async {
@@ -114,6 +115,12 @@ class HistoryController extends AsyncNotifier<List<HistoryEntry>> {
         _hasMoreCloud = false;
         _cachedHistoryShadow = null;
         _shadowCheckedMid = null;
+        _shadowCheckInFlight = null;
+        _shadowCheckInFlightMid = null;
+        _lastHeartbeatCid = 0;
+        _lastHeartbeatSeconds = -1;
+        _lastHeartbeatCompleted = false;
+        _lastHeartbeatAt = DateTime.fromMillisecondsSinceEpoch(0);
         _syncRevision++;
         _setSyncState(const HistorySyncState());
         final local = await _currentLocal();
@@ -129,6 +136,12 @@ class HistoryController extends AsyncNotifier<List<HistoryEntry>> {
       _hasMoreCloud = false;
       _cachedHistoryShadow = null;
       _shadowCheckedMid = null;
+      _shadowCheckInFlight = null;
+      _shadowCheckInFlightMid = null;
+      _lastHeartbeatCid = 0;
+      _lastHeartbeatSeconds = -1;
+      _lastHeartbeatCompleted = false;
+      _lastHeartbeatAt = DateTime.fromMillisecondsSinceEpoch(0);
       await syncFromCloud(reset: true);
     }
   }
@@ -366,6 +379,7 @@ class HistoryController extends AsyncNotifier<List<HistoryEntry>> {
     }
 
     if (await _isHistoryShadowEnabled(mid)) return;
+    if (!ref.mounted || _activeMid != mid) return;
 
     _lastHeartbeatAt = now;
     _lastHeartbeatCid = cid;
@@ -374,6 +388,7 @@ class HistoryController extends AsyncNotifier<List<HistoryEntry>> {
 
     try {
       final service = await ref.read(historySyncServiceProvider.future);
+      if (!ref.mounted || _activeMid != mid) return;
       await service.reportHeartbeat(
         aid: aid,
         cid: cid,
@@ -398,22 +413,29 @@ class HistoryController extends AsyncNotifier<List<HistoryEntry>> {
       return _cachedHistoryShadow!;
     }
     final inFlight = _shadowCheckInFlight;
-    if (inFlight != null) return inFlight;
-    final check = () async {
+    if (inFlight != null && _shadowCheckInFlightMid == mid) return inFlight;
+    late final Future<bool> check;
+    check = () async {
       try {
         final service = await ref.read(profileSettingsServiceProvider.future);
         final shadow = await service.historyShadow();
-        _shadowCheckedMid = mid;
-        _shadowCheckedAt = DateTime.now();
-        _cachedHistoryShadow = shadow;
+        if (ref.mounted && _activeMid == mid) {
+          _shadowCheckedMid = mid;
+          _shadowCheckedAt = DateTime.now();
+          _cachedHistoryShadow = shadow;
+        }
         return shadow;
       } catch (_) {
         return false;
       } finally {
-        _shadowCheckInFlight = null;
+        if (identical(_shadowCheckInFlight, check)) {
+          _shadowCheckInFlight = null;
+          _shadowCheckInFlightMid = null;
+        }
       }
     }();
     _shadowCheckInFlight = check;
+    _shadowCheckInFlightMid = mid;
     return check;
   }
 

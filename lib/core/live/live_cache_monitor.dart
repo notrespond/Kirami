@@ -212,8 +212,16 @@ class LiveCacheStateMonitor {
     try {
       if (connection != null && flag != null) {
         flag.value = 1;
-        _wakeupApi?.wakeup(connection.clientHandleAddress);
-        await connection.closeWorker();
+        // Skip waking a weak client handle whose worker isolate already died.
+        final workerExited =
+            connection is _IsolateLiveCacheWorkerConnection &&
+            connection.exitedCompleter.isCompleted;
+        if (!workerExited) {
+          _wakeupApi?.wakeup(connection.clientHandleAddress);
+          await connection.closeWorker();
+        } else {
+          await connection.closeWorker();
+        }
       }
     } finally {
       await _stateSubscription?.cancel();
@@ -305,6 +313,7 @@ LiveDemuxerCacheState? parseLiveCacheStateNode(
   var cacheDuration = 0.0;
   var eof = false;
   var idle = false;
+  var bofCached = true;
   final ranges = <LiveSeekableRange>[];
 
   for (var i = 0; i < count; i++) {
@@ -321,6 +330,8 @@ LiveDemuxerCacheState? parseLiveCacheStateNode(
         eof = _readNodeFlag(value) ?? false;
       case 'idle':
         idle = _readNodeFlag(value) ?? false;
+      case 'bof-cached':
+        bofCached = _readNodeFlag(value) ?? true;
       case 'seekable-ranges':
         _readSeekableRanges(value, ranges);
     }
@@ -331,6 +342,7 @@ LiveDemuxerCacheState? parseLiveCacheStateNode(
     cacheDuration: cacheDuration,
     eof: eof,
     idle: idle,
+    bofCached: bofCached,
   );
 }
 
@@ -458,7 +470,8 @@ bool sameLiveCacheState(LiveDemuxerCacheState a, LiveDemuxerCacheState b) {
   if (a.cacheEnd != b.cacheEnd ||
       a.cacheDuration != b.cacheDuration ||
       a.eof != b.eof ||
-      a.idle != b.idle) {
+      a.idle != b.idle ||
+      a.bofCached != b.bofCached) {
     return false;
   }
   if (a.seekableRanges.length != b.seekableRanges.length) return false;
@@ -478,6 +491,7 @@ Map<String, Object?> encodeLiveCacheSnapshot(LiveDemuxerCacheState state) {
     'cacheDuration': state.cacheDuration,
     'eof': state.eof,
     'idle': state.idle,
+    'bofCached': state.bofCached,
     'ranges': <List<double>>[
       for (final range in state.seekableRanges) <double>[
         range.start,
@@ -494,6 +508,7 @@ LiveDemuxerCacheState? decodeLiveCacheSnapshot(Object? raw) {
   final cacheDuration = raw['cacheDuration'];
   final eof = raw['eof'];
   final idle = raw['idle'];
+  final bofCached = raw['bofCached'];
   final rawRanges = raw['ranges'];
   if (cacheEnd is! num ||
       cacheDuration is! num ||
@@ -501,6 +516,7 @@ LiveDemuxerCacheState? decodeLiveCacheSnapshot(Object? raw) {
       !cacheDuration.isFinite ||
       eof is! bool ||
       idle is! bool ||
+      (bofCached != null && bofCached is! bool) ||
       rawRanges is! List) {
     return null;
   }
@@ -525,6 +541,7 @@ LiveDemuxerCacheState? decodeLiveCacheSnapshot(Object? raw) {
     cacheDuration: cacheDuration.toDouble(),
     eof: eof,
     idle: idle,
+    bofCached: bofCached is bool ? bofCached : true,
   );
 }
 
@@ -706,16 +723,20 @@ class _IsolateLiveCacheWorkerConnection implements LiveCacheWorkerConnection {
   Future<void> closeWorker() => _closeFuture ??= _close();
 
   Future<void> _close() async {
-    controlPort.send(_kWorkerCloseMessage);
-    await closedCompleter.future;
-    await exitedCompleter.future;
+    if (!exitedCompleter.isCompleted) {
+      controlPort.send(_kWorkerCloseMessage);
+      await closedCompleter.future;
+      await exitedCompleter.future;
+    }
     await subscription.cancel();
     receivePort.close();
     if (!statesController.isClosed) await statesController.close();
     if (!speedsController.isClosed) await speedsController.close();
     if (!shutdownsController.isClosed) await shutdownsController.close();
     if (!errorsController.isClosed) await errorsController.close();
-    isolate.kill(priority: Isolate.beforeNextEvent);
+    if (!exitedCompleter.isCompleted) {
+      isolate.kill(priority: Isolate.beforeNextEvent);
+    }
   }
 }
 

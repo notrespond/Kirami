@@ -137,7 +137,10 @@ class QrLoginController extends ChangeNotifier {
         _committing = true;
         notifyListeners();
         try {
-          await auth.client.cookies.replaceSession(result.cookies);
+          await auth.client.cookies.replaceSession(
+            result.cookies,
+            refreshToken: result.refreshToken,
+          );
           if (!_current(generation)) return;
           onAuthenticated(account);
           status = QrStatus.success;

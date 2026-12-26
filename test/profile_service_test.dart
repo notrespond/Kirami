@@ -46,6 +46,7 @@ class _ProfileAdapter implements HttpClientAdapter {
         'level': 6,
         'vip': {'status': 0, 'type': 0},
         'is_followed': false,
+        'top_photo_v2': {'l_img': 'bfs/space/acc_banner.png'},
       },
       ApiConstants.profileCard => {
         'card': {
@@ -55,6 +56,10 @@ class _ProfileAdapter implements HttpClientAdapter {
           'level_info': {'current_level': 6},
           'vip': {'vipStatus': 0, 'vipType': 0},
           'attention': 430,
+        },
+        'space': {
+          's_img': 'https://i2.hdslb.com/bfs/space/card_small.png',
+          'l_img': 'https://i0.hdslb.com/bfs/space/card_large.png',
         },
         'following': false,
         'follower': 1439000,
@@ -185,6 +190,7 @@ void main() {
     expect(info.ipLocation, '上海');
     expect(info.followingCount, 430);
     expect(info.follower, 1439000);
+    expect(info.topPhoto, 'https://i0.hdslb.com/bfs/space/acc_banner.png');
     final acc = adapter.requests.firstWhere(
       (request) => request.uri.path == ApiConstants.profileAccInfo,
     );
@@ -223,6 +229,7 @@ void main() {
     expect(info.name, '碧诗');
     expect(info.mid, 2);
     expect(info.follower, 1439000);
+    expect(info.topPhoto, 'https://i0.hdslb.com/bfs/space/card_large.png');
     expect(
       adapter.requests.map((request) => request.uri.path),
       containsAll([ApiConstants.profileAccInfo, ApiConstants.profileCard]),

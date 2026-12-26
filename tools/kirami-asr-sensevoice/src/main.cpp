@@ -94,6 +94,34 @@ int wmain(int argc, wchar_t** argv) {
       config.pause_ms = std::clamp(value.GetInt("pauseMs", 700), 350, 1500);
       config.max_utterance_ms =
           std::clamp(value.GetInt("maxUtteranceMs", 8000), 3000, 10000);
+      config.mode = value.GetString("mode", "wasapi");
+      if (config.mode != "lookahead") config.mode = "wasapi";
+      if (config.mode == "lookahead") {
+        config.media_url = value.GetString("mediaUrl");
+        config.backup_url = value.GetString("backupUrl");
+        config.libmpv_path = value.GetString("libmpvPath");
+        config.user_agent = value.GetString("userAgent");
+        config.referer = value.GetString("referer");
+        config.cookie = value.GetString("cookie");
+        config.start_ms = std::max<int64_t>(
+            0, static_cast<int64_t>(value.GetDouble("startMs", 0.0)));
+        config.lookahead_ms =
+            std::clamp(value.GetInt("lookaheadMs", 25000), 8000, 60000);
+        const kjson::Value* headers = value.Find("headers");
+        if (headers && headers->type == kjson::Value::Type::Array) {
+          for (const auto& item : headers->array_value) {
+            if (item.IsString() && !item.string_value.empty()) {
+              config.extra_headers.push_back(item.string_value);
+            }
+          }
+        }
+        if (config.media_url.empty() || config.libmpv_path.empty()) {
+          kasr::WriteErrorLine(
+              msg_epoch, "INVALID_COMMAND",
+              "lookahead start requires mediaUrl and libmpvPath", false);
+          return true;
+        }
+      }
 
       if (config.pid == 0 || config.model_dir.empty()) {
         kasr::WriteErrorLine(
@@ -106,13 +134,38 @@ int wmain(int argc, wchar_t** argv) {
       if (!engine.Start(config, &start_error)) {
         kasr::WriteErrorLine(msg_epoch, "INVALID_COMMAND", start_error, false);
       } else {
-        Log("start accepted epoch=" + std::to_string(config.epoch) +
+        Log("start accepted mode=" + config.mode +
+            " epoch=" + std::to_string(config.epoch) +
             " pid=" + std::to_string(config.pid) +
             " threads=" + std::to_string(config.threads) +
             " lang=" + config.language +
             " preferGpu=" + (config.prefer_gpu ? "1" : "0") +
-            " stripPunct=" + (config.strip_punctuation ? "1" : "0"));
+            " stripPunct=" + (config.strip_punctuation ? "1" : "0") +
+            " lookaheadMs=" + std::to_string(config.lookahead_ms));
       }
+      return true;
+    }
+    if (type == "playback") {
+      if (!engine.IsStarted()) return true;
+      const int64_t pos_ms = std::max<int64_t>(
+          0, static_cast<int64_t>(value.GetDouble("positionMs", 0.0)));
+      const bool paused = value.GetBool("paused", false);
+      const int lookahead_ms = value.GetInt("lookaheadMs", -1);
+      engine.UpdatePlayback(msg_epoch, pos_ms, paused, lookahead_ms);
+      return true;
+    }
+    if (type == "seek") {
+      if (!engine.IsStarted()) {
+        kasr::WriteErrorLine(msg_epoch, "INVALID_COMMAND",
+                             "seek received before start", false);
+        return true;
+      }
+      const int64_t pos_ms = std::max<int64_t>(
+          0, static_cast<int64_t>(value.GetDouble("positionMs", 0.0)));
+      current_epoch = msg_epoch;
+      engine.Seek(msg_epoch, pos_ms);
+      Log("seek accepted epoch=" + std::to_string(msg_epoch) +
+          " posMs=" + std::to_string(pos_ms));
       return true;
     }
     if (type == "reset") {

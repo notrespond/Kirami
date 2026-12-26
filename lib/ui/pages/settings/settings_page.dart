@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -14,6 +13,7 @@ import '../../../core/live/live_timeshift.dart';
 import '../../../core/player/audio_loudness_normalizer.dart';
 import '../../../core/player/shader_service.dart';
 import '../../../core/storage/storage_service.dart';
+import '../../../core/webview/in_app_link_policy.dart';
 import '../../../core/widgets/matte_popover.dart';
 import '../../../core/widgets/pili_popover_menu.dart';
 import '../../../models/download_task.dart' show formatDownloadSpeed;
@@ -1343,9 +1343,11 @@ class _TranslatorModelDropdown extends StatelessWidget {
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
-    final background = dark ? const Color(0xFF16161A) : cs.surfaceContainerLow;
+    final background = dark
+        ? Colors.black.withValues(alpha: 0.24)
+        : cs.surfaceContainerLow;
     final border = dark
-        ? Colors.white.withValues(alpha: 0.06)
+        ? Colors.white.withValues(alpha: 0.07)
         : Colors.black.withValues(alpha: 0.08);
     final selected = options.firstWhere(
       (opt) => opt.id == value,
@@ -1411,9 +1413,11 @@ class _TranslatorPresetDropdown extends StatelessWidget {
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
-    final background = dark ? const Color(0xFF16161A) : cs.surfaceContainerLow;
+    final background = dark
+        ? Colors.black.withValues(alpha: 0.24)
+        : cs.surfaceContainerLow;
     final border = dark
-        ? Colors.white.withValues(alpha: 0.06)
+        ? Colors.white.withValues(alpha: 0.07)
         : Colors.black.withValues(alpha: 0.08);
     return PiliPopoverMenu<TranslatorProviderPreset>(
       key: const Key('settings-translator-preset-menu'),
@@ -1629,6 +1633,12 @@ class _TranslatorApiSettingsRowsState
         _statusIsError = false;
         _statusMessage = '已清除本地加密密钥';
       });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _statusIsError = true;
+        _statusMessage = '清除本地加密密钥失败';
+      });
     } finally {
       if (mounted) setState(() => _savingKey = false);
     }
@@ -1843,9 +1853,9 @@ class _AsrUninstallConfirmDialog extends StatelessWidget {
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
-    final card = dark ? const Color(0xFF202026) : cs.surfaceContainerLow;
+    final card = dark ? cs.surfaceContainerHigh : cs.surfaceContainerLow;
     final border = dark
-        ? Colors.white.withValues(alpha: 0.06)
+        ? Colors.white.withValues(alpha: 0.08)
         : Colors.black.withValues(alpha: 0.08);
     return AlertDialog(
       backgroundColor: card,
@@ -1890,9 +1900,11 @@ class _AsrLanguageDropdown extends StatelessWidget {
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
-    final background = dark ? const Color(0xFF16161A) : cs.surfaceContainerLow;
+    final background = dark
+        ? Colors.black.withValues(alpha: 0.24)
+        : cs.surfaceContainerLow;
     final border = dark
-        ? Colors.white.withValues(alpha: 0.06)
+        ? Colors.white.withValues(alpha: 0.07)
         : Colors.black.withValues(alpha: 0.08);
     final current = normalizeAsrLanguage(value);
     return PiliPopoverMenu<String>(
@@ -1952,9 +1964,11 @@ class _SettingsCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
-    final card = dark ? const Color(0xFF202026) : cs.surfaceContainerLow;
+    final card = dark
+        ? Colors.white.withValues(alpha: 0.04)
+        : cs.surfaceContainerLow;
     final border = dark
-        ? Colors.white.withValues(alpha: 0.06)
+        ? Colors.white.withValues(alpha: 0.07)
         : Colors.black.withValues(alpha: 0.08);
     final divider = _dividerColor(context);
     return Container(
@@ -2171,9 +2185,11 @@ class _ShaderProfileDropdown extends StatelessWidget {
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
-    final background = dark ? const Color(0xFF16161A) : cs.surfaceContainerLow;
+    final background = dark
+        ? Colors.black.withValues(alpha: 0.24)
+        : cs.surfaceContainerLow;
     final border = dark
-        ? Colors.white.withValues(alpha: 0.06)
+        ? Colors.white.withValues(alpha: 0.07)
         : Colors.black.withValues(alpha: 0.08);
     return PiliPopoverMenu<UpscaleProfile>(
       key: const Key('settings-shader-profile'),
@@ -2530,11 +2546,7 @@ class _UpdateRow extends ConsumerWidget {
   Future<void> _openManualDownload(String url) async {
     if (url.isEmpty) return;
     try {
-      await Process.start(
-        'cmd',
-        ['/c', 'start', '', url],
-        runInShell: true,
-      );
+      await launchExternalBrowserUrl(url);
     } catch (_) {
       // Opening a browser is best-effort; the URL is also visible in the
       // update dialog.
@@ -2787,9 +2799,9 @@ class _ResetConfirmDialog extends StatelessWidget {
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
-    final card = dark ? const Color(0xFF202026) : cs.surfaceContainerLow;
+    final card = dark ? cs.surfaceContainerHigh : cs.surfaceContainerLow;
     final border = dark
-        ? Colors.white.withValues(alpha: 0.06)
+        ? Colors.white.withValues(alpha: 0.08)
         : Colors.black.withValues(alpha: 0.08);
     return AlertDialog(
       backgroundColor: card,

@@ -79,10 +79,10 @@ class MediaCardHoverTokens {
           ? Colors.white.withValues(alpha: 0.08)
           : palette.hoverBorder,
       hoverBgStart: isDark
-          ? const Color(0xFF242429)
+          ? cs.surfaceContainerHighest
           : Color.alphaBlend(palette.hoverBgStart, lightCanvas),
       hoverBgEnd: isDark
-          ? const Color(0xFF242429)
+          ? cs.surfaceContainerHighest
           : Color.alphaBlend(palette.hoverBgEnd, lightCanvas),
       hoverGlow: isDark ? Colors.transparent : palette.hoverGlow,
       titleHoverColor: palette.hoverTitleColor,

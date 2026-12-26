@@ -281,7 +281,7 @@ void main() {
     await controller.enqueue(_video(), _stream(), 80);
     await started.future;
 
-    await controller.pause('BV1xx411c7mD_80');
+    await controller.pause('BV1xx411c7mD_1_80');
     final paused = container.read(downloadProvider).tasks.single;
     expect(paused.status, DownloadStatus.paused);
     expect(paused.downloadedBytes, 40);
@@ -289,7 +289,7 @@ void main() {
     expect(File('${paused.videoPath}.aria2').existsSync(), isTrue);
 
     pauseGate.complete();
-    await controller.resume('BV1xx411c7mD_80');
+    await controller.resume('BV1xx411c7mD_1_80');
     await _waitFor(
       () =>
           container.read(downloadProvider).tasks.single.status ==

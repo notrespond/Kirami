@@ -382,10 +382,11 @@ final bangumiFollowProvider =
 
 class BangumiFollowController
     extends AsyncNotifier<PagedState<FollowedBangumi>> {
-  final int _revision = 0;
+  int _revision = 0;
 
   @override
   Future<PagedState<FollowedBangumi>> build() async {
+    _revision++;
     final account = await ref.watch(accountProvider.future);
     if (account == null) {
       return const PagedState(items: [], nextPage: 1, hasMore: false);
@@ -396,6 +397,7 @@ class BangumiFollowController
   }
 
   Future<void> refresh() async {
+    _revision++;
     ref.invalidateSelf();
   }
 
@@ -404,7 +406,7 @@ class BangumiFollowController
     if (current == null || !current.hasMore || current.loadingMore) return;
     final account = await ref.read(accountProvider.future);
     if (account == null) return;
-    final revision = _revision;
+    final revision = ++_revision;
     state = AsyncData(current.copyWith(loadingMore: true));
     try {
       final service = await ref.read(homeServiceProvider.future);

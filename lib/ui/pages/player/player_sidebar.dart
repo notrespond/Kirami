@@ -10,6 +10,7 @@ import '../../../core/content/watch_keys.dart';
 import '../../../core/player/player_session.dart';
 import '../../../models/interactive_video.dart';
 import '../../../models/player_route_preview.dart';
+import '../../../models/player_v2_meta.dart' show VideoChapter;
 import '../../../models/video_detail.dart';
 import '../../../models/video_summary.dart';
 import '../../../providers/content_providers.dart';
@@ -192,7 +193,11 @@ class _PlayerSidebarState extends ConsumerState<PlayerSidebar> {
                         offstage: _tab != 2,
                         child: TickerMode(
                           enabled: _tab == 2,
-                          child: _InfoTab(session: session, preview: preview),
+                          child: _InfoTab(
+                            session: session,
+                            preview: preview,
+                            onSeek: _seek,
+                          ),
                         ),
                       ),
                   ],
@@ -247,10 +252,11 @@ class _SegmentButton extends StatelessWidget {
 }
 
 class _InfoTab extends ConsumerWidget {
-  const _InfoTab({required this.session, this.preview});
+  const _InfoTab({required this.session, this.preview, this.onSeek});
 
   final PlayerSession session;
   final PlayerRoutePreview? preview;
+  final ValueChanged<Duration>? onSeek;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -340,6 +346,10 @@ class _InfoTab extends ConsumerWidget {
             for (final page in pages)
               _buildPageTile(theme, video.bvid, page, watched),
           ],
+          if (session.chapters.length >= 2) ...[
+            const SizedBox(height: 18),
+            _buildChaptersSection(theme, cs, session.chapters),
+          ],
           const SizedBox(height: 18),
           Row(
             children: [
@@ -382,6 +392,108 @@ class _InfoTab extends ConsumerWidget {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildChaptersSection(
+    ThemeData theme,
+    ColorScheme cs,
+    List<VideoChapter> chapters,
+  ) {
+    return Column(
+      key: const Key('player-chapters-section'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(
+              '分段章节',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '${chapters.length} 段',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        ValueListenableBuilder<Duration>(
+          valueListenable: session.positionNotifier,
+          builder: (context, position, _) {
+            final currentIdx = session.chapterIndexAt(position);
+            return Column(
+              children: [
+                for (var i = 0; i < chapters.length; i++)
+                  _buildChapterTile(
+                    theme,
+                    cs,
+                    i,
+                    chapters[i],
+                    selected: i == currentIdx,
+                  ),
+              ],
+            );
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _buildChapterTile(
+    ThemeData theme,
+    ColorScheme cs,
+    int index,
+    VideoChapter chapter, {
+    required bool selected,
+  }) {
+    return ListTile(
+      key: ValueKey('player-chapter-$index'),
+      dense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+      selected: selected,
+      selectedTileColor: cs.secondaryContainer,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      leading: SizedBox(
+        width: 46,
+        child: Text(
+          formatSeconds(chapter.from.inSeconds),
+          style: theme.textTheme.labelMedium?.copyWith(
+            color: selected ? cs.onSecondaryContainer : cs.primary,
+            fontWeight: FontWeight.w500,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      ),
+      title: Text(
+        chapter.title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.bodySmall?.copyWith(
+          fontSize: 12,
+          color: selected ? cs.onSecondaryContainer : cs.onSurface,
+          fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+        ),
+      ),
+      trailing: selected
+          ? Icon(
+              Icons.play_arrow_rounded,
+              size: 18,
+              color: cs.onSecondaryContainer,
+            )
+          : null,
+      onTap: () {
+        if (onSeek != null) {
+          onSeek!(chapter.from);
+        } else {
+          unawaited(session.seek(chapter.from));
+        }
+      },
     );
   }
 

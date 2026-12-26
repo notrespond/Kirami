@@ -1274,6 +1274,555 @@ void main() {
         expect(translator.lastContexts.last?.previousPartialTarget, '好的我知道了');
       },
     );
+
+    test(
+      'lookahead mode schedules single-shot pre-translation, keeps paused/muted cues, and resets cleanly on seek',
+      () async {
+        final manager = FakePluginManager(gpuInstalledValue: true);
+        final translator = _FakeSubtitleTranslator();
+        final children = <FakeAsrChildProcess>[];
+        final sidecar = LocalAsrSidecar(
+          processStarter: (_, _) async {
+            final child = FakeAsrChildProcess(id: 910 + children.length);
+            children.add(child);
+            return child;
+          },
+          jobAttacher: (_) => FakeAsrJobHandle(),
+        );
+        final controller = LocalAsrController(
+          manager: manager,
+          sidecar: sidecar,
+          translator: translator,
+          translateEnabled: true,
+          bilingual: true,
+          libmpvPathResolver: () => r'C:\app\libmpv-2.dll',
+        );
+        addTearDown(() {
+          controller.dispose();
+          manager.dispose();
+        });
+        final owner = Object();
+        controller.setMediaTitle('English Tech Talk');
+        controller.setLookaheadSource(
+          owner,
+          const AsrLookaheadSource(
+            mediaUrl: 'https://cdn.example/audio.m4s',
+            backupUrl: 'https://cdn2.example/audio.m4s',
+            referer: 'https://www.bilibili.com/',
+            userAgent: 'TestUA',
+            positionMs: 0,
+            isPgc: false,
+          ),
+        );
+        await controller.activate(
+          owner: owner,
+          targetPid: 42,
+          profile: AsrProfileId.sensevoiceMultiVulkan,
+        );
+        await flushAsrMicrotasks();
+        final child = children.single;
+        final start = jsonDecode(child.sentLines.first) as Map<String, dynamic>;
+        expect(start['mode'], 'lookahead');
+        expect(start['mediaUrl'], 'https://cdn.example/audio.m4s');
+        expect(start['libmpvPath'], r'C:\app\libmpv-2.dll');
+        expect(start['lookaheadMs'], 25000);
+
+        child.emitReady(
+          epoch: 1,
+          backend: 'vulkan',
+          deviceName: 'RTX 4050',
+          mode: 'lookahead',
+          capabilities: const ['lookahead'],
+        );
+        await flushAsrMicrotasks();
+        expect(controller.isLookaheadActive, isTrue);
+
+        translator.nextReply = '大家好';
+        child.emitCue(
+          epoch: 1,
+          seq: 1,
+          startMs: 1000,
+          endMs: 4000,
+          text: 'Hello everyone',
+          lang: 'en',
+        );
+        child.emitCue(
+          epoch: 1,
+          seq: 2,
+          startMs: 25000,
+          endMs: 29000,
+          text: 'Way ahead line',
+          lang: 'en',
+        );
+        child.emitHorizon(epoch: 1, decodedMs: 24000, inferredMs: 29000);
+        await flushAsrMicrotasks();
+        // Only cue 1 (within 15s) was translated, single call.
+        expect(translator.calls, 1);
+        expect(translator.lastTexts, ['Hello everyone']);
+
+        // Muted/paused must NOT replace lookahead captions with muted hint.
+        controller.syncSession(
+          owner: owner,
+          playing: false,
+          muted: true,
+          volume: 0,
+          pipActive: false,
+        );
+        controller.syncPlaybackPosition(
+          owner: owner,
+          position: const Duration(milliseconds: 1500),
+          paused: true,
+        );
+        await flushAsrMicrotasks();
+        expect(controller.activeFrame.value.primary, 'Hello everyone');
+        expect(controller.activeFrame.value.secondary, '大家好');
+        expect(controller.lookaheadBufferedAheadMs, 27500);
+
+        // Explicit seek bumps epoch and drops stale cues.
+        controller.syncPlaybackPosition(
+          owner: owner,
+          position: const Duration(milliseconds: 45000),
+          paused: false,
+          explicitSeek: true,
+        );
+        await flushAsrMicrotasks();
+        final seekCmd = jsonDecode(child.sentLines.last) as Map<String, dynamic>;
+        expect(seekCmd['type'], 'seek');
+        expect(seekCmd['positionMs'], 45000);
+        expect(seekCmd['epoch'], 2);
+        expect(controller.activeFrame.value.isEmpty, isTrue);
+
+        // Stale epoch 1 cue ignored.
+        child.emitCue(
+          epoch: 1,
+          seq: 99,
+          startMs: 45000,
+          endMs: 48000,
+          text: 'Stale cue',
+          lang: 'en',
+        );
+        await flushAsrMicrotasks();
+        expect(controller.activeFrame.value.isEmpty, isTrue);
+      },
+    );
+
+    test(
+      'lookahead falls back automatically to WASAPI on missing capability or stream failure',
+      () async {
+        final manager = FakePluginManager(gpuInstalledValue: true);
+        final children = <FakeAsrChildProcess>[];
+        final sidecar = LocalAsrSidecar(
+          processStarter: (_, _) async {
+            final child = FakeAsrChildProcess(id: 950 + children.length);
+            children.add(child);
+            return child;
+          },
+          jobAttacher: (_) => FakeAsrJobHandle(),
+        );
+        final controller = LocalAsrController(
+          manager: manager,
+          sidecar: sidecar,
+          libmpvPathResolver: () => r'C:\app\libmpv-2.dll',
+        );
+        addTearDown(() {
+          controller.dispose();
+          manager.dispose();
+        });
+        final owner = Object();
+        controller.setLookaheadSource(
+          owner,
+          const AsrLookaheadSource(mediaUrl: 'https://cdn.example/a.m4s'),
+        );
+        await controller.activate(
+          owner: owner,
+          targetPid: 42,
+          profile: AsrProfileId.sensevoiceMultiVulkan,
+        );
+        await flushAsrMicrotasks();
+        expect(children, hasLength(1));
+
+        // Simulate older sidecar without `lookahead` capability.
+        children[0].emitReady(epoch: 1, backend: 'vulkan');
+        await flushAsrMicrotasks();
+        expect(children, hasLength(2));
+        final fallbackStart =
+            jsonDecode(children[1].sentLines.first) as Map<String, dynamic>;
+        expect(fallbackStart.containsKey('mode'), isFalse);
+        expect(controller.isLookaheadActive, isFalse);
+        expect(controller.lookaheadFallbackReason, 'SIDECAR_NO_LOOKAHEAD');
+        children[1].emitReady(epoch: 2, backend: 'vulkan');
+        await flushAsrMicrotasks();
+        expect(controller.phase, LocalAsrPhase.running);
+      },
+    );
+
+    test(
+      'lookahead error fallback and PGC exclusion stay on WASAPI',
+      () async {
+        final manager = FakePluginManager(gpuInstalledValue: true);
+        final children = <FakeAsrChildProcess>[];
+        final sidecar = LocalAsrSidecar(
+          processStarter: (_, _) async {
+            final child = FakeAsrChildProcess(id: 980 + children.length);
+            children.add(child);
+            return child;
+          },
+          jobAttacher: (_) => FakeAsrJobHandle(),
+        );
+        final controller = LocalAsrController(
+          manager: manager,
+          sidecar: sidecar,
+          libmpvPathResolver: () => r'C:\app\libmpv-2.dll',
+        );
+        addTearDown(() {
+          controller.dispose();
+          manager.dispose();
+        });
+        final owner = Object();
+        // PGC must never enter lookahead.
+        controller.setLookaheadSource(
+          owner,
+          const AsrLookaheadSource(
+            mediaUrl: 'https://cdn.example/pgc.m4s',
+            isPgc: true,
+          ),
+        );
+        await controller.activate(
+          owner: owner,
+          targetPid: 42,
+          profile: AsrProfileId.sensevoiceMultiVulkan,
+        );
+        await flushAsrMicrotasks();
+        final pgcStart =
+            jsonDecode(children[0].sentLines.first) as Map<String, dynamic>;
+        expect(pgcStart.containsKey('mode'), isFalse);
+        await controller.disable(owner: owner);
+
+        // Fatal LOOKAHEAD_OPEN_FAILED triggers clean WASAPI fallback.
+        controller.setLookaheadSource(
+          owner,
+          const AsrLookaheadSource(mediaUrl: 'https://cdn.example/ugc.m4s'),
+        );
+        await controller.activate(
+          owner: owner,
+          targetPid: 42,
+          profile: AsrProfileId.sensevoiceMultiVulkan,
+        );
+        await flushAsrMicrotasks();
+        children[1].emitReady(
+          epoch: 2,
+          backend: 'vulkan',
+          mode: 'lookahead',
+          capabilities: const ['lookahead'],
+        );
+        await flushAsrMicrotasks();
+        children[1].emitError(
+          code: 'LOOKAHEAD_OPEN_FAILED',
+          epoch: 2,
+          fatal: true,
+        );
+        await flushAsrMicrotasks();
+        expect(children, hasLength(3));
+        expect(controller.lookaheadFallbackReason, 'LOOKAHEAD_OPEN_FAILED');
+        final thirdStart =
+            jsonDecode(children[2].sentLines.first) as Map<String, dynamic>;
+        expect(thirdStart.containsKey('mode'), isFalse);
+      },
+    );
+
+    test(
+      'lookahead segments mid-cue, adapts lookaheadMs dynamically, and handles backend fallback events',
+      () async {
+        final manager = FakePluginManager(gpuInstalledValue: true);
+        final children = <FakeAsrChildProcess>[];
+        final sidecar = LocalAsrSidecar(
+          processStarter: (_, _) async {
+            final child = FakeAsrChildProcess(id: 300 + children.length);
+            children.add(child);
+            return child;
+          },
+          jobAttacher: (_) => FakeAsrJobHandle(),
+        );
+        final translator = _FakeSubtitleTranslator();
+        final controller = LocalAsrController(
+          manager: manager,
+          sidecar: sidecar,
+          translator: translator,
+          translateEnabled: true,
+          bilingual: false,
+          libmpvPathResolver: () => r'C:\app\libmpv-2.dll',
+        );
+        addTearDown(() {
+          controller.dispose();
+          manager.dispose();
+        });
+        final owner = Object();
+        controller.setLookaheadSource(
+          owner,
+          const AsrLookaheadSource(
+            mediaUrl: 'https://cdn.example/audio.m4s',
+            positionMs: 0,
+          ),
+        );
+        await controller.activate(
+          owner: owner,
+          targetPid: 42,
+          profile: AsrProfileId.sensevoiceMultiVulkan,
+        );
+        await flushAsrMicrotasks();
+        final child = children.single;
+        child.emitReady(
+          epoch: 1,
+          backend: 'vulkan',
+          deviceName: 'RTX 4050',
+          mode: 'lookahead',
+          capabilities: const ['lookahead'],
+        );
+        await flushAsrMicrotasks();
+
+        // Single sentence with commas translated once; display cuts mid-cue without commas.
+        translator.nextReply = '第一段中文，第二段中文，第三段中文！';
+        child.emitCue(
+          epoch: 1,
+          seq: 1,
+          startMs: 0,
+          endMs: 6000,
+          text: 'まず最初です、次の話です、最後です！',
+          lang: 'ja',
+        );
+        await flushAsrMicrotasks();
+        expect(translator.calls, 1);
+
+        controller.syncPlaybackPosition(
+          owner: owner,
+          position: const Duration(milliseconds: 500),
+          paused: false,
+        );
+        expect(controller.activeFrame.value.primary, '第一段中文');
+        expect(controller.activeFrame.value.secondary, isEmpty);
+
+        // Same cue.seq=1, advance smoothly (no implicit >3.5s jump) -> activeFrame must update.
+        controller.syncPlaybackPosition(
+          owner: owner,
+          position: const Duration(milliseconds: 2500),
+          paused: false,
+        );
+        controller.syncPlaybackPosition(
+          owner: owner,
+          position: const Duration(milliseconds: 4500),
+          paused: false,
+        );
+        controller.syncPlaybackPosition(
+          owner: owner,
+          position: const Duration(milliseconds: 5500),
+          paused: false,
+        );
+        expect(controller.activeFrame.value.primary, '第三段中文');
+        expect(controller.activeFrame.value.primary, isNot(contains('，')));
+
+        // Rate 2.0 expands lookaheadMs immediately to 50000.
+        controller.syncSession(
+          owner: owner,
+          playing: true,
+          muted: false,
+          volume: 80,
+          pipActive: false,
+          rate: 2.0,
+        );
+        await flushAsrMicrotasks();
+        final expandCmd =
+            jsonDecode(child.sentLines.last) as Map<String, dynamic>;
+        expect(expandCmd['type'], 'playback');
+        expect(expandCmd['lookaheadMs'], 50000);
+
+        // Buffering shrinks immediately to 12000 (bypasses cooldown).
+        controller.syncPlaybackPosition(
+          owner: owner,
+          position: const Duration(milliseconds: 5600),
+          paused: false,
+          rate: 2.0,
+          buffering: true,
+        );
+        await flushAsrMicrotasks();
+        final shrinkCmd =
+            jsonDecode(child.sentLines.last) as Map<String, dynamic>;
+        expect(shrinkCmd['type'], 'playback');
+        expect(shrinkCmd['lookaheadMs'], 12000);
+
+        // Runtime backend fallback event updates UI truth honestly.
+        child.emitJson({
+          'type': 'backend',
+          'epoch': 1,
+          'backend': 'cpu',
+          'deviceName': 'CPU Fallback',
+        });
+        await flushAsrMicrotasks();
+        expect(controller.detectedBackend, 'cpu');
+        expect(controller.isUsingCpuFallback, isTrue);
+        expect(controller.deviceName, 'CPU Fallback');
+      },
+    );
+
+    test(
+      'Zipformer CPU enables lookahead on UGC VOD and falls back on legacy sidecar',
+      () async {
+        final manager = FakePluginManager(installedValue: true);
+        final children = <FakeAsrChildProcess>[];
+        final sidecar = LocalAsrSidecar(
+          processStarter: (_, _) async {
+            final child = FakeAsrChildProcess(id: 400 + children.length);
+            children.add(child);
+            return child;
+          },
+          jobAttacher: (_) => FakeAsrJobHandle(),
+        );
+        final translator = _FakeSubtitleTranslator();
+        final controller = LocalAsrController(
+          manager: manager,
+          sidecar: sidecar,
+          translator: translator,
+          translateEnabled: true,
+          bilingual: false,
+          libmpvPathResolver: () => r'C:\app\libmpv-2.dll',
+        );
+        addTearDown(() {
+          controller.dispose();
+          manager.dispose();
+        });
+        final owner = Object();
+        controller.setLookaheadSource(
+          owner,
+          const AsrLookaheadSource(
+            mediaUrl: 'https://cdn.example/en.m4s',
+            positionMs: 0,
+          ),
+        );
+        await controller.activate(
+          owner: owner,
+          targetPid: 42,
+          profile: AsrProfileId.zipformerZhEnCpu,
+        );
+        await flushAsrMicrotasks();
+        final start =
+            jsonDecode(children.first.sentLines.first) as Map<String, dynamic>;
+        expect(start['mode'], 'lookahead');
+        expect(start['lookaheadMs'], 20000);
+        expect(start.containsKey('stripPunctuation'), isFalse);
+
+        // Older kirami-asr.exe without capabilities falls back seamlessly.
+        children.first.emitReady(epoch: 1, backend: 'cpu');
+        await flushAsrMicrotasks();
+        expect(children, hasLength(2));
+        expect(controller.lookaheadFallbackReason, 'SIDECAR_NO_LOOKAHEAD');
+        final fbStart =
+            jsonDecode(children[1].sentLines.first) as Map<String, dynamic>;
+        expect(fbStart.containsKey('mode'), isFalse);
+
+        // Modern kirami-asr.exe runs CPU lookahead and pre-translates.
+        await controller.disable(owner: owner);
+        controller.setLookaheadSource(
+          owner,
+          const AsrLookaheadSource(
+            mediaUrl: 'https://cdn.example/en.m4s',
+            positionMs: 0,
+          ),
+        );
+        await controller.activate(
+          owner: owner,
+          targetPid: 42,
+          profile: AsrProfileId.zipformerZhEnCpu,
+        );
+        await flushAsrMicrotasks();
+        children[2].emitReady(
+          epoch: children[2].sentLines.isEmpty
+              ? 1
+              : (jsonDecode(children[2].sentLines.first)
+                      as Map<String, dynamic>)['epoch']
+                  as int,
+          backend: 'cpu',
+          mode: 'lookahead',
+          capabilities: const ['lookahead'],
+        );
+        await flushAsrMicrotasks();
+        expect(controller.isLookaheadActive, isTrue);
+        translator.nextReply = '早上好';
+        final activeEpoch =
+            (jsonDecode(children[2].sentLines.first)
+                    as Map<String, dynamic>)['epoch']
+                as int;
+        children[2].emitCue(
+          epoch: activeEpoch,
+          seq: 1,
+          startMs: 500,
+          endMs: 2500,
+          text: 'Good morning',
+        );
+        await flushAsrMicrotasks();
+        expect(translator.calls, 1);
+        expect(translator.lastTexts.single, 'Good morning');
+      },
+    );
+
+    test(
+      'lookahead sends catch-up seek when playback drifted over 2.5s before ready',
+      () async {
+        final manager = FakePluginManager(installedValue: true);
+        final children = <FakeAsrChildProcess>[];
+        final sidecar = LocalAsrSidecar(
+          processStarter: (_, _) async {
+            final child = FakeAsrChildProcess(id: 500 + children.length);
+            children.add(child);
+            return child;
+          },
+          jobAttacher: (_) => FakeAsrJobHandle(),
+        );
+        final controller = LocalAsrController(
+          manager: manager,
+          sidecar: sidecar,
+          libmpvPathResolver: () => r'C:\app\libmpv-2.dll',
+        );
+        addTearDown(() {
+          controller.dispose();
+          manager.dispose();
+        });
+        final owner = Object();
+        controller.setLookaheadSource(
+          owner,
+          const AsrLookaheadSource(
+            mediaUrl: 'https://cdn.example/en.m4s',
+            positionMs: 10000,
+          ),
+        );
+        await controller.activate(
+          owner: owner,
+          targetPid: 42,
+          profile: AsrProfileId.zipformerZhEnCpu,
+        );
+        await flushAsrMicrotasks();
+        // Video advances 7s while ONNX loads before `ready`.
+        controller.syncPlaybackPosition(
+          owner: owner,
+          position: const Duration(milliseconds: 17000),
+          paused: false,
+        );
+        children.single.emitReady(
+          epoch: 1,
+          backend: 'cpu',
+          mode: 'lookahead',
+          capabilities: const ['lookahead'],
+        );
+        await flushAsrMicrotasks();
+        final cmds = children.single.sentLines
+            .map((line) => jsonDecode(line) as Map<String, dynamic>)
+            .toList();
+        final seekCmd = cmds.firstWhere((c) => c['type'] == 'seek');
+        expect(seekCmd['epoch'], 2);
+        expect(seekCmd['positionMs'], 17000);
+        final playbackCmd = cmds.lastWhere((c) => c['type'] == 'playback');
+        expect(playbackCmd['epoch'], 2);
+        expect(playbackCmd['positionMs'], 17000);
+      },
+    );
   });
 }
 

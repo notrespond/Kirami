@@ -118,6 +118,23 @@ class PasswordLoginPanelState extends ConsumerState<PasswordLoginPanel> {
     _scheduleDeferredFocus();
   }
 
+  @override
+  void didUpdateWidget(covariant PasswordLoginPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.mode != widget.mode) {
+      _cleanupAsync();
+      if (oldWidget.mode == DesktopAuthMode.password) {
+        _passwordCtrl.clear();
+        _obscurePassword = true;
+      }
+      _stage = _PanelStage.form;
+      _busySmsSend = false;
+      _busySmsVerify = false;
+      _error = null;
+      _scheduleDeferredFocus();
+    }
+  }
+
   void _scheduleDeferredFocus() {
     _focusTimer?.cancel();
     // Wait until the 220ms tab height/fade transition completes before waking
@@ -283,9 +300,15 @@ class PasswordLoginPanelState extends ConsumerState<PasswordLoginPanel> {
         _stage = _PanelStage.form;
       });
       _smsLoginCodeFocus.requestFocus();
-    } on GeetestCancelledException {
+    } on GeetestCancelledException catch (err) {
       if (!mounted || token.isCancelled) return;
-      setState(() => _stage = _PanelStage.form);
+      debugPrint('[auth-sms] captcha cancelled reason=${err.reason ?? 'manual'}');
+      setState(() {
+        _stage = _PanelStage.form;
+        if (err.reason == 'widget_closed') {
+          _error = '未完成人机验证或验证窗口已提前关闭，请重试';
+        }
+      });
     } on GeetestErrorException catch (err) {
       if (!mounted || token.isCancelled) return;
       setState(() {
@@ -445,9 +468,15 @@ class PasswordLoginPanelState extends ConsumerState<PasswordLoginPanel> {
       );
       if (!mounted || token.isCancelled) return;
       _handleOutcome(outcome);
-    } on GeetestCancelledException {
+    } on GeetestCancelledException catch (err) {
       if (!mounted || token.isCancelled) return;
-      setState(() => _stage = _PanelStage.form);
+      debugPrint('[auth-pwd] captcha cancelled reason=${err.reason ?? 'manual'}');
+      setState(() {
+        _stage = _PanelStage.form;
+        if (err.reason == 'widget_closed') {
+          _error = '未完成人机验证或验证窗口已提前关闭，请重试';
+        }
+      });
     } on GeetestErrorException catch (err) {
       if (!mounted || token.isCancelled) return;
       setState(() {
@@ -573,16 +602,27 @@ class PasswordLoginPanelState extends ConsumerState<PasswordLoginPanel> {
 
   @override
   Widget build(BuildContext context) {
+    // Keep the autoDispose auth service (and its isolated cookie jar/Dio)
+    // alive while the user solves the captcha and submits the form.
+    if (widget.serviceOverride == null) {
+      ref.watch(passwordAuthServiceProvider);
+    }
     final cs = Theme.of(context).colorScheme;
     if (_stage == _PanelStage.riskSmsVerify) {
       return _buildRiskSmsView(cs);
     }
-    return widget.mode == DesktopAuthMode.sms
-        ? _buildDirectSmsView(cs)
-        : _buildPasswordView(cs);
+    return _buildMorphingFormView(cs);
   }
 
-  Widget _buildDirectSmsView(ColorScheme cs) {
+  Widget _buildMorphingFormView(ColorScheme cs) {
+    final isSms = widget.mode == DesktopAuthMode.sms;
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final morphDuration = disableAnimations
+        ? Duration.zero
+        : const Duration(milliseconds: 240);
+    final fadeDuration = disableAnimations
+        ? Duration.zero
+        : const Duration(milliseconds: 160);
     final inProgress =
         _stage == _PanelStage.verifyingCaptcha ||
         _stage == _PanelStage.submittingLogin;
@@ -591,39 +631,80 @@ class PasswordLoginPanelState extends ConsumerState<PasswordLoginPanel> {
       _PanelStage.submittingLogin => '正在登录...',
       _ => '登录',
     };
+    final activeRow1Ctrl = isSms ? _phoneCtrl : _accountCtrl;
+    final activeRow1Focus = isSms ? _phoneFocus : _accountFocus;
 
     return Column(
-      key: const ValueKey('sms-login-view'),
+      key: const ValueKey('auth-morph-form-view'),
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _M3eAuthTextField(
-          fieldKey: const Key('sms-login-phone'),
-          controller: _phoneCtrl,
-          focusNode: _phoneFocus,
-          hintText: '手机号',
+          fieldKey: Key(isSms ? 'sms-login-phone' : 'password-login-account'),
+          controller: activeRow1Ctrl,
+          focusNode: activeRow1Focus,
+          hintText: isSms ? '手机号' : '手机号 / 邮箱',
           enabled: !inProgress,
-          keyboardType: TextInputType.phone,
-          inputFormatters: [
-            FilteringTextInputFormatter.digitsOnly,
-            LengthLimitingTextInputFormatter(15),
-          ],
+          keyboardType: isSms ? TextInputType.phone : TextInputType.text,
+          inputFormatters: isSms
+              ? [
+                  FilteringTextInputFormatter.digitsOnly,
+                  LengthLimitingTextInputFormatter(15),
+                ]
+              : const [],
           textInputAction: TextInputAction.next,
-          onSubmitted: (_) => _smsLoginCodeFocus.requestFocus(),
-          leading: _DialCodePill(
-            buttonKey: _cidKey,
-            cid: _cid,
-            enabled: !inProgress && !_busySmsSend,
-            onTap: _pickCountryCode,
+          onSubmitted: (_) =>
+              (isSms ? _smsLoginCodeFocus : _passwordFocus).requestFocus(),
+          contentLeftPadding: isSms ? 8 : 14,
+          morphDuration: morphDuration,
+          leading: ClipRect(
+            child: AnimatedAlign(
+              duration: morphDuration,
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.centerLeft,
+              widthFactor: isSms ? 1.0 : 0.0,
+              child: AnimatedOpacity(
+                duration: fadeDuration,
+                curve: Curves.easeOutCubic,
+                opacity: isSms ? 1.0 : 0.0,
+                child: AnimatedScale(
+                  duration: morphDuration,
+                  curve: isSms
+                      ? const Cubic(0.34, 1.26, 0.64, 1.0)
+                      : Curves.easeInCubic,
+                  scale: isSms ? 1.0 : 0.82,
+                  alignment: Alignment.centerLeft,
+                  child: IgnorePointer(
+                    ignoring: !isSms,
+                    child: ExcludeSemantics(
+                      excluding: !isSms,
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: _DialCodePill(
+                          buttonKey: _cidKey,
+                          cid: _cid,
+                          enabled: isSms && !inProgress && !_busySmsSend,
+                          onTap: _pickCountryCode,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
-          trailing: _phoneCtrl.text.isNotEmpty && !inProgress
+          trailing: activeRow1Ctrl.text.isNotEmpty && !inProgress
               ? _TrailingFieldIconButton(
-                  buttonKey: const Key('sms-login-clear-phone'),
+                  buttonKey: Key(
+                    isSms
+                        ? 'sms-login-clear-phone'
+                        : 'password-login-clear-account',
+                  ),
                   icon: Icons.close_rounded,
-                  tooltip: '清空手机号',
+                  tooltip: isSms ? '清空手机号' : '清空账号',
                   onTap: () {
-                    _phoneCtrl.clear();
-                    _phoneFocus.requestFocus();
+                    activeRow1Ctrl.clear();
+                    activeRow1Focus.requestFocus();
                   },
                 )
               : null,
@@ -633,27 +714,102 @@ class PasswordLoginPanelState extends ConsumerState<PasswordLoginPanel> {
           children: [
             Expanded(
               child: _M3eAuthTextField(
-                fieldKey: const Key('sms-login-code'),
-                controller: _smsLoginCodeCtrl,
-                focusNode: _smsLoginCodeFocus,
-                hintText: '6 位短信验证码',
+                fieldKey: Key(
+                  isSms ? 'sms-login-code' : 'password-login-password',
+                ),
+                controller: isSms ? _smsLoginCodeCtrl : _passwordCtrl,
+                focusNode: isSms ? _smsLoginCodeFocus : _passwordFocus,
+                hintText: isSms ? '6 位短信验证码' : '密码',
                 enabled: !inProgress,
-                keyboardType: TextInputType.number,
-                inputFormatters: [
-                  FilteringTextInputFormatter.digitsOnly,
-                  LengthLimitingTextInputFormatter(6),
-                ],
+                obscureText: !isSms && _obscurePassword,
+                keyboardType: isSms
+                    ? TextInputType.number
+                    : TextInputType.visiblePassword,
+                inputFormatters: isSms
+                    ? [
+                        FilteringTextInputFormatter.digitsOnly,
+                        LengthLimitingTextInputFormatter(6),
+                      ]
+                    : const [],
                 textInputAction: TextInputAction.done,
-                onSubmitted: (_) => _submitDirectSmsLogin(),
+                onSubmitted: (_) =>
+                    isSms ? _submitDirectSmsLogin() : _submitPassword(),
+                morphDuration: morphDuration,
+                trailing: ClipRect(
+                  child: AnimatedAlign(
+                    duration: morphDuration,
+                    curve: Curves.easeOutCubic,
+                    alignment: Alignment.centerRight,
+                    widthFactor: isSms ? 0.0 : 1.0,
+                    child: AnimatedOpacity(
+                      duration: fadeDuration,
+                      curve: Curves.easeOutCubic,
+                      opacity: isSms ? 0.0 : 1.0,
+                      child: AnimatedScale(
+                        duration: morphDuration,
+                        curve: Curves.easeOutCubic,
+                        scale: isSms ? 0.72 : 1.0,
+                        child: IgnorePointer(
+                          ignoring: isSms,
+                          child: ExcludeSemantics(
+                            excluding: isSms,
+                            child: _TrailingFieldIconButton(
+                              key: const ValueKey('row2-trail-eye'),
+                              buttonKey: const Key(
+                                'password-login-toggle-obscure',
+                              ),
+                              icon: _obscurePassword
+                                  ? Icons.visibility_outlined
+                                  : Icons.visibility_off_outlined,
+                              tooltip: _obscurePassword ? '显示密码' : '隐藏密码',
+                              onTap: () => setState(
+                                () => _obscurePassword = !_obscurePassword,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
-            const SizedBox(width: 8),
-            _SmsCountdownButton(
-              buttonKey: const Key('sms-login-send'),
-              countdown: _smsLoginCountdown,
-              busy: _busySmsSend,
-              enabled: !inProgress || _busySmsSend,
-              onTap: _sendDirectSms,
+            ClipRect(
+              child: AnimatedAlign(
+                duration: morphDuration,
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.centerRight,
+                widthFactor: isSms ? 1.0 : 0.0,
+                child: AnimatedOpacity(
+                  duration: fadeDuration,
+                  curve: Curves.easeOutCubic,
+                  opacity: isSms ? 1.0 : 0.0,
+                  child: AnimatedScale(
+                    duration: morphDuration,
+                    curve: isSms
+                        ? const Cubic(0.34, 1.26, 0.64, 1.0)
+                        : Curves.easeInCubic,
+                    scale: isSms ? 1.0 : 0.72,
+                    alignment: Alignment.centerRight,
+                    child: IgnorePointer(
+                      ignoring: !isSms,
+                      child: ExcludeSemantics(
+                        excluding: !isSms,
+                        child: Padding(
+                          padding: const EdgeInsets.only(left: 8),
+                          child: _SmsCountdownButton(
+                            buttonKey: const Key('sms-login-send'),
+                            countdown: _smsLoginCountdown,
+                            busy: _busySmsSend,
+                            enabled: isSms && (!inProgress || _busySmsSend),
+                            onTap: _sendDirectSms,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
           ],
         ),
@@ -666,84 +822,11 @@ class PasswordLoginPanelState extends ConsumerState<PasswordLoginPanel> {
         ],
         const SizedBox(height: 18),
         _M3eMorphingPrimaryButton(
-          buttonKey: const Key('sms-login-submit'),
+          buttonKey: Key(isSms ? 'sms-login-submit' : 'password-login-submit'),
           label: primaryLabel,
-          enabled: _canSubmitDirectSms,
+          enabled: isSms ? _canSubmitDirectSms : _canSubmitPassword,
           loading: inProgress,
-          onTap: _submitDirectSmsLogin,
-        ),
-      ],
-    );
-  }
-
-  Widget _buildPasswordView(ColorScheme cs) {
-    final inProgress =
-        _stage == _PanelStage.verifyingCaptcha ||
-        _stage == _PanelStage.submittingLogin;
-    final primaryLabel = switch (_stage) {
-      _PanelStage.verifyingCaptcha => '正在进行人机验证...',
-      _PanelStage.submittingLogin => '正在登录...',
-      _ => '登录',
-    };
-
-    return Column(
-      key: const ValueKey('password-login-view'),
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _M3eAuthTextField(
-          fieldKey: const Key('password-login-account'),
-          controller: _accountCtrl,
-          focusNode: _accountFocus,
-          hintText: '手机号 / 邮箱',
-          enabled: !inProgress,
-          textInputAction: TextInputAction.next,
-          onSubmitted: (_) => _passwordFocus.requestFocus(),
-          trailing: _accountCtrl.text.isNotEmpty && !inProgress
-              ? _TrailingFieldIconButton(
-                  buttonKey: const Key('password-login-clear-account'),
-                  icon: Icons.close_rounded,
-                  tooltip: '清空账号',
-                  onTap: () {
-                    _accountCtrl.clear();
-                    _accountFocus.requestFocus();
-                  },
-                )
-              : null,
-        ),
-        const SizedBox(height: 12),
-        _M3eAuthTextField(
-          fieldKey: const Key('password-login-password'),
-          controller: _passwordCtrl,
-          focusNode: _passwordFocus,
-          hintText: '密码',
-          enabled: !inProgress,
-          obscureText: _obscurePassword,
-          textInputAction: TextInputAction.done,
-          onSubmitted: (_) => _submitPassword(),
-          trailing: _TrailingFieldIconButton(
-            buttonKey: const Key('password-login-toggle-obscure'),
-            icon: _obscurePassword
-                ? Icons.visibility_outlined
-                : Icons.visibility_off_outlined,
-            tooltip: _obscurePassword ? '显示密码' : '隐藏密码',
-            onTap: () => setState(() => _obscurePassword = !_obscurePassword),
-          ),
-        ),
-        if (_error != null) ...[
-          const SizedBox(height: 10),
-          Text(
-            _error!,
-            style: TextStyle(color: cs.error, fontSize: 12, height: 1.4),
-          ),
-        ],
-        const SizedBox(height: 18),
-        _M3eMorphingPrimaryButton(
-          buttonKey: const Key('password-login-submit'),
-          label: primaryLabel,
-          enabled: _canSubmitPassword,
-          loading: inProgress,
-          onTap: _submitPassword,
+          onTap: isSms ? _submitDirectSmsLogin : _submitPassword,
         ),
       ],
     );
@@ -934,6 +1017,8 @@ class _M3eAuthTextField extends StatefulWidget {
     this.onSubmitted,
     this.leading,
     this.trailing,
+    this.contentLeftPadding,
+    this.morphDuration = const Duration(milliseconds: 240),
   });
 
   final Key fieldKey;
@@ -948,6 +1033,8 @@ class _M3eAuthTextField extends StatefulWidget {
   final ValueChanged<String>? onSubmitted;
   final Widget? leading;
   final Widget? trailing;
+  final double? contentLeftPadding;
+  final Duration morphDuration;
 
   @override
   State<_M3eAuthTextField> createState() => _M3eAuthTextFieldState();
@@ -961,6 +1048,16 @@ class _M3eAuthTextFieldState extends State<_M3eAuthTextField> {
     super.initState();
     _focused = widget.focusNode.hasFocus;
     widget.focusNode.addListener(_handleFocus);
+  }
+
+  @override
+  void didUpdateWidget(covariant _M3eAuthTextField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.focusNode != widget.focusNode) {
+      oldWidget.focusNode.removeListener(_handleFocus);
+      _focused = widget.focusNode.hasFocus;
+      widget.focusNode.addListener(_handleFocus);
+    }
   }
 
   void _handleFocus() {
@@ -979,14 +1076,11 @@ class _M3eAuthTextFieldState extends State<_M3eAuthTextField> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final radius = BorderRadius.circular(_focused ? 12 : 16);
+    final leftPad = widget.contentLeftPadding ?? (widget.leading != null ? 8.0 : 14.0);
     return AnimatedContainer(
       duration: const Duration(milliseconds: 200),
       curve: Curves.easeOutCubic,
       height: 46,
-      padding: EdgeInsets.only(
-        left: widget.leading != null ? 8 : 14,
-        right: 8,
-      ),
       decoration: BoxDecoration(
         color: _focused ? cs.surfaceContainerHighest : cs.surfaceContainerHigh,
         borderRadius: radius,
@@ -994,42 +1088,44 @@ class _M3eAuthTextFieldState extends State<_M3eAuthTextField> {
             ? Border.all(color: cs.primary, width: 1.5)
             : Border.all(color: Colors.transparent, width: 1.5),
       ),
-      child: Row(
-        children: [
-          if (widget.leading != null) ...[
-            widget.leading!,
-            const SizedBox(width: 8),
-          ],
-          Expanded(
-            child: TextField(
-              key: widget.fieldKey,
-              controller: widget.controller,
-              focusNode: widget.focusNode,
-              enabled: widget.enabled,
-              obscureText: widget.obscureText,
-              keyboardType: widget.keyboardType,
-              inputFormatters: widget.inputFormatters,
-              textInputAction: widget.textInputAction,
-              onSubmitted: widget.onSubmitted,
-              contextMenuBuilder: buildPiliEditableContextMenu,
-              style: TextStyle(color: cs.onSurface, fontSize: 13.5),
-              decoration: InputDecoration(
-                isDense: true,
-                border: InputBorder.none,
-                hintText: widget.hintText,
-                hintStyle: TextStyle(
-                  color: cs.onSurfaceVariant.withValues(alpha: 0.72),
-                  fontSize: 13.5,
+      child: AnimatedPadding(
+        duration: widget.morphDuration,
+        curve: Curves.easeOutCubic,
+        padding: EdgeInsets.only(left: leftPad, right: 8),
+        child: Row(
+          children: [
+            if (widget.leading != null) widget.leading!,
+            Expanded(
+              child: TextField(
+                key: widget.fieldKey,
+                controller: widget.controller,
+                focusNode: widget.focusNode,
+                enabled: widget.enabled,
+                obscureText: widget.obscureText,
+                keyboardType: widget.keyboardType,
+                inputFormatters: widget.inputFormatters,
+                textInputAction: widget.textInputAction,
+                onSubmitted: widget.onSubmitted,
+                contextMenuBuilder: buildPiliEditableContextMenu,
+                style: TextStyle(color: cs.onSurface, fontSize: 13.5),
+                decoration: InputDecoration(
+                  isDense: true,
+                  border: InputBorder.none,
+                  hintText: widget.hintText,
+                  hintStyle: TextStyle(
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.72),
+                    fontSize: 13.5,
+                  ),
+                  contentPadding: EdgeInsets.zero,
                 ),
-                contentPadding: EdgeInsets.zero,
               ),
             ),
-          ),
-          if (widget.trailing != null) ...[
-            const SizedBox(width: 4),
-            widget.trailing!,
+            if (widget.trailing != null) ...[
+              const SizedBox(width: 4),
+              widget.trailing!,
+            ],
           ],
-        ],
+        ),
       ),
     );
   }
@@ -1037,6 +1133,7 @@ class _M3eAuthTextFieldState extends State<_M3eAuthTextField> {
 
 class _TrailingFieldIconButton extends StatefulWidget {
   const _TrailingFieldIconButton({
+    super.key,
     required this.buttonKey,
     required this.icon,
     required this.tooltip,

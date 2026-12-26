@@ -63,6 +63,8 @@ class AsrReadyEvent extends AsrEvent {
     this.captureDirect16k = false,
     this.backend = '',
     this.deviceName = '',
+    this.mode = '',
+    this.capabilities = const [],
   }) : super(type: 'ready');
 
   final int protocol;
@@ -72,6 +74,53 @@ class AsrReadyEvent extends AsrEvent {
   final int captureSampleRate;
   final int captureChannels;
   final bool captureDirect16k;
+  final String backend;
+  final String deviceName;
+  final String mode;
+  final List<String> capabilities;
+
+  bool get supportsLookahead => capabilities.contains('lookahead');
+}
+
+class AsrCueEvent extends AsrEvent {
+  const AsrCueEvent({
+    required super.epoch,
+    required this.seq,
+    required this.sentenceId,
+    required this.startMs,
+    required this.endMs,
+    required this.text,
+    this.lang = '',
+  }) : super(type: 'cue');
+
+  final int seq;
+  final int sentenceId;
+  final int startMs;
+  final int endMs;
+  final String text;
+  final String lang;
+}
+
+class AsrHorizonEvent extends AsrEvent {
+  const AsrHorizonEvent({
+    required super.epoch,
+    required this.decodedMs,
+    required this.inferredMs,
+    this.eof = false,
+  }) : super(type: 'horizon');
+
+  final int decodedMs;
+  final int inferredMs;
+  final bool eof;
+}
+
+class AsrBackendEvent extends AsrEvent {
+  const AsrBackendEvent({
+    required super.epoch,
+    required this.backend,
+    this.deviceName = '',
+  }) : super(type: 'backend');
+
   final String backend;
   final String deviceName;
 }
@@ -131,6 +180,16 @@ String encodeAsrStart({
   bool? preferGpu,
   bool? stripPunctuation,
   int? windowIntervalMs,
+  String? mode,
+  String? mediaUrl,
+  String? backupUrl,
+  String? libmpvPath,
+  String? userAgent,
+  String? referer,
+  String? cookie,
+  List<String>? headers,
+  int? startMs,
+  int? lookaheadMs,
 }) {
   return jsonEncode({
     'type': 'start',
@@ -143,6 +202,42 @@ String encodeAsrStart({
     'preferGpu': ?preferGpu,
     'stripPunctuation': ?stripPunctuation,
     'windowIntervalMs': ?windowIntervalMs,
+    if (mode != null && mode.isNotEmpty) 'mode': mode,
+    if (mediaUrl != null && mediaUrl.isNotEmpty) 'mediaUrl': mediaUrl,
+    if (backupUrl != null && backupUrl.isNotEmpty) 'backupUrl': backupUrl,
+    if (libmpvPath != null && libmpvPath.isNotEmpty) 'libmpvPath': libmpvPath,
+    if (userAgent != null && userAgent.isNotEmpty) 'userAgent': userAgent,
+    if (referer != null && referer.isNotEmpty) 'referer': referer,
+    if (cookie != null && cookie.isNotEmpty) 'cookie': cookie,
+    if (headers != null && headers.isNotEmpty) 'headers': headers,
+    'startMs': ?startMs,
+    'lookaheadMs': ?lookaheadMs,
+  });
+}
+
+String encodeAsrPlayback({
+  required int epoch,
+  required int positionMs,
+  required bool paused,
+  int? lookaheadMs,
+}) {
+  return jsonEncode({
+    'type': 'playback',
+    'epoch': epoch,
+    'positionMs': positionMs < 0 ? 0 : positionMs,
+    'paused': paused,
+    'lookaheadMs': ?lookaheadMs,
+  });
+}
+
+String encodeAsrSeek({
+  required int epoch,
+  required int positionMs,
+}) {
+  return jsonEncode({
+    'type': 'seek',
+    'epoch': epoch,
+    'positionMs': positionMs < 0 ? 0 : positionMs,
   });
 }
 
@@ -181,6 +276,13 @@ AsrEvent? parseAsrEventLine(String line) {
     if (type == 'ready') {
       final capture = decoded['capture'];
       final captureMap = capture is Map ? capture : const {};
+      final rawCaps = decoded['capabilities'];
+      final caps = rawCaps is List
+          ? [
+              for (final item in rawCaps)
+                if (item is String && item.trim().isNotEmpty) item.trim(),
+            ]
+          : const <String>[];
       return AsrReadyEvent(
         epoch: epoch,
         protocol: decoded['protocol'] is num
@@ -200,6 +302,50 @@ AsrEvent? parseAsrEventLine(String line) {
             ? (captureMap['channels'] as num).toInt()
             : 0,
         captureDirect16k: captureMap['direct16k'] == true,
+        backend: decoded['backend']?.toString().trim() ?? '',
+        deviceName: decoded['deviceName']?.toString().trim() ?? '',
+        mode: decoded['mode']?.toString().trim().toLowerCase() ?? '',
+        capabilities: caps,
+      );
+    }
+    if (type == 'cue') {
+      final seq = decoded['seq'] is num ? (decoded['seq'] as num).toInt() : 0;
+      final sentenceId = decoded['sentenceId'] is num
+          ? (decoded['sentenceId'] as num).toInt()
+          : 0;
+      final startMs = decoded['startMs'] is num
+          ? (decoded['startMs'] as num).toInt()
+          : 0;
+      final endMs = decoded['endMs'] is num
+          ? (decoded['endMs'] as num).toInt()
+          : startMs;
+      return AsrCueEvent(
+        epoch: epoch,
+        seq: seq,
+        sentenceId: sentenceId,
+        startMs: startMs < 0 ? 0 : startMs,
+        endMs: endMs < startMs ? startMs : endMs,
+        text: decoded['text']?.toString() ?? '',
+        lang: normalizeDetectedAsrLanguage(decoded['lang']?.toString()),
+      );
+    }
+    if (type == 'horizon') {
+      final decodedMs = decoded['decodedMs'] is num
+          ? (decoded['decodedMs'] as num).toInt()
+          : 0;
+      final inferredMs = decoded['inferredMs'] is num
+          ? (decoded['inferredMs'] as num).toInt()
+          : 0;
+      return AsrHorizonEvent(
+        epoch: epoch,
+        decodedMs: decodedMs < 0 ? 0 : decodedMs,
+        inferredMs: inferredMs < 0 ? 0 : inferredMs,
+        eof: decoded['eof'] == true,
+      );
+    }
+    if (type == 'backend') {
+      return AsrBackendEvent(
+        epoch: epoch,
         backend: decoded['backend']?.toString().trim() ?? '',
         deviceName: decoded['deviceName']?.toString().trim() ?? '',
       );

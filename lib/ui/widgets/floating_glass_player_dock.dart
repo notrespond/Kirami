@@ -12,6 +12,7 @@ import '../../../core/player/player_engine.dart';
 import '../../../core/player/player_session.dart';
 import '../../../core/player/shader_service.dart';
 import '../../../core/network/api_exception.dart';
+import '../../models/player_v2_meta.dart' show VideoChapter;
 import 'bili_motion.dart';
 import 'bili_segmented_control.dart';
 import 'bili_switch.dart';
@@ -28,6 +29,7 @@ import 'filmstrip_preview.dart';
 import 'player_dock_interaction.dart';
 import 'play_pause_dock_button.dart';
 import 'player_feedback.dart';
+import 'shader_menu_parts.dart';
 import 'popup_scroll_barrier.dart';
 import 'subtitle_menu_panel.dart';
 
@@ -177,7 +179,9 @@ class StealthProgressBar extends StatefulWidget {
   final double progress;
   final ValueChanged<double> onSeek;
   final ValueChanged<bool>? onDragStateChanged;
+  final bool seekOnDragEnd;
   final List<Duration> danmakuTimes;
+  final List<VideoChapter> chapters;
   final Duration duration;
   final ValueChanged<double>? onHoverFraction;
   final ValueChanged<bool>? onHoverStateChanged;
@@ -187,7 +191,9 @@ class StealthProgressBar extends StatefulWidget {
     required this.progress,
     required this.onSeek,
     this.onDragStateChanged,
+    this.seekOnDragEnd = false,
     this.danmakuTimes = const [],
+    this.chapters = const [],
     this.duration = Duration.zero,
     this.onHoverFraction,
     this.onHoverStateChanged,
@@ -200,6 +206,7 @@ class StealthProgressBar extends StatefulWidget {
 class _StealthProgressBarState extends State<StealthProgressBar>
     with SingleTickerProviderStateMixin {
   late final AnimationController _hoverCtrl;
+  double? _dragFraction;
 
   @override
   void initState() {
@@ -217,9 +224,19 @@ class _StealthProgressBarState extends State<StealthProgressBar>
     super.dispose();
   }
 
+  double _fractionFor(Offset localPosition, double width) =>
+      (localPosition.dx / width).clamp(0.0, 1.0);
+
   void _handleInteract(Offset localPosition, double width) {
     if (width <= 0) return;
-    widget.onSeek((localPosition.dx / width).clamp(0.0, 1.0));
+    widget.onSeek(_fractionFor(localPosition, width));
+  }
+
+  void _handleScrub(Offset localPosition, double width) {
+    if (width <= 0) return;
+    final fraction = _fractionFor(localPosition, width);
+    _dragFraction = fraction;
+    widget.onHoverFraction?.call(fraction);
   }
 
   @override
@@ -300,16 +317,37 @@ class _StealthProgressBarState extends State<StealthProgressBar>
                       },
                       child: GestureDetector(
                         behavior: HitTestBehavior.opaque,
-                        onTapDown: (d) =>
-                            _handleInteract(d.localPosition, maxW),
-                        onHorizontalDragStart: (_) =>
-                            widget.onDragStateChanged?.call(true),
-                        onHorizontalDragUpdate: (d) =>
-                            _handleInteract(d.localPosition, maxW),
-                        onHorizontalDragEnd: (_) =>
-                            widget.onDragStateChanged?.call(false),
-                        onHorizontalDragCancel: () =>
-                            widget.onDragStateChanged?.call(false),
+                        onTapDown: widget.seekOnDragEnd
+                            ? null
+                            : (d) => _handleInteract(d.localPosition, maxW),
+                        onTapUp: widget.seekOnDragEnd
+                            ? (d) => _handleInteract(d.localPosition, maxW)
+                            : null,
+                        onHorizontalDragStart: (d) {
+                          if (widget.seekOnDragEnd) {
+                            _handleScrub(d.localPosition, maxW);
+                          }
+                          widget.onDragStateChanged?.call(true);
+                        },
+                        onHorizontalDragUpdate: (d) {
+                          if (widget.seekOnDragEnd) {
+                            _handleScrub(d.localPosition, maxW);
+                          } else {
+                            _handleInteract(d.localPosition, maxW);
+                          }
+                        },
+                        onHorizontalDragEnd: (_) {
+                          if (widget.seekOnDragEnd) {
+                            final committed = _dragFraction;
+                            _dragFraction = null;
+                            if (committed != null) widget.onSeek(committed);
+                          }
+                          widget.onDragStateChanged?.call(false);
+                        },
+                        onHorizontalDragCancel: () {
+                          _dragFraction = null;
+                          widget.onDragStateChanged?.call(false);
+                        },
                         child: SizedBox(
                           height: hitHeight,
                           width: double.infinity,
@@ -344,6 +382,33 @@ class _StealthProgressBarState extends State<StealthProgressBar>
                                   ),
                                 ),
                               ),
+                              if (widget.chapters.length >= 2 &&
+                                  widget.duration > Duration.zero &&
+                                  maxW > 0)
+                                for (final chapter in widget.chapters.skip(1))
+                                  if (chapter.from > Duration.zero &&
+                                      chapter.from < widget.duration)
+                                    Positioned(
+                                      left: ((chapter.from.inMilliseconds /
+                                                      widget
+                                                          .duration
+                                                          .inMilliseconds)
+                                                  .clamp(0.0, 1.0) *
+                                              maxW -
+                                          0.75)
+                                          .clamp(0.0, math.max(0.0, maxW - 1.5)),
+                                      top: (hitHeight - trackH) / 2,
+                                      width: 1.5,
+                                      height: trackH,
+                                      child: IgnorePointer(
+                                        child: ColoredBox(
+                                          key: ValueKey(
+                                            'player-chapter-divider-${chapter.from.inSeconds}',
+                                          ),
+                                          color: const Color(0xCC0B0B0F),
+                                        ),
+                                      ),
+                                    ),
                               if (_hoverCtrl.value > 0.01)
                                 Positioned(
                                   left: (maxW * pct - 6.0).clamp(
@@ -682,11 +747,20 @@ class _DockPopoverHost extends StatelessWidget {
       );
     }
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final snappedLeft = snapPopoverCoordinate(left, dpr);
-    final snappedBottom = snapPopoverCoordinate(
-      (playerSize.height - dockTop) + 6.0,
-      dpr,
-    );
+    final playerOrigin = playerBox.localToGlobal(Offset.zero);
+    // Snap against the window's physical pixel grid rather than playerBox-local
+    // coordinates, because AspectRatio(16/9) and flex columns often leave
+    // playerBox's global origin and height on fractional pixels.
+    final snappedLeft =
+        snapPopoverCoordinate(playerOrigin.dx + left, dpr) - playerOrigin.dx;
+    final desiredBottomGlobal = playerOrigin.dy + dockTop - 6.0;
+    final snappedBottomGlobal = snapPopoverCoordinate(desiredBottomGlobal, dpr);
+    final snappedBottom =
+        (playerOrigin.dy + playerSize.height) - snappedBottomGlobal;
+    final rawMaxHeight = math.max(120.0, dockTop - 20.0);
+    final snappedMaxHeight = dpr.isFinite && dpr > 0
+        ? (rawMaxHeight * dpr).floorToDouble() / dpr
+        : rawMaxHeight;
     final opacity = controller.drive(
       CurveTween(curve: kMattePopoverEnterCurve),
     );
@@ -701,11 +775,11 @@ class _DockPopoverHost extends StatelessWidget {
           ignoring: !active,
           child: MattePopoverFade(
             animation: opacity,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxHeight: math.max(120.0, dockTop - 20.0),
+            child: RepaintBoundary(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: snappedMaxHeight),
+                child: child,
               ),
-              child: child,
             ),
           ),
         ),
@@ -766,6 +840,9 @@ class _FloatingGlassPlayerDockState extends State<FloatingGlassPlayerDock>
 
   @override
   void dispose() {
+    if (_renderedPopover != null || _activePopover != null) {
+      widget.interaction?.setPopoverOpen(false);
+    }
     widget.interaction?.closePopoverCallback = null;
     _hoverProgress.dispose();
     _showProgressPreview.dispose();
@@ -1001,6 +1078,12 @@ class _FloatingGlassPlayerDockState extends State<FloatingGlassPlayerDock>
                           hoverTime,
                         ) >=
                         12;
+                    final hoverChapter = session.chapterAt(hoverTime);
+                    final previewTitle = hoverChapter != null
+                        ? hoverChapter.title
+                        : session.currentPage?.part.trim().isNotEmpty == true
+                        ? session.currentPage!.part
+                        : session.video?.title ?? '';
                     return Positioned(
                       left: (hoverFraction * playerW - 82).clamp(
                         86.0,
@@ -1010,10 +1093,7 @@ class _FloatingGlassPlayerDockState extends State<FloatingGlassPlayerDock>
                       child: FilmstripPreview(
                         frame: session.videoShot?.frameAt(hoverTime),
                         timeText: _formatTime(hoverTime),
-                        title:
-                            session.currentPage?.part.trim().isNotEmpty == true
-                            ? session.currentPage!.part
-                            : session.video?.title ?? '',
+                        title: previewTitle,
                         highEnergy: highEnergy,
                       ),
                     );
@@ -1089,6 +1169,7 @@ class _FloatingGlassPlayerDockState extends State<FloatingGlassPlayerDock>
           ? 0
           : (position.inMilliseconds / total).clamp(0.0, 1.0),
       danmakuTimes: danmakuTimes,
+      chapters: session.chapters,
       duration: session.duration,
       onHoverFraction: (value) => _hoverProgress.value = value,
       onHoverStateChanged: (value) {
@@ -1610,6 +1691,8 @@ class _PopoverCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final shellPadding = snapPopoverCoordinate(6.0, dpr);
     final borderColor = Theme.of(context).brightness == Brightness.dark
         ? Colors.white.withValues(alpha: 0.14)
         : Colors.black.withValues(alpha: 0.12);
@@ -1639,7 +1722,10 @@ class _PopoverCard extends StatelessWidget {
           : null,
       child: Material(
         type: MaterialType.transparency,
-        child: Padding(padding: const EdgeInsets.all(6), child: child),
+        child: PixelSnappedHeight(
+          devicePixelRatio: dpr,
+          child: Padding(padding: EdgeInsets.all(shellPadding), child: child),
+        ),
       ),
     );
   }
@@ -1706,22 +1792,35 @@ class _MenuRow extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => InkWell(
-    onTap: onTap,
-    borderRadius: BorderRadius.circular(8),
-    hoverColor: Colors.white.withValues(alpha: 0.10),
-    child: Container(
-      constraints: const BoxConstraints(minHeight: 34),
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-      decoration: BoxDecoration(
-        color: selected
-            ? Theme.of(context).colorScheme.secondaryContainer
-            : Colors.transparent,
-        borderRadius: BorderRadius.circular(8),
+  Widget build(BuildContext context) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final rowMinHeight = snapPopoverCoordinate(34.0, dpr);
+    final rowPadH = snapPopoverCoordinate(8.0, dpr);
+    final rowPadV = snapPopoverCoordinate(6.0, dpr);
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      hoverColor: Colors.white.withValues(alpha: 0.10),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: selected
+              ? Theme.of(context).colorScheme.secondaryContainer
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: rowMinHeight),
+          child: Padding(
+            padding: EdgeInsets.symmetric(horizontal: rowPadH, vertical: rowPadV),
+            child: PixelSnappedVerticalCenter(
+              devicePixelRatio: dpr,
+              child: child,
+            ),
+          ),
+        ),
       ),
-      child: child,
-    ),
-  );
+    );
+  }
 }
 
 class _SpeedMenuPanel extends StatelessWidget {
@@ -2125,7 +2224,7 @@ class _ShaderMenuPanel extends StatelessWidget {
             children: [
               for (var i = 0; i < _options.length; i++) ...[
                 if (i > 0) const SizedBox(height: 2),
-                _ShaderOptionRow(
+                ShaderOptionRow(
                   key: ValueKey('shader-option-${_options[i].$1.name}'),
                   name: _options[i].$2,
                   hint: _options[i].$3,
@@ -2181,7 +2280,7 @@ class _ShaderMenuPanel extends StatelessWidget {
                                       ),
                                     ),
                                     const Spacer(),
-                                    _ShaderTierControl(
+                                    ShaderTierControl(
                                       selected: session.shaderTier,
                                       onSelected: (tier) {
                                         unawaited(session.setShaderTier(tier));
@@ -2195,56 +2294,16 @@ class _ShaderMenuPanel extends StatelessWidget {
                                 ),
                               ),
                               const SizedBox(height: 6),
-                              Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                ),
-                                child: Row(
-                                  children: [
-                                    Text(
-                                      '强制超分',
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w500,
-                                        color: cs.onSurface,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Tooltip(
-                                      message: '高分辨率或高帧率下仍强制超分',
-                                      triggerMode: TooltipTriggerMode.tap,
-                                      waitDuration: const Duration(
-                                        milliseconds: 250,
-                                      ),
-                                      child: SizedBox(
-                                        width: 20,
-                                        height: 20,
-                                        child: Icon(
-                                          Icons.info_outline_rounded,
-                                          size: 14,
-                                          color: cs.onSurfaceVariant
-                                              .withValues(alpha: 0.75),
-                                        ),
-                                      ),
-                                    ),
-                                    const Spacer(),
-                                    BiliSwitch(
-                                      key: const Key('force-upscale-switch'),
-                                      value: session.forceUpscale,
-                                      width: 38,
-                                      height: 21,
-                                      onChanged: (value) {
-                                        unawaited(
-                                          session.setForceUpscale(value),
-                                        );
-                                        onFeedback?.call(
-                                          value ? '强制超分已开启' : '强制超分已关闭',
-                                          Icons.hd_rounded,
-                                        );
-                                      },
-                                    ),
-                                  ],
-                                ),
+                              ShaderForceUpscaleRow(
+                                switchKey: const Key('force-upscale-switch'),
+                                value: session.forceUpscale,
+                                onChanged: (value) {
+                                  unawaited(session.setForceUpscale(value));
+                                  onFeedback?.call(
+                                    value ? '强制超分已开启' : '强制超分已关闭',
+                                    Icons.hd_rounded,
+                                  );
+                                },
                               ),
                               const SizedBox(height: 4),
                             ],
@@ -2289,297 +2348,6 @@ class _ShaderMenuPanel extends StatelessWidget {
             ],
           );
         },
-      ),
-    );
-  }
-}
-
-class _ShaderOptionRow extends StatefulWidget {
-  const _ShaderOptionRow({
-    super.key,
-    required this.name,
-    required this.hint,
-    required this.recommended,
-    required this.showLast,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String name;
-  final String? hint;
-  final bool recommended;
-  final bool showLast;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  State<_ShaderOptionRow> createState() => _ShaderOptionRowState();
-}
-
-class _ShaderOptionRowState extends State<_ShaderOptionRow> {
-  bool _hover = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final background = widget.selected
-        ? cs.secondaryContainer
-        : _hover
-        ? cs.onSurface.withValues(alpha: 0.06)
-        : Colors.transparent;
-    return Semantics(
-      button: true,
-      selected: widget.selected,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hover = true),
-        onExit: (_) => setState(() => _hover = false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 160),
-            curve: Curves.easeOutCubic,
-            height: 37,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            decoration: BoxDecoration(
-              color: background,
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Row(
-                    children: [
-                      Flexible(
-                        child: AnimatedDefaultTextStyle(
-                          duration: const Duration(milliseconds: 160),
-                          curve: Curves.easeOutCubic,
-                          style: DefaultTextStyle.of(context).style.copyWith(
-                            color: widget.selected
-                                ? cs.onSecondaryContainer
-                                : cs.onSurface,
-                          ),
-                          child: Text(
-                            widget.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w500,
-                              height: 1.1,
-                            ),
-                          ),
-                        ),
-                      ),
-                      if (widget.hint != null) ...[
-                        const SizedBox(width: 6),
-                        Text(
-                          widget.hint!,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            height: 1.1,
-                            color: cs.onSurfaceVariant.withValues(alpha: 0.65),
-                          ),
-                        ),
-                      ],
-                      if (widget.recommended) ...[
-                        const SizedBox(width: 6),
-                        _ShaderBadge(
-                          label: '推荐',
-                          background: cs.surfaceContainerHighest,
-                          foreground: cs.onSurfaceVariant,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ],
-                      const SizedBox(width: 4),
-                      AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 140),
-                        switchInCurve: Curves.easeOut,
-                        switchOutCurve: Curves.easeOut,
-                        transitionBuilder: (child, animation) =>
-                            FadeTransition(opacity: animation, child: child),
-                        child: widget.showLast
-                            ? _ShaderBadge(
-                                key: const ValueKey('shader-last-badge'),
-                                label: '上次',
-                                background: cs.surfaceContainerHighest,
-                                foreground: cs.onSurfaceVariant,
-                                fontWeight: FontWeight.w500,
-                              )
-                            : const SizedBox.shrink(
-                                key: ValueKey('shader-last-badge-empty'),
-                              ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 140),
-                    switchInCurve: Curves.easeOut,
-                    switchOutCurve: Curves.easeOut,
-                    transitionBuilder: (child, animation) =>
-                        FadeTransition(opacity: animation, child: child),
-                    child: widget.selected
-                        ? Icon(
-                            Icons.check_rounded,
-                            key: const ValueKey('shader-check'),
-                            size: 16,
-                            color: cs.primary,
-                          )
-                        : const SizedBox.shrink(
-                            key: ValueKey('shader-check-empty'),
-                          ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ShaderBadge extends StatelessWidget {
-  const _ShaderBadge({
-    super.key,
-    required this.label,
-    required this.background,
-    required this.foreground,
-    required this.fontWeight,
-  });
-
-  final String label;
-  final Color background;
-  final Color foreground;
-  final FontWeight fontWeight;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1.5),
-      decoration: BoxDecoration(
-        color: background,
-        borderRadius: BorderRadius.circular(4),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          fontSize: 10,
-          fontWeight: fontWeight,
-          height: 1.15,
-          color: foreground,
-        ),
-      ),
-    );
-  }
-}
-
-class _ShaderTierControl extends StatelessWidget {
-  const _ShaderTierControl({required this.selected, required this.onSelected});
-
-  final ShaderTier selected;
-  final ValueChanged<ShaderTier> onSelected;
-
-  static const double _segmentWidth = 40;
-  static const double _height = 22;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final values = ShaderTier.values;
-    final selectedIndex = values.indexOf(selected);
-    final index = selectedIndex < 0 ? 0 : selectedIndex;
-    return Container(
-      padding: const EdgeInsets.all(2),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: SizedBox(
-        width: _segmentWidth * values.length,
-        height: _height,
-        child: Stack(
-          children: [
-            AnimatedPositioned(
-              duration: const Duration(milliseconds: 180),
-              curve: Curves.easeOutCubic,
-              left: index * _segmentWidth,
-              top: 0,
-              bottom: 0,
-              width: _segmentWidth,
-              child: DecoratedBox(
-                key: const Key('shader-tier-indicator'),
-                decoration: BoxDecoration(
-                  color: cs.surfaceContainerHighest,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-              ),
-            ),
-            Row(
-              children: [
-                for (final tier in values)
-                  SizedBox(
-                    width: _segmentWidth,
-                    height: _height,
-                    child: _ShaderTierSegment(
-                      key: ValueKey('shader-tier-${tier.name}'),
-                      label: tier.label,
-                      selected: tier == selected,
-                      onTap: () => onSelected(tier),
-                    ),
-                  ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _ShaderTierSegment extends StatelessWidget {
-  const _ShaderTierSegment({
-    super.key,
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Center(
-          child: AnimatedDefaultTextStyle(
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOutCubic,
-            style: DefaultTextStyle.of(context).style.copyWith(
-              color: selected ? cs.onSurface : cs.onSurfaceVariant,
-            ),
-            child: Text(
-              label,
-              maxLines: 1,
-              style: const TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-        ),
       ),
     );
   }

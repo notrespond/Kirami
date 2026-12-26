@@ -109,6 +109,10 @@ VideoOutput::VideoOutput(int64_t handle,
 
 VideoOutput::~VideoOutput() {
   destroyed_ = true;
+  {
+    std::lock_guard<std::mutex> life_lock(lifetime_state_->mutex);
+    lifetime_state_->alive = false;
+  }
   // Wait for any already-queued tasks on thread_pool_ref_ to observe
   // destroyed_ == true and finish before unregistering/clearing textures.
   thread_pool_ref_->Post([]() {}).wait();
@@ -445,8 +449,13 @@ void VideoOutput::Resize(int64_t required_width, int64_t required_height) {
   }
   if (old_texture_id) {
     registrar_->texture_registrar()->UnregisterTexture(
-        old_texture_id, [&, id = old_texture_id]() {
+        old_texture_id,
+        [state = lifetime_state_, this, id = old_texture_id]() {
           if (id) {
+            std::lock_guard<std::mutex> life_lock(state->mutex);
+            if (!state->alive) {
+              return;
+            }
             std::cout << "media_kit: VideoOutput: Free Texture: " << id
                       << std::endl;
             std::lock_guard<std::mutex> lock(textures_mutex_);
@@ -610,8 +619,11 @@ int64_t VideoOutput::GetVideoWidth() {
   int64_t width = 0;
   int64_t height = 0;
 
-  mpv_node params;
-  mpv_get_property(handle_, "video-out-params", MPV_FORMAT_NODE, &params);
+  mpv_node params{};
+  if (mpv_get_property(handle_, "video-out-params", MPV_FORMAT_NODE, &params) <
+      0) {
+    return 0;
+  }
 
   int64_t dw = 0, dh = 0, rotate = 0;
   if (params.format == MPV_FORMAT_NODE_MAP) {
@@ -642,8 +654,9 @@ int64_t VideoOutput::GetVideoWidth() {
     if (width >= SW_RENDERING_MAX_WIDTH) {
       return SW_RENDERING_MAX_WIDTH;
     }
-    if (height >= SW_RENDERING_MAX_HEIGHT) {
-      return width / height * SW_RENDERING_MAX_HEIGHT;
+    if (height >= SW_RENDERING_MAX_HEIGHT && height > 0) {
+      return static_cast<int64_t>(static_cast<double>(width) / height *
+                                  SW_RENDERING_MAX_HEIGHT);
     }
   }
 
@@ -659,8 +672,11 @@ int64_t VideoOutput::GetVideoHeight() {
   int64_t width = 0;
   int64_t height = 0;
 
-  mpv_node params;
-  mpv_get_property(handle_, "video-out-params", MPV_FORMAT_NODE, &params);
+  mpv_node params{};
+  if (mpv_get_property(handle_, "video-out-params", MPV_FORMAT_NODE, &params) <
+      0) {
+    return 0;
+  }
 
   int64_t dw = 0, dh = 0, rotate = 0;
   if (params.format == MPV_FORMAT_NODE_MAP) {
@@ -691,8 +707,9 @@ int64_t VideoOutput::GetVideoHeight() {
     if (height >= SW_RENDERING_MAX_HEIGHT) {
       return SW_RENDERING_MAX_HEIGHT;
     }
-    if (width >= SW_RENDERING_MAX_WIDTH) {
-      return height / width * SW_RENDERING_MAX_WIDTH;
+    if (width >= SW_RENDERING_MAX_WIDTH && width > 0) {
+      return static_cast<int64_t>(static_cast<double>(height) / width *
+                                  SW_RENDERING_MAX_WIDTH);
     }
   }
 

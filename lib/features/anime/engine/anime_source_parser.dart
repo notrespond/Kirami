@@ -596,7 +596,8 @@ class AnimeSourceParser {
             ? trimmed.substring(separator + 1).trim()
             : trimmed;
         if (pageUrl.isEmpty) continue;
-        final resolved = _absoluteHttp(source.apiUrl, pageUrl) ?? pageUrl;
+        final resolved = _absoluteHttp(source.apiUrl, pageUrl);
+        if (resolved == null) continue;
         if (!seen.add(resolved)) continue;
         if (title.isEmpty) title = '第 ${episodes.length + 1} 集';
         episodes.add(
@@ -642,7 +643,11 @@ class AnimeSourceParser {
       '{keyword}',
       Uri.encodeComponent(keyword),
     );
-    final uri = Uri.parse(_absoluteHttp(source.baseUrl, filled) ?? filled);
+    final resolvedSearch = _absoluteHttp(source.baseUrl, filled);
+    if (resolvedSearch == null) {
+      throw const AnimeSourceParseException('搜索地址必须是 http/https 地址');
+    }
+    final uri = Uri.parse(resolvedSearch);
     final headers = _headers(source, referer: source.baseUrl);
     final AnimeHttpResponse response;
     if (search.method == 'POST') {
@@ -684,7 +689,7 @@ class AnimeSourceParser {
           ? ''
           : _searchCover(
               node,
-              (value) => _absoluteHttp(source.baseUrl, value) ?? value,
+              (value) => _absoluteHttp(source.baseUrl, value) ?? '',
               search.cover,
             );
       hits.add(

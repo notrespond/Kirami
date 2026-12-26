@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import '../storage/app_storage.dart';
 import 'bundled_tool.dart';
 
 class MediaMuxException implements Exception {
@@ -93,7 +94,7 @@ class MediaMuxer {
       );
     }
     final target = File(output);
-    if (await target.exists()) await target.delete();
-    return tempFile.rename(output);
+    await AppStorage.replaceFileAtomically(tempFile, target);
+    return target;
   }
 }

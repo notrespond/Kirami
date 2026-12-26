@@ -45,6 +45,7 @@ class ProfileInfo {
     final vip = data['vip'];
     final vipStatus = vip is Map ? asInt(vip['status'] ?? vip['vipStatus']) : 0;
     final vipType = vip is Map ? asInt(vip['type'] ?? vip['vipType']) : 0;
+    final topPhotoV2 = data['top_photo_v2'];
     return ProfileInfo(
       mid: asInt(data['mid']) == 0 ? mid ?? 0 : asInt(data['mid']),
       name: stripHtml(data['name']?.toString() ?? ''),
@@ -60,7 +61,11 @@ class ProfileInfo {
       archiveCount: asInt(data['archive_count']),
       ipLocation: data['ip_location']?.toString(),
       isSeniorMember: _senior(data),
-      topPhoto: normalizeMediaUrl(data['top_photo']?.toString() ?? ''),
+      topPhoto: _firstSpaceBannerUrl([
+        topPhotoV2 is Map ? topPhotoV2['l_img'] : null,
+        topPhotoV2 is Map ? topPhotoV2['l_200h_img'] : null,
+        data['top_photo'],
+      ]),
     );
   }
 
@@ -94,6 +99,7 @@ class ProfileInfo {
     final vip = card['vip'];
     final vipStatus = vip is Map ? asInt(vip['vipStatus']) : 0;
     final vipType = vip is Map ? asInt(vip['vipType']) : 0;
+    final space = data['space'];
     return ProfileInfo(
       mid: asInt(card['mid']),
       name: stripHtml(card['name']?.toString() ?? ''),
@@ -109,14 +115,34 @@ class ProfileInfo {
       archiveCount: asInt(data['archive_count']),
       ipLocation: (card['ip_location'] ?? data['ip_location'])?.toString(),
       isSeniorMember: _senior(data),
-      topPhoto: normalizeMediaUrl(
-        (card['top_photo'] ??
-                (data['space'] is Map ? (data['space'] as Map)['cover'] : null))
-            ?.toString() ??
-            '',
-      ),
+      topPhoto: _firstSpaceBannerUrl([
+        space is Map ? space['l_img'] : null,
+        space is Map ? space['s_img'] : null,
+        space is Map ? space['cover'] : null,
+        card['top_photo'],
+      ]),
     );
   }
+}
+
+String _normalizeSpaceBannerUrl(Object? raw) {
+  final value = raw?.toString().trim() ?? '';
+  if (value.isEmpty) return '';
+  if (value.startsWith('bfs/')) {
+    return 'https://i0.hdslb.com/$value';
+  }
+  if (value.startsWith('/bfs/')) {
+    return 'https://i0.hdslb.com$value';
+  }
+  return normalizeMediaUrl(value);
+}
+
+String _firstSpaceBannerUrl(Iterable<Object?> candidates) {
+  for (final candidate in candidates) {
+    final url = _normalizeSpaceBannerUrl(candidate);
+    if (url.isNotEmpty) return url;
+  }
+  return '';
 }
 
 bool _senior(Map<String, dynamic> json) =>

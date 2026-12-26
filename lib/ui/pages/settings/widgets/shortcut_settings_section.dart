@@ -214,9 +214,11 @@ class _ShortcutSettingsSectionState
     );
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
-    final card = dark ? const Color(0xFF202026) : cs.surfaceContainerLow;
+    final card = dark
+        ? Colors.white.withValues(alpha: 0.04)
+        : cs.surfaceContainerLow;
     final border = dark
-        ? Colors.white.withValues(alpha: 0.06)
+        ? Colors.white.withValues(alpha: 0.07)
         : Colors.black.withValues(alpha: 0.08);
     final divider = dark
         ? Colors.white.withValues(alpha: 0.06)
@@ -551,11 +553,7 @@ class _KeycapButtonState extends State<_KeycapButton> {
     // hover transitions never flashes brighter through semi-transparent white.
     final bg = widget.active
         ? cs.primaryContainer
-        : (dark
-              ? (_hover ? const Color(0xFF33333E) : const Color(0xFF272730))
-              : (_hover
-                    ? cs.surfaceContainerHighest
-                    : cs.surfaceContainerHigh));
+        : (_hover ? cs.surfaceContainerHighest : cs.surfaceContainerHigh);
     final fg = widget.active
         ? cs.onPrimaryContainer
         : (widget.empty ? cs.onSurfaceVariant : cs.onSurface);

@@ -181,6 +181,7 @@ void main() {
     final followingValue = tester.widget<Text>(find.text('12'));
     expect(followingValue.style?.fontSize, 15.5);
     expect(followingValue.style?.fontWeight, FontWeight.w500);
+    expect(followingValue.style?.fontFamily, isNull);
     final followingLabel = tester.widget<Text>(find.text('关注'));
     expect(followingLabel.style?.fontSize, 10.5);
     expect(followingLabel.style?.fontWeight, FontWeight.w500);

@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -9,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../../core/webview/in_app_link_policy.dart';
 import '../../../../core/widgets/pili_context_menu.dart';
 import '../../../../core/widgets/pili_loader.dart';
 import '../../../../core/widgets/pili_popover_menu.dart';
@@ -2239,12 +2239,7 @@ class _HiddenUnreadHintBanner extends StatelessWidget {
 
   Future<void> _openWebWhisper() async {
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
-      await Process.start('cmd', [
-        '/c',
-        'start',
-        '',
-        'https://message.bilibili.com/#/whisper',
-      ], runInShell: true);
+      await launchExternalBrowserUrl('https://message.bilibili.com/#/whisper');
     }
   }
 

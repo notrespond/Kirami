@@ -185,6 +185,9 @@ class _FakePlayer implements Player {
     seeks.add(duration);
   }
 
+  void emitError(String message) => _error.add(message);
+  void emitPosition(Duration position) => _position.add(position);
+
   @override
   Future<void> dispose() async {
     disposeCalls++;
@@ -1767,6 +1770,181 @@ void main() {
       expect(events, ['monitor_close', 'player_dispose']);
       expect(flag.freeCalls, 1);
       expect(player.disposeCalls, 1);
+    });
+  });
+
+  group('eviction safety margin, pending timeout and non-fatal seek errors', () {
+    test('bof-cached=false keeps bounded eviction margin inside seekableStart', () async {
+      final seeded = _createSeededSession(tier: LiveTimeshiftCacheTier.mb128);
+      addTearDown(seeded.session.dispose);
+      addTearDown(seeded.client.close);
+      final session = seeded.session;
+
+      final evicting = jsonEncode({
+        'cache-end': 377,
+        'cache-duration': 233,
+        'eof': false,
+        'idle': false,
+        'bof-cached': false,
+        'seekable-ranges': [
+          {'start': 144.0, 'end': 376.0},
+        ],
+      });
+      final parsed = LiveDemuxerCacheState.tryParse(evicting)!;
+      expect(parsed.bofCached, isFalse);
+
+      session.applyDemuxerCacheStateForTest(evicting);
+      session.applyPositionForTest(const Duration(seconds: 330));
+
+      // Dragging to 0.0 during ring-buffer eviction must keep the 4s safety
+      // margin instead of seeking straight into the advancing GOP cliff.
+      await session.seekToTimelineFraction(0.0);
+      expect(
+        seeded.player.seeks.last.inMilliseconds,
+        closeTo(148000, 5),
+      );
+
+      // Tiny windows scale margin to 15% rather than collapsing the range.
+      const tinyWindow = LiveTimeshiftWindow(
+        seekableStart: 50,
+        seekableEnd: 60,
+        positionSeconds: 58,
+      );
+      expect(tinyWindow.safeSeekStart(bofCached: false), closeTo(51.5, 0.001));
+      expect(tinyWindow.safeSeekStart(bofCached: true), 50.0);
+      expect(
+        tinyWindow.safeTargetForProgress(0.0, bofCached: false),
+        closeTo(51.5, 0.001),
+      );
+    });
+
+    test('non-fatal linear seek error clears pending seek without reconnecting', () async {
+      final client = BiliDioClient(cookies: CookieService(CookieJar()));
+      final service = _StubLiveService(
+        client,
+        (_, _) => _infoWith(const [_sourceA]),
+      );
+      final native = _FakeNativePlayer();
+      final player = _OrderedFakePlayer(native, <String>[]);
+      final flag = _SessionExitFlag();
+      final connection = _SessionConnection();
+      final wakeup = _SessionWakeupApi(flag);
+      final launcher = _SessionLauncher(connection: connection);
+      final monitor = _sessionMonitor(
+        flag: flag,
+        wakeup: wakeup,
+        launcher: launcher,
+      );
+      final session = LiveSession(
+        service: service,
+        shaders: _NoopLiveShaderService(),
+        releaseIdleEngine: () async {},
+        ensureMediaKitReady: () async {},
+        createPlayer: () => player,
+        createVideoController: _FakeVideoController.new,
+        createCacheStateMonitor: (player, native) => monitor,
+      );
+      addTearDown(() async {
+        session.dispose();
+        await pumpEventQueue();
+        await connection.disposeControllers();
+        client.close();
+      });
+
+      expect(await session.ensurePlayerForTest(), isTrue);
+      session.ready = true;
+      session.playing = true;
+      connection.emitState(
+        const LiveDemuxerCacheState(
+          seekableRanges: [LiveSeekableRange(start: 144, end: 376)],
+          cacheEnd: 377,
+          cacheDuration: 233,
+          bofCached: false,
+        ),
+      );
+      await pumpEventQueue();
+      player.emitPosition(const Duration(seconds: 330));
+      await pumpEventQueue();
+
+      await session.seekToBehindSeconds(120);
+      expect(session.timeshift.state, isA<LiveTimeshiftSeeking>());
+
+      // Simulate libmpv rejecting a seek into an evicted boundary and jumping
+      // forward to the live edge.
+      player.emitError('curl: Cannot seek backward in linear streams!');
+      await pumpEventQueue();
+      expect(session.reconnecting, isFalse);
+      expect(session.timeshift.state, isNot(isA<LiveTimeshiftSeeking>()));
+      expect(session.timeshift.state, isNot(isA<LiveTimeshiftUnavailable>()));
+      expect(service.playInfoCalls, 0);
+
+      // Subsequent position updates must no longer be ignored.
+      player.emitPosition(const Duration(seconds: 375));
+      await pumpEventQueue();
+      expect(session.timeshift.positionSeconds, closeTo(375, 0.01));
+    });
+
+    test('pending seek timeout resynchronizes to actual position and live edge', () async {
+      var now = Duration.zero;
+      final seeded = _createSeededSession(
+        tier: LiveTimeshiftCacheTier.mb128,
+        timeshiftNow: () => now,
+      );
+      addTearDown(seeded.session.dispose);
+      addTearDown(seeded.client.close);
+      final session = seeded.session;
+      session.applyDemuxerCacheStateForTest(
+        _cacheState(start: 144, end: 376),
+      );
+      session.applyPositionForTest(const Duration(seconds: 330));
+
+      await session.seekToBehindSeconds(120);
+      expect(session.timeshift.state, isA<LiveTimeshiftSeeking>());
+
+      // Before timeout, stale/opposite positions stay ignored.
+      now += const Duration(seconds: 1);
+      session.applyPositionForTest(const Duration(seconds: 375));
+      expect(session.timeshift.state, isA<LiveTimeshiftSeeking>());
+      expect(session.timeshift.positionSeconds, closeTo(330, 0.01));
+
+      // Once timeout elapses without arrival, accept the real reported position
+      // and disengage if playback landed at the live edge.
+      now += kLiveSeekPendingTimeout;
+      session.applyPositionForTest(const Duration(seconds: 375));
+      expect(session.timeshift.state, isA<LiveTimeshiftAtEdge>());
+      expect(session.timeshift.positionSeconds, closeTo(375, 0.01));
+    });
+
+    test('paused cache idle=true (full forward buffer) resumes without reconnecting', () async {
+      final service = _StubLiveService(
+        BiliDioClient(cookies: CookieService(CookieJar())),
+        (_, _) => _infoWith(const [_sourceA]),
+      );
+      final seeded = _createSeededSession(
+        tier: LiveTimeshiftCacheTier.mb128,
+        autoCompleteFrames: true,
+        info: _infoWith(const [_sourceA]),
+        sources: const [_sourceA],
+        activeSource: _sourceA,
+        service: service,
+      );
+      addTearDown(seeded.session.dispose);
+      addTearDown(service.client.close);
+      final session = seeded.session;
+      final player = seeded.player;
+
+      await session.togglePlay();
+      expect(player.pauseCalls, 1);
+      session.playing = false;
+      session.applyDemuxerCacheStateForTest(
+        _cacheState(start: 0, end: 180, eof: false, idle: true),
+      );
+      final opensBefore = player.opens.length;
+      await session.togglePlay();
+      expect(service.playInfoCalls, 0);
+      expect(player.opens.length, opensBefore);
+      expect(player.playCalls, 1);
+      expect(session.reconnecting, isFalse);
     });
   });
 }

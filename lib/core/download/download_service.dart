@@ -90,6 +90,7 @@ class BiliDownloadService implements DownloadService {
             report();
           },
         );
+        await _markComplete(video);
       }
       if (await _isCompleteTrack(audio)) {
         receivedAudio = await audio.length();
@@ -104,6 +105,7 @@ class BiliDownloadService implements DownloadService {
             report();
           },
         );
+        await _markComplete(audio);
       }
     } catch (error) {
       if (isDownloadPauseCancel(error, cancelToken)) rethrow;
@@ -111,6 +113,10 @@ class BiliDownloadService implements DownloadService {
       await _delete(audio);
       await _delete(File('${task.videoPath}.aria2'));
       await _delete(File('${task.audioPath}.aria2'));
+      await _delete(File('${task.videoPath}.done'));
+      await _delete(File('${task.audioPath}.done'));
+      await _delete(File('${task.videoPath}.part'));
+      await _delete(File('${task.audioPath}.part'));
       rethrow;
     }
     final merged = await _muxer.merge(
@@ -120,6 +126,8 @@ class BiliDownloadService implements DownloadService {
     );
     await _delete(video);
     await _delete(audio);
+    await _delete(File('${task.videoPath}.done'));
+    await _delete(File('${task.audioPath}.done'));
     return merged.length();
   }
 
@@ -168,12 +176,14 @@ class BiliDownloadService implements DownloadService {
     void Function(int) onProgress,
   ) async {
     Object? lastError;
+    final partPath = '$path.part';
+    final partFile = File(partPath);
     for (final url in urls) {
       for (var attempt = 0; attempt < _attemptsPerUrl; attempt++) {
         try {
           await client.dio.download(
             url,
-            path,
+            partPath,
             cancelToken: cancelToken,
             deleteOnError: true,
             options: Options(
@@ -183,24 +193,34 @@ class BiliDownloadService implements DownloadService {
             ),
             onReceiveProgress: (received, _) => onProgress(received),
           );
+          await AppStorage.replaceFileAtomically(partFile, File(path));
           return;
         } on DioException catch (error) {
+          await _delete(partFile);
           if (CancelToken.isCancel(error)) rethrow;
           lastError = error;
           final status = error.response?.statusCode;
           // 403/404 will not recover on the same host; try the next CDN.
           if (status == 403 || status == 404 || status == 410) break;
           await Future<void>.delayed(const Duration(milliseconds: 400));
+        } catch (error) {
+          await _delete(partFile);
+          rethrow;
         }
       }
     }
     throw lastError ?? StateError('下载失败');
   }
 
+  Future<void> _markComplete(File file) async {
+    await AppStorage.writeFileAtomically(File('${file.path}.done'), 'ok');
+  }
+
   Future<bool> _isCompleteTrack(File file) async {
     try {
       if (!await file.exists()) return false;
       if (await File('${file.path}.aria2').exists()) return false;
+      if (!await File('${file.path}.done').exists()) return false;
       return await file.length() > 0;
     } catch (_) {
       return false;

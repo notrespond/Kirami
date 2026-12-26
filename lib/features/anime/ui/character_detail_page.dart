@@ -482,6 +482,7 @@ class _PortraitCardState extends State<_PortraitCard> {
                 BiliNetworkImage(
                   url: widget.url,
                   fit: BoxFit.cover,
+                  alignment: Alignment.topCenter,
                   preset: BiliImagePreset.original,
                   cacheManager: biliImageCacheManager,
                   decodeWidth: 640,

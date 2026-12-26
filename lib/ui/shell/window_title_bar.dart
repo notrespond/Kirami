@@ -6,11 +6,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../../core/player/active_player_registry.dart';
+import '../../core/player/player_engine.dart';
 import '../../core/window/desktop_window.dart';
 import '../../models/account.dart';
 import '../../providers/account_anchor_provider.dart';
 import '../../providers/account_provider.dart';
 import '../../providers/app_providers.dart';
+import '../../providers/local_asr_provider.dart';
 import '../../core/search/search_direct.dart';
 import '../../models/global_search.dart';
 import '../../providers/app_settings_provider.dart';
@@ -100,6 +103,37 @@ class _WindowTitleBarState extends ConsumerState<WindowTitleBar> {
       _window.removeWindowListener(id);
     }
     super.dispose();
+  }
+
+  bool _closing = false;
+
+  Future<void> _handleWindowClose(DesktopWindow window) async {
+    if (_closing) return;
+    _closing = true;
+    ActivePlayerRegistry.session?.requestExit(silencePlayer: true);
+    final player = PlayerEngine.player;
+    final silenceFutures = <Future<void>>[
+      if (player != null)
+        player.setVolume(0).catchError((Object _) {}),
+      if (player != null)
+        player.pause().catchError((Object _) {}),
+    ];
+    ref.read(subtitleTranslatorProvider).cancelPending();
+    final stopAsr = ref.read(localAsrControllerProvider).disable().catchError(
+      (Object _) {},
+    );
+    if (silenceFutures.isNotEmpty) {
+      await Future.wait([...silenceFutures, stopAsr]).timeout(
+        const Duration(milliseconds: 120),
+        onTimeout: () => const [],
+      );
+    } else {
+      await stopAsr.timeout(
+        const Duration(milliseconds: 120),
+        onTimeout: () {},
+      );
+    }
+    window.close();
   }
 
   void _toggleMaximize() {
@@ -282,7 +316,7 @@ class _WindowTitleBarState extends ConsumerState<WindowTitleBar> {
                               key: const Key('window-close'),
                               tooltip: '关闭',
                               isClose: true,
-                              onTap: window.close,
+                              onTap: () => unawaited(_handleWindowClose(window)),
                               child: Icon(
                                 Icons.close_rounded,
                                 size: 16,

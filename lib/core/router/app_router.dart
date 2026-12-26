@@ -113,9 +113,13 @@ final routerProvider = Provider<GoRouter>((ref) {
           final currentPlayerBvid = state.uri.path == '/player'
               ? extractBvid(state.uri.queryParameters['bvid'] ?? '')
               : null;
+          final settingsTab = state.uri.path == '/settings'
+              ? (state.uri.queryParameters['tab'] ?? '')
+              : '';
           return AppShell(
             location: state.uri.path,
             currentPlayerBvid: currentPlayerBvid,
+            settingsTab: settingsTab,
             child: child,
           );
         },
@@ -286,6 +290,7 @@ final routerProvider = Provider<GoRouter>((ref) {
                 mid: int.tryParse(state.uri.queryParameters['mid'] ?? ''),
                 previewName: state.uri.queryParameters['name'] ?? '',
                 previewFace: state.uri.queryParameters['face'] ?? '',
+                initialTab: int.tryParse(state.uri.queryParameters['tab'] ?? ''),
               ),
             ),
             routes: [

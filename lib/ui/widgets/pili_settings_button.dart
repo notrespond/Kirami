@@ -45,11 +45,7 @@ class PiliSettingsButton extends StatelessWidget {
       }
       return switch (variant) {
         PiliSettingsButtonVariant.secondary =>
-          dark
-              ? (hovered ? const Color(0xFF31313D) : const Color(0xFF272730))
-              : (hovered
-                    ? cs.surfaceContainerHighest
-                    : cs.surfaceContainerHigh),
+          hovered ? cs.surfaceContainerHighest : cs.surfaceContainerHigh,
         PiliSettingsButtonVariant.primary => cs.primary.withValues(
           alpha: hovered ? 0.22 : 0.14,
         ),

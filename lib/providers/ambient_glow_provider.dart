@@ -100,11 +100,14 @@ class AmbientGlowController extends Notifier<AmbientGlowState> {
     }
   }
 
-  String _paletteSource(String url) {
+  @visibleForTesting
+  static String paletteSourceUrl(String url) {
     final uri = Uri.tryParse(url);
     if (uri == null || !uri.host.endsWith('.hdslb.com') || url.contains('@')) {
       return url;
     }
-    return '@96w.webp';
+    return '$url@96w.webp';
   }
+
+  String _paletteSource(String url) => paletteSourceUrl(url);
 }

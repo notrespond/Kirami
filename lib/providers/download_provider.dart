@@ -175,6 +175,7 @@ class DownloadController extends Notifier<DownloadState> {
     final existing = state.tasks.where(
       (task) =>
           task.bvid == video.bvid &&
+          task.cid == video.cid &&
           task.qualityLabel == downloadQualityLabel(qn),
     );
     if (existing.any(
@@ -191,7 +192,9 @@ class DownloadController extends Notifier<DownloadState> {
     final directory = await ref.read(downloadServiceProvider.future);
     final target = await directory.directory(customDirectory: configuredDir);
     await target.create(recursive: true);
-    final id = '${video.bvid}_$qn';
+    final id = video.cid > 0
+        ? '${video.bvid}_${video.cid}_$qn'
+        : '${video.bvid}_$qn';
     final bytes =
         ((videoStream.bandwidth + audio.bandwidth) *
                 video.duration.inSeconds /
@@ -229,6 +232,7 @@ class DownloadController extends Notifier<DownloadState> {
       audio: audio.preferredUrl,
       videoBackups: [videoStream.baseUrl, ...videoStream.backupUrls],
       audioBackups: [audio.baseUrl, ...audio.backupUrls],
+      cachedAt: DateTime.now(),
     );
     await _persist();
     unawaited(_runQueue());
@@ -253,7 +257,10 @@ class DownloadController extends Notifier<DownloadState> {
   Future<void> _runTask(DownloadTask task) async {
     final service = await ref.read(downloadServiceProvider.future);
     final token = CancelToken();
+    final runDone = Completer<void>();
     _cancelTokens[task.id] = token;
+    _activeRuns[task.id] = runDone;
+    bool isCurrent() => identical(_cancelTokens[task.id], token);
     final meter = _SpeedMeter();
     var activeTask = task.copyWith(
       status: DownloadStatus.downloading,
@@ -262,6 +269,7 @@ class DownloadController extends Notifier<DownloadState> {
     _replace(activeTask);
     try {
       final videoUrl = await _resolveStreamUrls(activeTask);
+      if (!isCurrent()) return;
       if (videoUrl == null) {
         throw StateError('下载地址不可用');
       }
@@ -273,11 +281,12 @@ class DownloadController extends Notifier<DownloadState> {
         audioBackups: videoUrl.audioBackups,
         cancelToken: token,
         onProgress: (bytes) {
-          if (_pausingIds.contains(task.id)) return;
+          if (!isCurrent() || _pausingIds.contains(task.id)) return;
           activeTask = activeTask.copyWith(downloadedBytes: bytes);
           _replace(activeTask, speed: meter.sample(bytes));
         },
       );
+      if (!isCurrent()) return;
       if (_pausingIds.remove(task.id)) {
         _replace(
           activeTask.copyWith(status: DownloadStatus.paused, clearError: true),
@@ -286,7 +295,7 @@ class DownloadController extends Notifier<DownloadState> {
         await _persist();
         return;
       }
-      if (!_cancelTokens.containsKey(task.id)) return;
+      _downloadUrls.remove(task.id);
       _replace(
         activeTask.copyWith(
           status: DownloadStatus.completed,
@@ -298,6 +307,7 @@ class DownloadController extends Notifier<DownloadState> {
       );
       await _persist();
     } catch (error) {
+      if (!isCurrent()) return;
       if (_pausingIds.remove(task.id) || isDownloadPauseCancel(error, token)) {
         _replace(
           activeTask.copyWith(status: DownloadStatus.paused, clearError: true),
@@ -306,23 +316,30 @@ class DownloadController extends Notifier<DownloadState> {
         await _persist();
         return;
       }
-      if (token.isCancelled || !_cancelTokens.containsKey(task.id)) {
+      if (token.isCancelled) {
         _removeTask(task.id);
         return;
       }
+      _downloadUrls.remove(task.id);
       _replace(
         activeTask.copyWith(status: DownloadStatus.failed, error: _errorText(error)),
         clearSpeed: true,
       );
       await _persist();
     } finally {
-      _cancelTokens.remove(task.id);
-      _pausingIds.remove(task.id);
-      if (state.speeds.containsKey(task.id)) {
-        final nextSpeeds = Map<String, int>.from(state.speeds)
-          ..remove(task.id);
-        state = state.copyWith(speeds: Map.unmodifiable(nextSpeeds));
+      if (identical(_cancelTokens[task.id], token)) {
+        _cancelTokens.remove(task.id);
+        _pausingIds.remove(task.id);
+        if (state.speeds.containsKey(task.id)) {
+          final nextSpeeds = Map<String, int>.from(state.speeds)
+            ..remove(task.id);
+          state = state.copyWith(speeds: Map.unmodifiable(nextSpeeds));
+        }
       }
+      if (identical(_activeRuns[task.id], runDone)) {
+        _activeRuns.remove(task.id);
+      }
+      if (!runDone.isCompleted) runDone.complete();
     }
   }
 
@@ -360,6 +377,8 @@ class DownloadController extends Notifier<DownloadState> {
     unawaited(_runQueue());
   }
 
+  static const _urlCacheTtl = Duration(minutes: 25);
+
   Future<
     ({
       String video,
@@ -370,7 +389,16 @@ class DownloadController extends Notifier<DownloadState> {
   >
   _resolveStreamUrls(DownloadTask task) async {
     final cached = _downloadUrls[task.id];
-    if (cached != null) return cached;
+    if (cached != null &&
+        DateTime.now().difference(cached.cachedAt) < _urlCacheTtl) {
+      return (
+        video: cached.video,
+        audio: cached.audio,
+        videoBackups: cached.videoBackups,
+        audioBackups: cached.audioBackups,
+      );
+    }
+    _downloadUrls.remove(task.id);
     if (task.bvid.isEmpty) return null;
     try {
       final playback = await ref.read(playbackServiceProvider.future);
@@ -394,7 +422,13 @@ class DownloadController extends Notifier<DownloadState> {
         videoBackups: [videoStream.baseUrl, ...videoStream.backupUrls],
         audioBackups: [audio.baseUrl, ...audio.backupUrls],
       );
-      _downloadUrls[task.id] = urls;
+      _downloadUrls[task.id] = (
+        video: urls.video,
+        audio: urls.audio,
+        videoBackups: urls.videoBackups,
+        audioBackups: urls.audioBackups,
+        cachedAt: DateTime.now(),
+      );
       return urls;
     } catch (_) {
       return null;
@@ -407,6 +441,7 @@ class DownloadController extends Notifier<DownloadState> {
     return int.tryParse(id.substring(index + 1)) ?? 80;
   }
 
+  final Map<String, Completer<void>> _activeRuns = {};
   final Map<
     String,
     ({
@@ -414,6 +449,7 @@ class DownloadController extends Notifier<DownloadState> {
       String audio,
       List<String> videoBackups,
       List<String> audioBackups,
+      DateTime cachedAt,
     })
   >
   _downloadUrls = {};
@@ -428,10 +464,17 @@ class DownloadController extends Notifier<DownloadState> {
 
   Future<void> remove(String id) async {
     _pausingIds.remove(id);
+    final activeRun = _activeRuns[id];
     final token = _cancelTokens.remove(id);
     if (token != null) token.cancel('用户取消下载');
     final task = state.tasks.where((item) => item.id == id).firstOrNull;
     _removeTask(id);
+    if (activeRun != null && !activeRun.isCompleted) {
+      await activeRun.future.timeout(
+        const Duration(seconds: 3),
+        onTimeout: () {},
+      );
+    }
     if (task != null) await _deleteFiles(task);
     _downloadUrls.remove(id);
     await _persist();
@@ -441,8 +484,12 @@ class DownloadController extends Notifier<DownloadState> {
     for (final path in [
       task.videoPath,
       '${task.videoPath}.aria2',
+      '${task.videoPath}.done',
+      '${task.videoPath}.part',
       task.audioPath,
       '${task.audioPath}.aria2',
+      '${task.audioPath}.done',
+      '${task.audioPath}.part',
       task.outputPath,
     ]) {
       if (path.isEmpty) continue;

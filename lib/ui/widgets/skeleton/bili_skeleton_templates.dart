@@ -158,42 +158,31 @@ class HomeBangumiSkeleton extends StatelessWidget {
   }
 }
 
-/// 3-column "正在追番" placeholder used both by the full bangumi skeleton and by
-/// the follow section while it refreshes.
+/// Single-row horizontal "正在追番" placeholder used both by the full bangumi
+/// skeleton and by the follow rail while it refreshes.
 class BangumiFollowSkeletonGrid extends StatelessWidget {
   const BangumiFollowSkeletonGrid({super.key});
 
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final width = constraints.maxWidth.isFinite
-            ? constraints.maxWidth
-            : 1120.0;
-        final columns = width >= 900
-            ? 3
-            : width >= 620
-            ? 2
-            : 1;
-        return GridView.builder(
-          padding: const EdgeInsets.fromLTRB(
-            HomeBangumiSkeleton._horizontalPadding,
-            0,
-            HomeBangumiSkeleton._horizontalPadding,
-            6,
-          ),
-          physics: const NeverScrollableScrollPhysics(),
-          shrinkWrap: true,
-          itemCount: columns * 2,
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: columns,
-            crossAxisSpacing: 12,
-            mainAxisSpacing: 10,
-            mainAxisExtent: 104,
-          ),
-          itemBuilder: (context, index) => const _FollowCardSkeleton(),
-        );
-      },
+    return SizedBox(
+      height: 92,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        physics: const NeverScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(
+          HomeBangumiSkeleton._horizontalPadding,
+          2,
+          HomeBangumiSkeleton._horizontalPadding,
+          2,
+        ),
+        itemCount: 5,
+        separatorBuilder: (_, _) => const SizedBox(width: 12),
+        itemBuilder: (context, index) => const SizedBox(
+          width: 268,
+          child: _FollowCardSkeleton(),
+        ),
+      ),
     );
   }
 }
@@ -204,38 +193,40 @@ class _FollowCardSkeleton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
     return Container(
-      padding: const EdgeInsets.all(8),
+      padding: const EdgeInsets.all(7),
       decoration: BoxDecoration(
-        color: cs.surfaceContainerLow,
+        color: dark
+            ? Colors.white.withValues(alpha: 0.04)
+            : cs.surfaceContainerLow,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.35)),
+        border: Border.all(
+          color: dark
+              ? Colors.white.withValues(alpha: 0.06)
+              : cs.outlineVariant.withValues(alpha: 0.35),
+        ),
       ),
       child: Row(
         children: [
           const SizedBox(
-            height: 85,
-            child: AspectRatio(
-              aspectRatio: 3 / 4,
-              child: BiliSkeletonBone(borderRadius: 7),
-            ),
+            width: 56,
+            height: 74,
+            child: BiliSkeletonBone(borderRadius: 8),
           ),
           const SizedBox(width: 10),
-          Expanded(
+          const Expanded(
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.start,
-              children: const [
-                BiliSkeletonBone(width: 36, height: 15, borderRadius: 3),
-                SizedBox(height: 5),
+              children: [
                 BiliSkeletonBone(height: 12, borderRadius: 4),
-                SizedBox(height: 5),
-                BiliSkeletonBone(width: 70, height: 10, borderRadius: 4),
+                SizedBox(height: 7),
+                BiliSkeletonBone(width: 96, height: 10, borderRadius: 4),
               ],
             ),
           ),
-          const SizedBox(width: 8),
-          const BiliSkeletonBone(width: 32, height: 32, borderRadius: 999),
+          const SizedBox(width: 4),
         ],
       ),
     );

@@ -14,6 +14,7 @@ import 'package:bilipure/features/anime/models/anime_watch_progress.dart';
 import 'package:bilipure/features/anime/state/anime_providers.dart';
 import 'package:bilipure/core/storage/settings_store.dart';
 import 'package:bilipure/core/storage/storage_service.dart';
+import 'package:bilipure/core/theme/app_theme.dart';
 import 'package:bilipure/core/update/app_version.dart';
 import 'package:bilipure/core/update/update_service.dart';
 import 'package:bilipure/core/widgets/pili_loader.dart';
@@ -176,14 +177,17 @@ void main() {
       expect(find.byType(KiramiWordmark), findsOneWidget);
       expect(find.byKey(const Key('desktop-navigation')), findsOneWidget);
       final rootScaffold = tester.widget<Scaffold>(find.byType(Scaffold).first);
-      expect(rootScaffold.backgroundColor, const Color(0xff141418));
+      final darkTheme = Theme.of(tester.element(find.byType(Scaffold).first));
+      expect(rootScaffold.backgroundColor, darkTheme.scaffoldBackgroundColor);
       expect(
         tester
             .widget<ColoredBox>(
               find.byKey(const Key('floating-main-stage-canvas')),
             )
             .color,
-        const Color(0xff1b1b20),
+        darkTheme.colorScheme.surfaceContainer.withValues(
+          alpha: AppTheme.darkSurfaceGlowOpacity,
+        ),
       );
       final theme = Theme.of(
         tester.element(find.byKey(const Key('desktop-navigation'))),
@@ -272,7 +276,7 @@ void main() {
         find.byType(Scaffold).first,
       );
       expect(lightScaffold.backgroundColor, lightTheme.scaffoldBackgroundColor);
-      expect(lightScaffold.backgroundColor, isNot(const Color(0xff141418)));
+      expect(lightScaffold.backgroundColor, isNot(darkTheme.scaffoldBackgroundColor));
       await tester.tap(find.text('动态'));
       await tester.pump();
       // Primary pages now live in a single IndexedStack; switching should be

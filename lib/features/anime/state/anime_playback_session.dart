@@ -225,6 +225,10 @@ class AnimePlaybackSession extends ChangeNotifier {
     } catch (error) {
       debugPrint('[anime] initial volume failed: $error');
     }
+    if (_inactive) {
+      unawaited(PlayerEngine.suspend(this));
+      return;
+    }
     final controller = PlayerEngine.videoController;
     if (controller != null) {
       _renderer = SuperResolutionRenderer(videoController: controller);

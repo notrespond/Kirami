@@ -130,8 +130,24 @@ void main() {
     );
     await tester.tap(find.byKey(const Key('home-channel-bangumi')));
     await tester.pumpAndSettle();
+    expect(find.byKey(const Key('bangumi-follow-rail')), findsOneWidget);
+    expect(find.byKey(const Key('bangumi-follow-view-all')), findsOneWidget);
     expect(find.byType(BangumiFollowCard), findsOneWidget);
     expect(find.byType(BangumiPosterCard), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(BangumiPosterCard),
+        matching: find.text('番剧'),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(BangumiFollowCard),
+        matching: find.textContaining('国创 · '),
+      ),
+      findsOneWidget,
+    );
     final posterImage = tester.widget<BiliNetworkImage>(
       find
           .descendant(
@@ -149,6 +165,7 @@ void main() {
     await tester.tap(find.byKey(const Key('bangumi-schedule-monday')));
     await tester.pumpAndSettle();
     expect(service.timelineCalls, contains('guochuang'));
+    expect(find.text('新番时间表 · 周一'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

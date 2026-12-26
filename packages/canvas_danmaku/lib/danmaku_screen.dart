@@ -810,6 +810,7 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
 
   /// 更新弹幕设置
   void _updateOption(DanmakuOption option, {bool forceTrackRecalc = false}) {
+    if (!mounted) return;
     _syncCachedShadows(option);
     final oldOption = _option;
     final fontSizeChanged = option.fontSize != oldOption.fontSize;

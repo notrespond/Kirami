@@ -1522,6 +1522,8 @@ class _LiveDockState extends State<_LiveDock>
                                   snapshot: snapshot,
                                   onPreviewFractionChanged: (value) =>
                                       _timeshiftPreviewFraction.value = value,
+                                  onDragStateChanged:
+                                      widget.interaction.setDragging,
                                   onSeek: (value) => unawaited(
                                     session.seekToTimelineFraction(value),
                                   ),
@@ -2049,11 +2051,13 @@ class _LiveTimeshiftProgress extends StatefulWidget {
   const _LiveTimeshiftProgress({
     required this.snapshot,
     required this.onPreviewFractionChanged,
+    required this.onDragStateChanged,
     required this.onSeek,
   });
 
   final LiveTimeshiftSnapshot snapshot;
   final ValueChanged<double?> onPreviewFractionChanged;
+  final ValueChanged<bool> onDragStateChanged;
   final ValueChanged<double> onSeek;
 
   @override
@@ -2064,6 +2068,12 @@ class _LiveTimeshiftProgressState extends State<_LiveTimeshiftProgress> {
   double? _fraction;
   bool _hovering = false;
   bool _dragging = false;
+
+  @override
+  void dispose() {
+    if (_dragging) widget.onDragStateChanged(false);
+    super.dispose();
+  }
 
   double _resolvedFraction() => (_fraction ?? widget.snapshot.progress)
       .clamp(0.0, 1.0)
@@ -2091,6 +2101,7 @@ class _LiveTimeshiftProgressState extends State<_LiveTimeshiftProgress> {
     final previewFraction = _resolvedFraction();
     return StealthProgressBar(
       progress: _dragging ? previewFraction : snapshot.progress,
+      seekOnDragEnd: true,
       onSeek: (value) {
         _fraction = value;
         if (_dragging && mounted) setState(() {});
@@ -2111,6 +2122,7 @@ class _LiveTimeshiftProgressState extends State<_LiveTimeshiftProgress> {
         _reportPreview();
       },
       onDragStateChanged: (value) {
+        widget.onDragStateChanged(value);
         if (!mounted) return;
         setState(() {
           _dragging = value;

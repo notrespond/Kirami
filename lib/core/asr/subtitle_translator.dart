@@ -220,8 +220,11 @@ bool shouldSkipSubtitleTranslation(
   final lang = sourceLang.trim().toLowerCase();
   final cjkCount = _cjkPattern.allMatches(trimmed).length;
   final latinCount = _latinPattern.allMatches(trimmed).length;
-  final hasKanaOrHangul = _kanaOrHangulPattern.hasMatch(trimmed);
+  final kanaOrHangulCount = _kanaOrHangulPattern.allMatches(trimmed).length;
+  final hasKanaOrHangul = kanaOrHangulCount > 0;
   if (cjkCount == 0 && latinCount == 0 && !hasKanaOrHangul) return true;
+  // Skip isolated single-kana/hangul breath/noise hallucinations (e.g. `い` -> `好`).
+  if (cjkCount == 0 && latinCount == 0 && kanaOrHangulCount <= 1) return true;
   if (lang == 'en' || lang == 'ja' || lang == 'ko' || lang == 'yue') {
     return false;
   }
@@ -363,7 +366,8 @@ class OpenAiSubtitleTranslator extends SubtitleTranslator {
     String model = 'deepseek-flash',
     String apiKey = '',
     DateTime Function()? now,
-  }) : _dio = dio ?? _createDefaultDio(),
+  }) : _ownsDio = dio == null,
+       _dio = dio ?? _createDefaultDio(),
        _baseUrl = baseUrl.trim(),
        _model = model.trim(),
        _apiKey = apiKey.trim(),
@@ -387,6 +391,7 @@ class OpenAiSubtitleTranslator extends SubtitleTranslator {
     ),
   );
 
+  final bool _ownsDio;
   final Dio _dio;
   final DateTime Function() _now;
   final LinkedHashMap<String, String> _cache = LinkedHashMap<String, String>();
@@ -872,6 +877,9 @@ class OpenAiSubtitleTranslator extends SubtitleTranslator {
   void dispose() {
     _disposed = true;
     cancelPending();
+    if (_ownsDio) {
+      _dio.close(force: true);
+    }
     super.dispose();
   }
 }

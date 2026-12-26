@@ -16,9 +16,14 @@ class QrSession {
 }
 
 class QrPoll {
-  const QrPoll(this.status, {this.cookies = const []});
+  const QrPoll(
+    this.status, {
+    this.cookies = const [],
+    this.refreshToken = '',
+  });
   final QrStatus status;
   final List<Cookie> cookies;
+  final String refreshToken;
 }
 
 class AuthService {
@@ -99,7 +104,8 @@ class AuthService {
         !cookies.any((c) => c.name == 'bili_jct' && c.value.isNotEmpty)) {
       throw const FormatException('扫码成功但未收到完整登录 Cookie，请刷新重试');
     }
-    return QrPoll(status, cookies: cookies);
+    final refreshToken = data['refresh_token']?.toString().trim() ?? '';
+    return QrPoll(status, cookies: cookies, refreshToken: refreshToken);
   }
 
   /// Verify the new session before replacing the current account on disk.
@@ -111,6 +117,51 @@ class AuthService {
     final account = Account.fromNavigation(_data(response.data));
     if (account == null) throw const BiliApiException(-101, '登录状态验证失败');
     return account;
+  }
+
+  /// Verifies a saved cookie snapshot in an isolated Dio + CookieJar so the
+  /// active session stays untouched if the candidate account is expired or the
+  /// network fails.
+  Future<Account> verifyCookies(
+    List<Cookie> cookies, {
+    CancelToken? cancelToken,
+  }) async {
+    final jar = CookieJar();
+    final dio = Dio(
+      BaseOptions(
+        baseUrl: ApiConstants.baseUrl,
+        headers: ApiConstants.headers,
+        connectTimeout: const Duration(seconds: 15),
+        receiveTimeout: const Duration(seconds: 20),
+      ),
+    );
+    if (adapterFactory != null) dio.httpClientAdapter = adapterFactory!();
+    dio.interceptors.add(CookieManager(jar));
+    try {
+      final apiOrigin = Uri.https('api.bilibili.com');
+      final buvid3 = await client.cookies.read('buvid3');
+      final buvid4 = await client.cookies.read('buvid4');
+      await jar.saveFromResponse(apiOrigin, [
+        if (buvid3 != null && buvid3.isNotEmpty)
+          Cookie('buvid3', buvid3)
+            ..domain = '.bilibili.com'
+            ..path = '/',
+        if (buvid4 != null && buvid4.isNotEmpty)
+          Cookie('buvid4', buvid4)
+            ..domain = '.bilibili.com'
+            ..path = '/',
+        ...cookies,
+      ]);
+      final response = await dio.get<Map<String, dynamic>>(
+        ApiConstants.navigation,
+        cancelToken: cancelToken,
+      );
+      final account = Account.fromNavigation(_data(response.data));
+      if (account == null) throw const BiliApiException(-101, '登录状态已过期');
+      return account;
+    } finally {
+      dio.close(force: true);
+    }
   }
 
   static Map<String, dynamic> _data(Map<String, dynamic>? body) {

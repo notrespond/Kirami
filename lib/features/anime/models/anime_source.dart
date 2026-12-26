@@ -228,13 +228,17 @@ class AnimeSource {
   static Map<String, String> _stringMap(Object? value, String label) {
     if (value == null) return const {};
     if (value is! Map) throw FormatException('$label 必须是对象');
+    final keyPattern = RegExp(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$");
     final result = <String, String>{};
     for (final entry in value.entries) {
       final key = entry.key.toString().trim();
       if (key.isEmpty) continue;
+      if (!keyPattern.hasMatch(key)) {
+        throw FormatException('$label.$key 含有非法请求头名称');
+      }
       final text = entry.value?.toString() ?? '';
-      if (text.contains('\r') || text.contains('\n')) {
-        throw FormatException('$label.$key 不能包含换行');
+      if (text.contains('\r') || text.contains('\n') || text.contains('\u0000')) {
+        throw FormatException('$label.$key 不能包含换行或空字符');
       }
       result[key] = text;
     }

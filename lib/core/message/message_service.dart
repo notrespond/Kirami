@@ -21,6 +21,7 @@ class MessageService {
 
   final _peerCache = <int, WhisperPeerProfile>{};
   final _videoCoverCache = <String, String>{};
+  static int _fallbackMsgKeySeq = 0;
 
   static const _vcHeaders = {
     'Origin': 'https://message.bilibili.com',
@@ -686,8 +687,9 @@ class MessageService {
     final dataMap = data is Map ? Map<String, dynamic>.from(data) : const {};
     final msgKey = _asInt(dataMap['msg_key']);
     final msgSeqno = _asInt(dataMap['msg_seqno']);
+    final fallbackKey = -(timestamp * 1000 + (++_fallbackMsgKeySeq % 1000));
     return WhisperMessage(
-      msgKey: msgKey > 0 ? msgKey : timestamp,
+      msgKey: msgKey > 0 ? msgKey : fallbackKey,
       // send_msg may omit msg_seqno or return 0; keep it unset so the message
       // is ordered by timestamp until fetch_session_msgs supplies the sequence.
       msgSeqno: msgSeqno > 0 ? msgSeqno : 0,

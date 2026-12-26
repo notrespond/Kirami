@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:cookie_jar/cookie_jar.dart';
 import 'package:path/path.dart' as p;
 
+import '../../models/saved_account.dart';
 import '../storage/app_storage.dart';
 
 class CookieService {
@@ -69,6 +70,17 @@ class CookieService {
           .where((cookie) => sessionNames.contains(cookie.name))
           .toList();
 
+  /// Captures the active session cookies plus optional `ac_time_value` refresh
+  /// token without mutating the jar or touching device fingerprint cookies.
+  Future<SavedSessionSnapshot> snapshotSession() async {
+    final session = await sessionCookies();
+    final refreshToken = (await readRefreshToken()) ?? '';
+    return SavedSessionSnapshot(
+      cookies: [for (final cookie in session) SavedCookieEntry.fromCookie(cookie)],
+      refreshToken: refreshToken,
+    );
+  }
+
   static const refreshTokenCookie = 'ac_time_value';
   static final _passportOrigin = Uri.https('passport.bilibili.com');
 
@@ -130,6 +142,15 @@ class CookieService {
     await jar.saveFromResponse(_origin, replacements);
     if (refreshToken != null && refreshToken.trim().isNotEmpty) {
       await saveRefreshToken(refreshToken);
+    } else {
+      // Clear any previous account's refresh token so sessions never mix.
+      await jar.saveFromResponse(_passportOrigin, [
+        Cookie(refreshTokenCookie, '')
+          ..domain = '.bilibili.com'
+          ..path = '/'
+          ..maxAge = 0
+          ..expires = DateTime.utc(1970),
+      ]);
     }
   }
 

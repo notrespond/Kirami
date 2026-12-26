@@ -4,6 +4,7 @@ add_library(kirami-asr-common STATIC
   src/json.cpp
   src/text_utils.cpp
   src/wasapi_capture.cpp
+  src/mpv_audio_feeder.cpp
   src/sidecar_utils.cpp
 )
 

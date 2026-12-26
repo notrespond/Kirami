@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/webview/in_app_link_policy.dart';
 import '../../core/widgets/pili_toast.dart';
 import '../../providers/update_provider.dart';
 import 'release_notes_view.dart';
@@ -62,7 +63,7 @@ class _UpdateDialogState extends ConsumerState<UpdateDialog> {
   Future<void> _openManualDownload(String url) async {
     if (url.isEmpty) return;
     try {
-      await Process.start('cmd', ['/c', 'start', '', url], runInShell: true);
+      await launchExternalBrowserUrl(url);
     } catch (error) {
       if (!mounted) return;
       PiliToast.show(

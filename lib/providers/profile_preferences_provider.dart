@@ -37,14 +37,18 @@ class ProfilePreferencesController extends Notifier<ProfilePreferences> {
     _saveQueue = _saveQueue
         .catchError((Object _) {})
         .then((_) async {
-          if (revision > _revision) return;
+          if (!ref.mounted || revision < _revision) return;
           await ref.read(profilePreferencesStoreProvider).save(snapshot);
-          ref.read(settingsSaveErrorProvider.notifier).set(null);
+          if (ref.mounted) {
+            ref.read(settingsSaveErrorProvider.notifier).set(null);
+          }
         })
         .catchError((Object error) {
-          ref
-              .read(settingsSaveErrorProvider.notifier)
-              .set('个人主页偏好保存失败：$error');
+          if (ref.mounted) {
+            ref
+                .read(settingsSaveErrorProvider.notifier)
+                .set('个人主页偏好保存失败：$error');
+          }
         });
     return _saveQueue;
   }

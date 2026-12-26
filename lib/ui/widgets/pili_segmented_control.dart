@@ -31,7 +31,7 @@ class PiliSegmentedControl<T> extends StatelessWidget {
     final index = selectedIndex < 0 ? 0 : selectedIndex;
     final unit = _segmentWidth(context);
     final containerColor = dark
-        ? const Color(0xFF151519)
+        ? Colors.black.withValues(alpha: 0.24)
         : cs.surfaceContainerLow;
     final borderColor = dark
         ? Colors.white.withValues(alpha: 0.07)

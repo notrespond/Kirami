@@ -46,6 +46,14 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
   bool _relationLoading = false;
   bool _relationLoaded = false;
   bool _relationScheduled = false;
+  int _actionGeneration = 0;
+
+  bool _isCurrentTarget(int aid, int ownerMid, int? accountMid, int gen) =>
+      mounted &&
+      gen == _actionGeneration &&
+      widget.video.aid == aid &&
+      widget.video.ownerMid == ownerMid &&
+      ref.read(accountProvider).asData?.value?.mid == accountMid;
 
   @override
   void initState() {
@@ -70,6 +78,7 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
       _relationLoading = false;
       _relationLoaded = false;
       _relationScheduled = false;
+      _actionGeneration++;
     }
   }
 
@@ -77,11 +86,15 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
     if (_relationLoading) return;
     final account = ref.read(accountProvider).asData?.value;
     if (account == null) return;
+    final aid = widget.video.aid;
+    final ownerMid = widget.video.ownerMid;
+    final accountMid = account.mid;
+    final gen = _actionGeneration;
     _relationLoading = true;
     try {
       final service = await ref.read(videoActionServiceProvider.future);
-      final relation = await service.relationState(widget.video.aid);
-      if (!mounted) return;
+      final relation = await service.relationState(aid);
+      if (!_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
       setState(() {
         _liked = relation.liked;
         _favorited = relation.favorited;
@@ -90,11 +103,13 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
         _relationLoaded = true;
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
       setState(() => _relationLoaded = true);
       _toast(_errorText(error), error: true);
     } finally {
-      _relationLoading = false;
+      if (gen == _actionGeneration) {
+        _relationLoading = false;
+      }
     }
   }
 
@@ -109,27 +124,35 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
 
   Future<void> _toggleLike() async {
     if (!_requireLogin()) return;
+    final aid = widget.video.aid;
+    final ownerMid = widget.video.ownerMid;
+    final accountMid = ref.read(accountProvider).asData?.value?.mid;
+    final gen = _actionGeneration;
     final next = !_liked;
     try {
       final service = await ref.read(videoActionServiceProvider.future);
-      await service.like(aid: widget.video.aid, liked: next);
-      if (!mounted) return;
+      await service.like(aid: aid, liked: next);
+      if (!_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
       setState(() {
         _liked = next;
         _likeCount = math.max(0, _likeCount + (next ? 1 : -1));
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
       _toast(_errorText(error), error: true);
     }
   }
 
   Future<void> _triple() async {
     if (!_requireLogin()) return;
+    final aid = widget.video.aid;
+    final ownerMid = widget.video.ownerMid;
+    final accountMid = ref.read(accountProvider).asData?.value?.mid;
+    final gen = _actionGeneration;
     try {
       final service = await ref.read(videoActionServiceProvider.future);
-      await service.triple(widget.video.aid);
-      if (!mounted) return;
+      await service.triple(aid);
+      if (!_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
       setState(() {
         if (!_liked) _likeCount += 1;
         _liked = true;
@@ -141,21 +164,25 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
       });
       _toast('三连成功');
     } catch (error) {
-      if (!mounted) return;
+      if (!_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
       _toast(_errorText(error), error: true);
     }
   }
 
   Future<void> _toggleFollow() async {
     if (!_requireLogin() || widget.video.ownerMid <= 0) return;
+    final aid = widget.video.aid;
+    final ownerMid = widget.video.ownerMid;
+    final accountMid = ref.read(accountProvider).asData?.value?.mid;
+    final gen = _actionGeneration;
     final next = !_following;
     try {
       final service = await ref.read(videoActionServiceProvider.future);
-      await service.follow(mid: widget.video.ownerMid, follow: next);
-      if (!mounted) return;
+      await service.follow(mid: ownerMid, follow: next);
+      if (!_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
       setState(() => _following = next);
     } catch (error) {
-      if (!mounted) return;
+      if (!_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
       _toast(_errorText(error), error: true);
     }
   }
@@ -163,6 +190,10 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
   Future<void> _openCoin() async {
     if (!_requireLogin()) return;
     final account = ref.read(accountProvider).asData?.value;
+    final aid = widget.video.aid;
+    final ownerMid = widget.video.ownerMid;
+    final accountMid = account?.mid;
+    final gen = _actionGeneration;
     final balance = _coinBalance ?? account?.coins;
     final choice = await showCoinModal(
       context,
@@ -170,15 +201,17 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
       coinGiven: _coinsGiven,
       liked: _liked,
     );
-    if (choice == null || !mounted) return;
+    if (choice == null || !_isCurrentTarget(aid, ownerMid, accountMid, gen)) {
+      return;
+    }
     try {
       final service = await ref.read(videoActionServiceProvider.future);
       await service.coin(
-        aid: widget.video.aid,
+        aid: aid,
         count: choice.count,
         selectLike: choice.selectLike,
       );
-      if (!mounted) return;
+      if (!_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
       setState(() {
         final addCoins = math.max(0, choice.count - _coinsGiven);
         if (addCoins > 0) _coinCount += addCoins;
@@ -197,7 +230,7 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
       unawaited(ref.read(accountProvider.notifier).refresh());
       _toast('投币成功');
     } catch (error) {
-      if (!mounted) return;
+      if (!_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
       _toast(_errorText(error), error: true);
     }
   }
@@ -210,16 +243,20 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
     }
     final account = ref.read(accountProvider).asData?.value;
     if (account == null) return;
+    final aid = widget.video.aid;
+    final ownerMid = widget.video.ownerMid;
+    final accountMid = account.mid;
+    final gen = _actionGeneration;
     List<FavoriteFolder> folders;
     try {
       final service = await ref.read(videoActionServiceProvider.future);
-      folders = await service.folders(account.mid, rid: widget.video.aid);
+      folders = await service.folders(accountMid, rid: aid);
     } catch (error) {
-      if (!mounted) return;
+      if (!_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
       _toast(_errorText(error), error: true);
       return;
     }
-    if (!mounted) return;
+    if (!mounted || !_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
     final known = !_favorited || folders.any((folder) => folder.selected);
     final choice = await showFavoriteModal(
       context,
@@ -234,7 +271,9 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
         );
       },
     );
-    if (choice == null || !mounted) return;
+    if (choice == null || !_isCurrentTarget(aid, ownerMid, accountMid, gen)) {
+      return;
+    }
     final initial = {
       for (final folder in folders)
         if (folder.selected) folder.id,
@@ -250,11 +289,11 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
     try {
       final service = await ref.read(videoActionServiceProvider.future);
       await service.favorite(
-        aid: widget.video.aid,
+        aid: aid,
         addIds: add.toList(),
         delIds: remove.toList(),
       );
-      if (!mounted) return;
+      if (!_isCurrentTarget(aid, ownerMid, accountMid, gen)) return;
       final was = _favorited;
       final next = known ? choice.selectedIds.isNotEmpty : true;
       setState(() {
@@ -305,6 +344,7 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
     ref.listen(accountProvider, (previous, next) {
       final value = next.asData?.value;
       if (!mounted) return;
+      final previousMid = previous?.asData?.value?.mid;
       if (value == null) {
         setState(() {
           _liked = false;
@@ -314,6 +354,22 @@ class _VideoDetailActionsState extends ConsumerState<VideoDetailActions> {
           _coinBalance = null;
           _relationLoaded = false;
           _relationScheduled = false;
+          _relationLoading = false;
+          _actionGeneration++;
+        });
+        return;
+      }
+      if (previousMid != value.mid) {
+        setState(() {
+          _liked = false;
+          _favorited = false;
+          _following = false;
+          _coinsGiven = 0;
+          _coinBalance = value.coins;
+          _relationLoaded = false;
+          _relationScheduled = false;
+          _relationLoading = false;
+          _actionGeneration++;
         });
         return;
       }

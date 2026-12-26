@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/theme/app_theme.dart';
 import '../../providers/account_anchor_provider.dart';
 import '../../providers/account_provider.dart';
 import '../../providers/dynamic_providers.dart';
@@ -28,7 +29,9 @@ class FloatingNavDock extends ConsumerWidget {
     final scheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final railColor = isDark
-        ? const Color(0xFF141418)
+        ? scheme.surfaceContainerLow.withValues(
+            alpha: AppTheme.darkSurfaceGlowOpacity,
+          )
         : scheme.surfaceContainer;
     final dividerColor = isDark
         ? Colors.white.withValues(alpha: 0.09)

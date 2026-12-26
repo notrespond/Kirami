@@ -148,7 +148,8 @@ class CaptchaOverlayState extends State<CaptchaOverlay> {
         return;
       }
       setState(() => _initialized = true);
-    } catch (_) {
+    } catch (error) {
+      debugPrint('[captcha] WebView2 fallback triggered: $error');
       await disposeCaptchaView();
       if (!mounted || _disposed) return;
       setState(() => _browserFallback = true);

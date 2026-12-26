@@ -68,6 +68,7 @@ class BiliNetworkImage extends StatelessWidget {
     this.width,
     this.height,
     this.fit = BoxFit.cover,
+    this.alignment = Alignment.center,
     this.memCacheWidth,
     this.minDecodeWidth = 0,
     this.borderRadius,
@@ -88,6 +89,7 @@ class BiliNetworkImage extends StatelessWidget {
   final double? width;
   final double? height;
   final BoxFit fit;
+  final AlignmentGeometry alignment;
 
   /// Logical decode width. When omitted, derives from a finite positive [width]
   /// (clamped to 32..480) or falls back to 360. The actual decode size is
@@ -172,6 +174,7 @@ class BiliNetworkImage extends StatelessWidget {
       width: width,
       height: height,
       fit: fit,
+      alignment: alignment,
       filterQuality: FilterQuality.medium,
       isAntiAlias: true,
       frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {

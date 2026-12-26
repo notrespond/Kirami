@@ -129,6 +129,12 @@ class VideoOutput {
   // For preventing any asynchronous operations (primarily texture objects
   // deletion after unregister in |Resize|) access this object after
   // destruction.
+  struct LifetimeState {
+    std::mutex mutex;
+    bool alive = true;
+  };
+  std::shared_ptr<LifetimeState> lifetime_state_ =
+      std::make_shared<LifetimeState>();
   std::atomic<bool> destroyed_{false};
 
   mutable std::mutex textures_mutex_ = std::mutex();

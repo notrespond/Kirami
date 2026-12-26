@@ -10,6 +10,7 @@ import 'package:bilipure/models/account.dart';
 import 'package:bilipure/providers/account_provider.dart';
 import 'package:bilipure/providers/app_providers.dart';
 import 'package:bilipure/ui/pages/vip/captcha_overlay.dart';
+import 'package:bilipure/ui/pages/vip/password_login_panel.dart';
 import 'package:bilipure/ui/pages/vip/qr_login_dialog.dart';
 import 'package:cookie_jar/cookie_jar.dart';
 import 'package:flutter/foundation.dart';
@@ -447,6 +448,41 @@ void main() {
           expect(find.text('哔哩哔哩密码登录'), findsOneWidget);
           expect(tester.getSize(find.byType(Dialog)).width, qrDialogBox.width);
 
+          // All 3 tab labels keep constant w600 weight (no discrete w500->w600 snap).
+          for (final label in ['扫码登录', '验证码登录', '密码登录']) {
+            final styleWidget = tester.widget<AnimatedDefaultTextStyle>(
+              find.ancestor(
+                of: find.descendant(
+                  of: find.byKey(const Key('login-mode-switcher')),
+                  matching: find.text(label),
+                ),
+                matching: find.byType(AnimatedDefaultTextStyle),
+              ).first,
+            );
+            expect(styleWidget.style.fontWeight, FontWeight.w600);
+          }
+
+          // Morphing from Password -> SMS keeps the same PasswordLoginPanel
+          // element mounted while shrinking Row 2 input to reveal 获取验证码.
+          final panelElement = tester.element(find.byType(PasswordLoginPanel));
+          final pwWidthBefore = tester.getSize(find.byKey(const Key('password-login-password'))).width;
+          await tester.tap(find.text('验证码登录'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+          final smsWidthMid = tester.getSize(find.byKey(const Key('sms-login-code'))).width;
+          expect(panelElement.mounted, isTrue);
+          expect(smsWidthMid, lessThan(pwWidthBefore));
+          await tester.pumpAndSettle();
+          final smsWidthSettled = tester.getSize(find.byKey(const Key('sms-login-code'))).width;
+          expect(smsWidthSettled, lessThan(pwWidthBefore));
+          expect(smsWidthSettled, lessThan(smsWidthMid));
+          expect(find.byKey(const Key('sms-login-send')), findsOneWidget);
+
+          // Switch back to Password for the remainder of the assertions.
+          await tester.tap(find.text('密码登录'));
+          await tester.pump(const Duration(milliseconds: 260));
+          await tester.pumpAndSettle();
+
           // Wait > 2s (QR poll interval) while on Password tab -> zero new QR polls.
           await tester.pump(const Duration(seconds: 3));
           expect(adapter.polls, pollsWhenLeft);
@@ -556,6 +592,19 @@ void main() {
           await tester.pump(const Duration(milliseconds: 250));
           expect(backend.disposeCalls, 1);
           expect(find.byKey(const Key('captcha-host')), findsNothing);
+
+          // Trigger SMS again, verify widget-originated close surfaces a clear
+          // error instead of silently resetting, then resolve via postMessage.
+          activeBackend = null;
+          await tester.tap(find.byKey(const Key('sms-login-send')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 240));
+          final closedBackend = activeBackend!;
+          final closedNonce = Uri.parse(closedBackend.loadedUrl!).queryParameters['nonce']!;
+          closedBackend.messageCtrl.add({'type': 'close', 'nonce': closedNonce});
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 260));
+          expect(find.text('未完成人机验证或验证窗口已提前关闭，请重试'), findsOneWidget);
 
           // Trigger SMS again and resolve via WebView2 postMessage.
           activeBackend = null;

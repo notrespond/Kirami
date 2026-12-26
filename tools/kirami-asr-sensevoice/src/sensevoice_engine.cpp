@@ -610,6 +610,53 @@ std::string DetokWithTags(const std::vector<int>& ids,
   return out;
 }
 
+bool IsContentTokenForTiming(const std::string& tok) {
+  if (tok.empty()) return false;
+  if (tok.size() >= 4 && tok[0] == '<' && tok[1] == '|' &&
+      tok.back() == '>') {
+    return false;
+  }
+  for (size_t i = 0; i < tok.size();) {
+    const unsigned char b0 = static_cast<unsigned char>(tok[i]);
+    if (b0 < 0x80) {
+      if ((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') ||
+          (b0 >= '0' && b0 <= '9')) {
+        return true;
+      }
+      ++i;
+      continue;
+    }
+    // Decode UTF-8 lead byte length; treat non-punctuation multi-byte chars as
+    // content (skipping SentencePiece ▁ U+2581 and common CJK/fullwidth punct).
+    uint32_t cp = 0;
+    size_t len = 1;
+    if ((b0 & 0xE0) == 0xC0 && i + 1 < tok.size()) {
+      cp = ((b0 & 0x1F) << 6) | (static_cast<unsigned char>(tok[i + 1]) & 0x3F);
+      len = 2;
+    } else if ((b0 & 0xF0) == 0xE0 && i + 2 < tok.size()) {
+      cp = ((b0 & 0x0F) << 12) |
+           ((static_cast<unsigned char>(tok[i + 1]) & 0x3F) << 6) |
+           (static_cast<unsigned char>(tok[i + 2]) & 0x3F);
+      len = 3;
+    } else if ((b0 & 0xF8) == 0xF0 && i + 3 < tok.size()) {
+      cp = ((b0 & 0x07) << 18) |
+           ((static_cast<unsigned char>(tok[i + 1]) & 0x3F) << 12) |
+           ((static_cast<unsigned char>(tok[i + 2]) & 0x3F) << 6) |
+           (static_cast<unsigned char>(tok[i + 3]) & 0x3F);
+      len = 4;
+    }
+    i += len;
+    if (cp == 0x2581 || cp == 0x2026 || cp == 0x2014 || cp == 0x2013 ||
+        (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF00 && cp <= 0xFF0F) ||
+        (cp >= 0xFF1A && cp <= 0xFF20) || (cp >= 0xFF3B && cp <= 0xFF40) ||
+        (cp >= 0xFF5B && cp <= 0xFF65)) {
+      continue;
+    }
+    if (cp >= 0x80) return true;
+  }
+  return false;
+}
+
 struct SvRunner {
   GraphBackend be;
   SvModel model;
@@ -720,8 +767,12 @@ struct SvRunner {
     return try_backend(false);
   }
 
-  bool Run(const float* wav, size_t n_samples, std::string* out_raw_with_tags) {
+  bool Run(const float* wav, size_t n_samples, std::string* out_raw_with_tags,
+           int64_t* out_start_offset_ms = nullptr,
+           int64_t* out_end_offset_ms = nullptr) {
     if (out_raw_with_tags) out_raw_with_tags->clear();
+    if (out_start_offset_ms) *out_start_offset_ms = -1;
+    if (out_end_offset_ms) *out_end_offset_ms = -1;
     int T = fbank.Compute(wav, n_samples, lfr_buf);
     if (T <= 0) return true;
     if (kNumQueryTokens + T > max_frames) {
@@ -763,6 +814,8 @@ struct SvRunner {
 
     ids_buf.clear();
     int prev = -1;
+    int first_text_frame = -1;
+    int last_text_frame = -1;
     for (int n = 0; n < N; ++n) {
       const float* col = logits_buf.data() + static_cast<size_t>(n * V);
       int argmax = 0;
@@ -775,11 +828,35 @@ struct SvRunner {
       }
       if (argmax != prev && argmax != model.cfg.blank) {
         ids_buf.push_back(argmax);
+        if (n >= kNumQueryTokens && argmax >= 0 &&
+            argmax < static_cast<int>(model.vocab.size()) &&
+            IsContentTokenForTiming(model.vocab[static_cast<size_t>(argmax)])) {
+          const int audio_frame = n - kNumQueryTokens;
+          if (first_text_frame < 0) first_text_frame = audio_frame;
+          last_text_frame = audio_frame;
+        }
       }
       prev = argmax;
     }
     if (out_raw_with_tags) {
       *out_raw_with_tags = DetokWithTags(ids_buf, model.vocab);
+    }
+    if (first_text_frame >= 0 && last_text_frame >= first_text_frame) {
+      // Each LFR frame steps by kLfrN * kShift = 6 * 160 samples = 60 ms.
+      constexpr int64_t kLfrFrameMs =
+          static_cast<int64_t>(kLfrN) * kShift * 1000 / kSampleRate;
+      const int64_t dur_ms =
+          static_cast<int64_t>(n_samples * 1000 / kSampleRate);
+      // Small lead-in (80 ms) keeps opening consonants intact; 260 ms tail
+      // preserves natural decay while stripping leading BGM/silence.
+      const int64_t start_off =
+          std::max<int64_t>(0, first_text_frame * kLfrFrameMs - 80);
+      const int64_t raw_end_off =
+          std::min<int64_t>(dur_ms, last_text_frame * kLfrFrameMs + 260);
+      const int64_t end_off =
+          std::max<int64_t>(raw_end_off, std::min<int64_t>(dur_ms, start_off + 300));
+      if (out_start_offset_ms) *out_start_offset_ms = start_off;
+      if (out_end_offset_ms) *out_end_offset_ms = end_off;
     }
     return true;
   }
@@ -812,7 +889,13 @@ bool SenseVoiceEngine::Start(const SenseVoiceConfig& config,
   }
   stop_requested_.store(false);
   reset_requested_.store(false);
+  seek_requested_.store(false);
   lang_changed_.store(false);
+  is_lookahead_.store(config.mode == "lookahead");
+  playback_pos_ms_.store(std::max<int64_t>(0, config.start_ms));
+  playback_paused_.store(false);
+  lookahead_ms_.store(std::clamp(config.lookahead_ms, 8000, 60000));
+  active_feeder_gen_.store(0);
   epoch_.store(config.epoch);
   {
     std::lock_guard<std::mutex> lock(lang_mutex_);
@@ -821,6 +904,7 @@ bool SenseVoiceEngine::Start(const SenseVoiceConfig& config,
   {
     std::lock_guard<std::mutex> lock(buffer_mutex_);
     pending_audio_.clear();
+    lookahead_eof_ = false;
     capture_failed_ = false;
     capture_error_code_.clear();
     capture_error_message_.clear();
@@ -841,6 +925,30 @@ void SenseVoiceEngine::Reset(int epoch) {
   buffer_cv_.notify_all();
 }
 
+void SenseVoiceEngine::Seek(int epoch, int64_t position_ms) {
+  epoch_.store(epoch);
+  seek_target_ms_.store(std::max<int64_t>(0, position_ms));
+  playback_pos_ms_.store(std::max<int64_t>(0, position_ms));
+  seek_requested_.store(true);
+  {
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    pending_audio_.clear();
+    lookahead_eof_ = false;
+  }
+  buffer_cv_.notify_all();
+}
+
+void SenseVoiceEngine::UpdatePlayback(int epoch, int64_t position_ms,
+                                      bool paused, int lookahead_ms) {
+  if (epoch < epoch_.load()) return;
+  playback_pos_ms_.store(std::max<int64_t>(0, position_ms));
+  playback_paused_.store(paused);
+  if (lookahead_ms > 0) {
+    lookahead_ms_.store(std::clamp(lookahead_ms, 8000, 60000));
+  }
+  buffer_cv_.notify_all();
+}
+
 void SenseVoiceEngine::SetLanguage(const std::string& language) {
   const std::string normalized =
       IsValidLanguageCode(language) ? language : std::string("auto");
@@ -855,10 +963,13 @@ void SenseVoiceEngine::SetLanguage(const std::string& language) {
 void SenseVoiceEngine::Stop() {
   if (!started_.load() && !worker_.joinable()) return;
   stop_requested_.store(true);
+  active_feeder_gen_.store(0);
   buffer_cv_.notify_all();
   capture_.Stop();
+  feeder_.Stop();
   if (worker_.joinable()) worker_.join();
   started_.store(false);
+  is_lookahead_.store(false);
 }
 
 void SenseVoiceEngine::OnAudio(const float* samples, size_t count) {
@@ -880,6 +991,52 @@ void SenseVoiceEngine::OnAudio(const float* samples, size_t count) {
     pending_audio_.insert(pending_audio_.end(), samples, samples + count);
   }
   buffer_cv_.notify_one();
+}
+
+void SenseVoiceEngine::OnLookaheadAudio(uint64_t gen, const float* samples,
+                                        size_t count) {
+  if (!samples || count == 0 || stop_requested_.load()) return;
+  size_t offset = 0;
+  while (offset < count) {
+    std::unique_lock<std::mutex> lock(buffer_mutex_);
+    buffer_cv_.wait(lock, [&] {
+      return stop_requested_.load() || reset_requested_.load() ||
+             seek_requested_.load() || !feeder_.IsGenActive(gen) ||
+             pending_audio_.size() < kMaxLookaheadPendingSamples;
+    });
+    if (stop_requested_.load() || reset_requested_.load() ||
+        seek_requested_.load() || !feeder_.IsGenActive(gen)) {
+      return;
+    }
+    const size_t space = kMaxLookaheadPendingSamples - pending_audio_.size();
+    const size_t take = std::min(space, count - offset);
+    pending_audio_.insert(pending_audio_.end(), samples + offset,
+                          samples + offset + take);
+    offset += take;
+    lock.unlock();
+    buffer_cv_.notify_one();
+  }
+}
+
+void SenseVoiceEngine::OnLookaheadEof(uint64_t gen) {
+  {
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    if (!feeder_.IsGenActive(gen)) return;
+    lookahead_eof_ = true;
+  }
+  buffer_cv_.notify_all();
+}
+
+void SenseVoiceEngine::OnLookaheadError(uint64_t gen, const std::string& code,
+                                        const std::string& message) {
+  {
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    if (!feeder_.IsGenActive(gen)) return;
+    capture_failed_ = true;
+    capture_error_code_ = code;
+    capture_error_message_ = message;
+  }
+  buffer_cv_.notify_all();
 }
 
 void SenseVoiceEngine::OnCaptureError(const std::string& code,
@@ -908,7 +1065,9 @@ void SenseVoiceEngine::EmitReady(const SenseVoiceConfig& config, int epoch,
                                  const CaptureFormatInfo& format) {
   if (!emit_) return;
   emit_("{\"type\":\"ready\",\"protocol\":1,\"epoch\":" +
-        std::to_string(epoch) +
+        std::to_string(epoch) + ",\"mode\":\"" +
+        kjson::Escape(config.mode) +
+        "\",\"capabilities\":[\"lookahead\"]" +
         ",\"sampleRate\":16000,\"model\":\"sensevoice-small-q8\",\"threads\":" +
         std::to_string(config.threads) + ",\"backend\":\"" +
         kjson::Escape(backend) + "\",\"deviceName\":\"" +
@@ -921,7 +1080,25 @@ void SenseVoiceEngine::EmitReady(const SenseVoiceConfig& config, int epoch,
         (format.autoConverted ? "true" : "false") + "}}");
 }
 
+void SenseVoiceEngine::EmitHorizon(int epoch, int64_t decoded_ms,
+                                   int64_t inferred_ms, bool eof) {
+  if (!emit_) return;
+  emit_("{\"type\":\"horizon\",\"epoch\":" + std::to_string(epoch) +
+        ",\"decodedMs\":" + std::to_string(decoded_ms) +
+        ",\"inferredMs\":" + std::to_string(inferred_ms) +
+        ",\"eof\":" + (eof ? "true" : "false") + "}");
+}
+
+void SenseVoiceEngine::EmitBackend(int epoch, const std::string& backend,
+                                   const std::string& device_name) {
+  if (!emit_) return;
+  emit_("{\"type\":\"backend\",\"epoch\":" + std::to_string(epoch) +
+        ",\"backend\":\"" + kjson::Escape(backend) +
+        "\",\"deviceName\":\"" + kjson::Escape(device_name) + "\"}");
+}
+
 void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
+  const bool lookahead = config.mode == "lookahead";
   auto startup_started = std::chrono::steady_clock::now();
   auto log = [](const std::string& msg) { LogSidecar(kLogPrefix, msg); };
 
@@ -929,14 +1106,17 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
     EmitError(config.epoch, code, msg, true);
     log("fatal startup error: " + code + " - " + msg);
     started_.store(false);
+    is_lookahead_.store(false);
   };
 
-  DWORD major = 0;
-  DWORD build = 0;
-  if (!GetWindowsBuildVersion(&major, &build) || major < 10 || build < 20348) {
-    finish_failure("UNSUPPORTED_OS",
-                   "WASAPI process loopback requires Windows 10 build 20348+");
-    return;
+  if (!lookahead) {
+    DWORD major = 0;
+    DWORD build = 0;
+    if (!GetWindowsBuildVersion(&major, &build) || major < 10 || build < 20348) {
+      finish_failure("UNSUPPORTED_OS",
+                     "WASAPI process loopback requires Windows 10 build 20348+");
+      return;
+    }
   }
 
   HANDLE target = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, config.pid);
@@ -977,23 +1157,77 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
     return;
   }
 
+  bool backup_url_tried = false;
+  auto start_lookahead_url = [&](const std::string& url, int64_t start_at_ms,
+                                 std::string* out_code,
+                                 std::string* out_msg) -> bool {
+    MpvFeederConfig feeder_cfg;
+    feeder_cfg.libmpv_path = config.libmpv_path;
+    feeder_cfg.media_url = url;
+    feeder_cfg.user_agent = config.user_agent;
+    feeder_cfg.referer = config.referer;
+    feeder_cfg.cookie = config.cookie;
+    feeder_cfg.extra_headers = config.extra_headers;
+    feeder_cfg.start_ms = start_at_ms;
+    feeder_.SetAbortCallback([this]() { buffer_cv_.notify_all(); });
+    bool ok = feeder_.Start(
+        feeder_cfg,
+        [this](uint64_t gen, const float* samples, size_t count) {
+          OnLookaheadAudio(gen, samples, count);
+        },
+        [this](uint64_t gen) { OnLookaheadEof(gen); },
+        [this](uint64_t gen, const std::string& code,
+               const std::string& message) {
+          OnLookaheadError(gen, code, message);
+        },
+        out_code, out_msg);
+    if (ok) active_feeder_gen_.store(feeder_.CurrentGen());
+    return ok;
+  };
+
   CaptureFormatInfo format_info;
   std::string capture_code;
   std::string capture_message;
-  bool capture_ok = capture_.Start(
-      config.pid,
-      [this](const float* samples, size_t count) { OnAudio(samples, count); },
-      [this](const std::string& code, const std::string& message) {
-        OnCaptureError(code, message);
-      },
-      &format_info, &capture_code, &capture_message);
-  if (!capture_ok) {
-    runner.Free();
-    vad.Shutdown();
-    finish_failure(capture_code.empty() ? "AUDIO_INIT_FAILED" : capture_code,
-                   capture_message.empty() ? "audio capture init failed"
-                                           : capture_message);
-    return;
+  if (lookahead) {
+    bool feeder_ok = start_lookahead_url(config.media_url, config.start_ms,
+                                         &capture_code, &capture_message);
+    if (!feeder_ok && !config.backup_url.empty()) {
+      backup_url_tried = true;
+      log("primary lookahead url failed; trying backup");
+      feeder_ok = start_lookahead_url(config.backup_url, config.start_ms,
+                                      &capture_code, &capture_message);
+    }
+    if (!feeder_ok) {
+      runner.Free();
+      vad.Shutdown();
+      finish_failure(
+          capture_code.empty() ? "LOOKAHEAD_OPEN_FAILED" : capture_code,
+          capture_message.empty() ? "lookahead decoder init failed"
+                                  : capture_message);
+      return;
+    }
+    format_info.sampleRate = kSampleRate;
+    format_info.channels = 1;
+    format_info.bits = 32;
+    format_info.bufferDurationMs = 0;
+    format_info.direct16k = true;
+    format_info.autoConverted = false;
+  } else {
+    bool capture_ok = capture_.Start(
+        config.pid,
+        [this](const float* samples, size_t count) { OnAudio(samples, count); },
+        [this](const std::string& code, const std::string& message) {
+          OnCaptureError(code, message);
+        },
+        &format_info, &capture_code, &capture_message);
+    if (!capture_ok) {
+      runner.Free();
+      vad.Shutdown();
+      finish_failure(capture_code.empty() ? "AUDIO_INIT_FAILED" : capture_code,
+                     capture_message.empty() ? "audio capture init failed"
+                                             : capture_message);
+      return;
+    }
   }
 
   double startup_ms =
@@ -1020,13 +1254,19 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
 
   bool in_speech = false;
   int trailing_silence_ms = 0;
+  int64_t stream_base_ms = std::max<int64_t>(0, config.start_ms);
+  uint64_t consumed_samples = 0;
+  int64_t utterance_start_ms = stream_base_ms;
+  int64_t inferred_ms = stream_base_ms;
+  bool eof_flushed = false;
+  auto last_horizon_time = std::chrono::steady_clock::now();
   auto last_infer_time = std::chrono::steady_clock::now();
   uint64_t infer_calls = 0;
   uint64_t non_speech_drops = 0;
   double infer_total_ms = 0.0;
   double infer_max_ms = 0.0;
 
-  auto reset_state = [&]() {
+  auto reset_state = [&](int64_t next_base_ms) {
     vad.Reset();
     pre_roll.clear();
     utterance_pcm.clear();
@@ -1035,16 +1275,26 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
     last_partial.clear();
     seq = 0;
     sentence_id = 1;
+    stream_base_ms = std::max<int64_t>(0, next_base_ms);
+    consumed_samples = 0;
+    utterance_start_ms = stream_base_ms;
+    inferred_ms = stream_base_ms;
+    eof_flushed = false;
+    last_horizon_time = std::chrono::steady_clock::now();
   };
 
-  auto run_and_emit = [&](bool is_final, size_t override_len = 0) {
+  auto run_and_emit = [&](bool is_final, size_t override_len = 0,
+                          int64_t cue_start_ms = -1) {
     const size_t infer_len = override_len > 0 && override_len <= utterance_pcm.size()
                                  ? override_len
                                  : utterance_pcm.size();
     if (infer_len < kMinInferSamples) return;
     auto t0 = std::chrono::steady_clock::now();
     std::string raw;
-    bool ok = runner.Run(utterance_pcm.data(), infer_len, &raw);
+    int64_t speech_start_off_ms = -1;
+    int64_t speech_end_off_ms = -1;
+    bool ok = runner.Run(utterance_pcm.data(), infer_len, &raw,
+                         &speech_start_off_ms, &speech_end_off_ms);
     double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0)
                     .count();
@@ -1063,12 +1313,18 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
                          config.max_utterance_ms, config.language, &fb_err)) {
           EmitError(current_epoch, "INFERENCE_FAILED", fb_err, true);
           stop_requested_.store(true);
+        } else {
+          EmitBackend(current_epoch, runner.be.backend_name,
+                      runner.be.device_name);
         }
       }
       return;
     }
 
-    if (reset_requested_.load() || epoch_.load() != current_epoch) return;
+    if (reset_requested_.load() || seek_requested_.load() ||
+        epoch_.load() != current_epoch) {
+      return;
+    }
 
     SenseVoiceParsedText parsed =
         ParseAndNormalizeSenseVoice(raw, config.strip_punctuation);
@@ -1079,7 +1335,41 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
     const std::string lang_code = NormalizeLangTagCode(parsed.lang);
     const std::string lang_field =
         lang_code.empty() ? std::string() : ",\"lang\":\"" + lang_code + "\"";
-    if (is_final) {
+    if (lookahead) {
+      const int64_t raw_start_ms =
+          std::max<int64_t>(0, cue_start_ms >= 0 ? cue_start_ms
+                                                 : utterance_start_ms);
+      const int64_t dur_ms =
+          static_cast<int64_t>(infer_len * 1000 / kSampleRate);
+      const int64_t raw_end_ms =
+          std::max<int64_t>(raw_start_ms + 200, raw_start_ms + dur_ms);
+      int64_t start_ms_out = raw_start_ms;
+      int64_t end_ms_out = raw_end_ms;
+      if (speech_start_off_ms >= 0 && speech_end_off_ms > speech_start_off_ms &&
+          speech_start_off_ms < dur_ms) {
+        start_ms_out = raw_start_ms + speech_start_off_ms;
+        end_ms_out = std::min<int64_t>(
+            raw_end_ms, std::max<int64_t>(start_ms_out + 200,
+                                          raw_start_ms + speech_end_off_ms));
+      }
+      ++seq;
+      if (emit_) {
+        emit_("{\"type\":\"cue\",\"epoch\":" +
+              std::to_string(current_epoch) + ",\"seq\":" +
+              std::to_string(seq) + ",\"sentenceId\":" +
+              std::to_string(sentence_id) + ",\"startMs\":" +
+              std::to_string(start_ms_out) + ",\"endMs\":" +
+              std::to_string(end_ms_out) + ",\"text\":\"" +
+              kjson::Escape(parsed.text) + "\"" + lang_field + "}");
+      }
+      ++sentence_id;
+      if (raw_end_ms > inferred_ms) inferred_ms = raw_end_ms;
+      if (!playback_paused_.load() &&
+          inferred_ms > playback_pos_ms_.load() + 5000) {
+        // Yield briefly so concurrent d3d11va/shader playback stays smooth.
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+    } else if (is_final) {
       ++seq;
       if (emit_) {
         emit_("{\"type\":\"final\",\"epoch\":" +
@@ -1102,10 +1392,80 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
     }
   };
 
+  auto maybe_emit_horizon = [&](bool force, bool eof) {
+    if (!lookahead) return;
+    auto now = std::chrono::steady_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       now - last_horizon_time)
+                       .count();
+    if (!force && elapsed < 250) return;
+    last_horizon_time = now;
+    EmitHorizon(current_epoch, feeder_.DecodedMs(), inferred_ms, eof);
+  };
+
+  const int effective_pause_ms = lookahead ? std::min(config.pause_ms, 650)
+                                           : config.pause_ms;
+  const int effective_soft_ms = lookahead ? 4800 : kSoftPauseUtteranceMs;
+  const int effective_soft_sil_ms = lookahead ? 280 : kSoftPauseSilenceMs;
+  const int effective_max_ms = lookahead ? std::min(config.max_utterance_ms, 7000)
+                                         : config.max_utterance_ms;
+
   for (;;) {
     if (stop_requested_.load()) break;
+
+    if (lookahead && seek_requested_.exchange(false)) {
+      const int64_t target_ms = seek_target_ms_.load();
+      current_epoch = epoch_.load();
+      {
+        std::lock_guard<std::mutex> lock(buffer_mutex_);
+        pending_audio_.clear();
+        lookahead_eof_ = false;
+      }
+      buffer_cv_.notify_all();
+      std::string seek_err;
+      uint64_t new_gen = feeder_.Seek(target_ms, &seek_err);
+      if (new_gen == 0) {
+        EmitError(current_epoch, "LOOKAHEAD_SEEK_FAILED",
+                  seek_err.empty() ? "seek failed" : seek_err, true);
+        break;
+      }
+      active_feeder_gen_.store(new_gen);
+      reset_state(target_ms);
+      maybe_emit_horizon(true, false);
+      log("seek ready epoch=" + std::to_string(current_epoch) +
+          " targetMs=" + std::to_string(target_ms));
+      continue;
+    }
+
+    if (lookahead) {
+      const int target_lookahead_ms = lookahead_ms_.load();
+      const int64_t pos_ms = playback_pos_ms_.load();
+      const int64_t decoded_ahead = feeder_.DecodedMs() - pos_ms;
+      const int64_t inferred_ahead = inferred_ms - pos_ms;
+      if (!eof_flushed) {
+        if (decoded_ahead >= target_lookahead_ms) {
+          feeder_.SetPaused(true);
+        } else if (decoded_ahead <= target_lookahead_ms - 5000) {
+          feeder_.SetPaused(false);
+        }
+      }
+      if (!eof_flushed && inferred_ahead >= target_lookahead_ms) {
+        maybe_emit_horizon(false, false);
+        std::unique_lock<std::mutex> lock(buffer_mutex_);
+        buffer_cv_.wait_for(lock, std::chrono::milliseconds(80), [&] {
+          return stop_requested_.load() || reset_requested_.load() ||
+                 seek_requested_.load() || lang_changed_.load() ||
+                 capture_failed_ ||
+                 (inferred_ms - playback_pos_ms_.load()) <
+                     lookahead_ms_.load();
+        });
+        continue;
+      }
+    }
+
     bool did_reset = false;
     bool capture_error = false;
+    bool got_eof = false;
     std::string err_code;
     std::string err_msg;
     chunk.clear();
@@ -1114,11 +1474,22 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
       std::unique_lock<std::mutex> lock(buffer_mutex_);
       auto wake = [&] {
         return stop_requested_.load() || reset_requested_.load() ||
-               lang_changed_.load() || capture_failed_ ||
+               seek_requested_.load() || lang_changed_.load() ||
+               capture_failed_ || (lookahead && lookahead_eof_) ||
                pending_audio_.size() >= 1600;
       };
-      if (in_speech) {
+      if (in_speech && !lookahead) {
         buffer_cv_.wait_for(lock, std::chrono::milliseconds(100), wake);
+      } else if (lookahead && eof_flushed) {
+        buffer_cv_.wait_for(lock, std::chrono::milliseconds(200), [&] {
+          return stop_requested_.load() || reset_requested_.load() ||
+                 seek_requested_.load() || lang_changed_.load() ||
+                 capture_failed_;
+        });
+      } else if (lookahead) {
+        // Timed wait guarantees we re-check decoded_ahead and unpause feeder_
+        // even if pending_audio_ drained below 1600 samples while paused.
+        buffer_cv_.wait_for(lock, std::chrono::milliseconds(80), wake);
       } else {
         buffer_cv_.wait(lock, wake);
       }
@@ -1127,6 +1498,8 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
         capture_error = true;
         err_code = capture_error_code_;
         err_msg = capture_error_message_;
+      } else if (seek_requested_.load()) {
+        continue;
       } else if (reset_requested_.load()) {
         reset_requested_.store(false);
         pending_audio_.clear();
@@ -1138,10 +1511,36 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
                      pending_audio_.begin() + static_cast<long>(take));
         pending_audio_.erase(pending_audio_.begin(),
                              pending_audio_.begin() + static_cast<long>(take));
+      } else if (lookahead && lookahead_eof_ && !eof_flushed) {
+        got_eof = true;
       }
+    }
+    if (lookahead && !chunk.empty()) {
+      buffer_cv_.notify_all();
     }
 
     if (capture_error) {
+      if (lookahead && !feeder_.GotFirstPcm() && !backup_url_tried &&
+          !config.backup_url.empty()) {
+        backup_url_tried = true;
+        {
+          std::lock_guard<std::mutex> lock(buffer_mutex_);
+          capture_failed_ = false;
+          capture_error_code_.clear();
+          capture_error_message_.clear();
+          pending_audio_.clear();
+          lookahead_eof_ = false;
+        }
+        std::string bc;
+        std::string bm;
+        log("primary lookahead stream errored before PCM; retrying backup");
+        if (start_lookahead_url(config.backup_url, stream_base_ms, &bc, &bm)) {
+          reset_state(stream_base_ms);
+          continue;
+        }
+        err_code = bc.empty() ? err_code : bc;
+        err_msg = bm.empty() ? err_msg : bm;
+      }
       EmitError(current_epoch,
                 err_code.empty() ? "AUDIO_CAPTURE_LOST" : err_code,
                 err_msg.empty() ? "audio capture failed" : err_msg, true);
@@ -1149,18 +1548,19 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
       break;
     }
     if (did_reset) {
-      reset_state();
+      reset_state(lookahead ? playback_pos_ms_.load() : 0);
       log("reset epoch=" + std::to_string(current_epoch));
       continue;
     }
     if (epoch_.load() != current_epoch) {
       current_epoch = epoch_.load();
       reset_requested_.store(false);
+      if (lookahead && seek_requested_.load()) continue;
       {
         std::lock_guard<std::mutex> lock(buffer_mutex_);
         pending_audio_.clear();
       }
-      reset_state();
+      reset_state(lookahead ? playback_pos_ms_.load() : 0);
       continue;
     }
     if (lang_changed_.exchange(false)) {
@@ -1177,9 +1577,27 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
       }
     }
 
+    if (got_eof) {
+      if (in_speech && utterance_pcm.size() >= kMinInferSamples) {
+        run_and_emit(true, utterance_pcm.size(), utterance_start_ms);
+      }
+      utterance_pcm.clear();
+      pre_roll.clear();
+      in_speech = false;
+      trailing_silence_ms = 0;
+      eof_flushed = true;
+      const int64_t end_ms =
+          stream_base_ms +
+          static_cast<int64_t>(consumed_samples * 1000 / kSampleRate);
+      if (end_ms > inferred_ms) inferred_ms = end_ms;
+      maybe_emit_horizon(true, true);
+      log("lookahead EOF flushed endMs=" + std::to_string(inferred_ms));
+      continue;
+    }
+
     if (chunk.empty()) {
       // WASAPI paused sending packets during silence: advance silence timer.
-      if (in_speech) {
+      if (!lookahead && in_speech) {
         trailing_silence_ms += 100;
         if (trailing_silence_ms >= config.pause_ms) {
           run_and_emit(true);
@@ -1191,6 +1609,14 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
       }
       continue;
     }
+
+    const int64_t chunk_start_ms =
+        stream_base_ms +
+        static_cast<int64_t>(consumed_samples * 1000 / kSampleRate);
+    consumed_samples += chunk.size();
+    const int64_t chunk_end_ms =
+        stream_base_ms +
+        static_cast<int64_t>(consumed_samples * 1000 / kSampleRate);
 
     bool speech_active = false;
     int new_frames = 0;
@@ -1205,6 +1631,10 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
 
     if (!in_speech) {
       if (has_speech_now) {
+        const int64_t pre_ms =
+            static_cast<int64_t>(pre_roll.size() * 1000 / kSampleRate);
+        utterance_start_ms = std::max<int64_t>(stream_base_ms,
+                                               chunk_start_ms - pre_ms);
         utterance_pcm.clear();
         utterance_pcm.insert(utterance_pcm.end(), pre_roll.begin(),
                              pre_roll.end());
@@ -1216,6 +1646,10 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
       } else {
         pre_roll.insert(pre_roll.end(), chunk.begin(), chunk.end());
         while (pre_roll.size() > kPreRollSamples) pre_roll.pop_front();
+        if (lookahead && chunk_end_ms > inferred_ms) {
+          inferred_ms = chunk_end_ms;
+          maybe_emit_horizon(false, false);
+        }
       }
       continue;
     }
@@ -1226,6 +1660,7 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
       size_t drop = utterance_pcm.size() - kMaxWindowSamples;
       utterance_pcm.erase(utterance_pcm.begin(),
                           utterance_pcm.begin() + static_cast<long>(drop));
+      utterance_start_ms += static_cast<int64_t>(drop * 1000 / kSampleRate);
     }
 
     if (has_speech_now) {
@@ -1241,14 +1676,14 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
             std::chrono::steady_clock::now() - last_infer_time)
             .count();
 
-    const bool reached_pause = trailing_silence_ms >= config.pause_ms;
+    const bool reached_pause = trailing_silence_ms >= effective_pause_ms;
     const bool reached_soft_pause =
-        utterance_ms >= kSoftPauseUtteranceMs &&
-        trailing_silence_ms >= kSoftPauseSilenceMs;
-    const bool reached_max_len = utterance_ms >= config.max_utterance_ms;
+        utterance_ms >= effective_soft_ms &&
+        trailing_silence_ms >= effective_soft_sil_ms;
+    const bool reached_max_len = utterance_ms >= effective_max_ms;
 
     if (reached_pause || reached_soft_pause) {
-      run_and_emit(true);
+      run_and_emit(true, utterance_pcm.size(), utterance_start_ms);
       // Retain the trailing 200ms in pre_roll so an immediate next syllable
       // does not lose its opening consonant.
       pre_roll.clear();
@@ -1265,23 +1700,34 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
       in_speech = false;
       trailing_silence_ms = 0;
       last_partial.clear();
+      if (lookahead && chunk_end_ms > inferred_ms) inferred_ms = chunk_end_ms;
+      maybe_emit_horizon(false, false);
     } else if (reached_max_len) {
       const size_t split_idx =
           FindEnergyValleySplit(utterance_pcm, kSampleRate * 22 / 10);
-      run_and_emit(true, split_idx);
+      run_and_emit(true, split_idx, utterance_start_ms);
       if (split_idx < utterance_pcm.size()) {
+        utterance_start_ms +=
+            static_cast<int64_t>(split_idx * 1000 / kSampleRate);
         utterance_pcm.erase(
             utterance_pcm.begin(),
             utterance_pcm.begin() + static_cast<long>(split_idx));
+        if (lookahead && utterance_start_ms > inferred_ms) {
+          inferred_ms = utterance_start_ms;
+        }
       } else {
         utterance_pcm.clear();
         in_speech = false;
+        if (lookahead && chunk_end_ms > inferred_ms) {
+          inferred_ms = chunk_end_ms;
+        }
       }
       pre_roll.clear();
       trailing_silence_ms = 0;
       last_partial.clear();
       last_infer_time = std::chrono::steady_clock::now();
-    } else if (since_infer_ms >= config.window_interval_ms &&
+      maybe_emit_horizon(false, false);
+    } else if (!lookahead && since_infer_ms >= config.window_interval_ms &&
                utterance_pcm.size() >= kMinInferSamples) {
       run_and_emit(false);
     }
@@ -1307,9 +1753,11 @@ void SenseVoiceEngine::WorkerMain(SenseVoiceConfig config) {
   log(std::string("engine stats: ") + stats);
 
   capture_.Stop();
+  feeder_.Stop();
   runner.Free();
   vad.Shutdown();
   started_.store(false);
+  is_lookahead_.store(false);
   log("engine stopped");
 }
 

@@ -158,21 +158,7 @@ class FileDpapiSecretStore implements SecretStore {
     }
     final cipher = await _cipher.protect(trimmed, entropy: entropy);
     final file = await _file();
-    final temp = File('${file.path}.tmp');
-    await temp.writeAsBytes(cipher, flush: true);
-    try {
-      await AppStorage.retryFileSystem(() async {
-        if (await file.exists()) {
-          await file.delete();
-        }
-        await temp.rename(file.path);
-      });
-    } catch (_) {
-      try {
-        if (await temp.exists()) await temp.delete();
-      } catch (_) {}
-      rethrow;
-    }
+    await AppStorage.writeBytesAtomically(file, cipher);
   }
 
   @override

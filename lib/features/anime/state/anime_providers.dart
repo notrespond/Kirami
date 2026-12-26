@@ -888,10 +888,38 @@ class AnimeProgressController extends AsyncNotifier<List<AnimeWatchProgress>> {
       if (_loaded) unawaited(store.save(_latest));
     });
     final records = await store.load();
-    _latest = records;
-    _loaded = true;
-    return records;
+    if (_pendingClear) {
+      _pendingClear = false;
+      _pendingUpserts.clear();
+      _pendingRemovals.clear();
+      _remember(const <AnimeWatchProgress>[]);
+      return const <AnimeWatchProgress>[];
+    }
+    final merged = [
+      ..._pendingUpserts.values,
+      for (final existing in records)
+        if (!_pendingRemovals.contains(existing.key) &&
+            !_pendingUpserts.containsKey(existing.key))
+          existing,
+    ]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    final trimmed = merged.take(500).toList();
+    final hadPending =
+        _pendingUpserts.isNotEmpty || _pendingRemovals.isNotEmpty;
+    _pendingUpserts.clear();
+    _pendingRemovals.clear();
+    _remember(trimmed);
+    if (hadPending) {
+      _flushTimer?.cancel();
+      _flushTimer = Timer(const Duration(seconds: 2), () {
+        unawaited(flush());
+      });
+    }
+    return trimmed;
   }
+
+  bool _pendingClear = false;
+  final Map<String, AnimeWatchProgress> _pendingUpserts = {};
+  final Set<String> _pendingRemovals = {};
 
   void _remember(List<AnimeWatchProgress> records) {
     _latest = records;
@@ -899,7 +927,18 @@ class AnimeProgressController extends AsyncNotifier<List<AnimeWatchProgress>> {
   }
 
   void recordProgress(AnimeWatchProgress record) {
-    final current = state.asData?.value ?? const <AnimeWatchProgress>[];
+    if (!_loaded) {
+      _pendingRemovals.remove(record.key);
+      _pendingUpserts[record.key] = record;
+      final preview = [
+        record,
+        for (final existing in _latest)
+          if (existing.key != record.key) existing,
+      ]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      _latest = preview.take(500).toList();
+      return;
+    }
+    final current = state.asData?.value ?? _latest;
     final next = [
       record,
       for (final existing in current)
@@ -915,6 +954,12 @@ class AnimeProgressController extends AsyncNotifier<List<AnimeWatchProgress>> {
   }
 
   void remove(String key) {
+    if (!_loaded) {
+      _pendingUpserts.remove(key);
+      _pendingRemovals.add(key);
+      _latest = _latest.where((record) => record.key != key).toList();
+      return;
+    }
     final current = state.asData?.value;
     if (current == null) return;
     final next = current.where((record) => record.key != key).toList();
@@ -927,9 +972,16 @@ class AnimeProgressController extends AsyncNotifier<List<AnimeWatchProgress>> {
   }
 
   Future<void> clear() async {
-    final previous = state.asData?.value ?? const <AnimeWatchProgress>[];
+    final previous = state.asData?.value ?? _latest;
     _flushTimer?.cancel();
     _flushTimer = null;
+    if (!_loaded) {
+      _pendingClear = true;
+      _pendingUpserts.clear();
+      _pendingRemovals.clear();
+      _latest = const <AnimeWatchProgress>[];
+      return;
+    }
     _remember(const <AnimeWatchProgress>[]);
     state = const AsyncData([]);
     try {

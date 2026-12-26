@@ -6,12 +6,53 @@ import '../../models/app_settings.dart';
 import '../router/kirami_page_transitions.dart';
 
 abstract final class AppTheme {
-  /// Dark window shell base shared by the top bar, side rail and the gutter
-  /// around the floating main stage.
+  /// Neutral legacy dark window shell baseline.
   static const darkShellBackground = Color(0xff141418);
 
-  /// Dark canvas inside the floating main stage.
+  /// Neutral legacy dark main stage baseline.
   static const darkMainStageBackground = Color(0xff1b1b20);
+
+  /// Restrained dark surface tint strength (Option 2: 5% baseline scaled per
+  /// elevation tier). Always driven by `palette.seed`, never volatile cover
+  /// accents, so the shell stays calm across hover and playback transitions.
+  static const double darkSurfaceTintStrength = 0.05;
+
+  /// Opacity applied to the dark floating rail and main stage canvases so
+  /// [CinemaAmbientGlow] subtly breathes through without washing out content.
+  static const double darkSurfaceGlowOpacity = 0.92;
+
+  static Color _mixDark(Color base, Color seed, double amount) =>
+      Color.lerp(base, seed, amount)!;
+
+  static Color darkShellColor(AppPalette palette) => _mixDark(
+    const Color(0xff121216),
+    palette.seed,
+    darkSurfaceTintStrength * 1.15,
+  );
+
+  static Color darkRailColor(AppPalette palette) => _mixDark(
+    const Color(0xff141419),
+    palette.seed,
+    darkSurfaceTintStrength,
+  );
+
+  static Color darkStageColor(AppPalette palette) => _mixDark(
+    const Color(0xff19191f),
+    palette.seed,
+    darkSurfaceTintStrength * 1.35,
+  );
+
+  static Color darkControlColor(AppPalette palette) => _mixDark(
+    const Color(0xff202026),
+    palette.seed,
+    darkSurfaceTintStrength,
+  );
+
+  static Color darkCardHoverColor(AppPalette palette) => _mixDark(
+    const Color(0xff24242b),
+    palette.seed,
+    darkSurfaceTintStrength * 1.2,
+  );
 
   static const _fontFamily = 'HarmonyOSSansSC';
   static const _fontFallback = [
@@ -55,10 +96,12 @@ abstract final class AppTheme {
         : palette == AppPalette.pinkBlue
         ? _contrastOn(tertiary)
         : generated.onTertiary;
-    // Dark theme uses a neutral charcoal scale instead of seed-tinted blue /
-    // purple surfaces; light theme keeps the existing tinted palette.
+    // Dark theme blends a subtle 5% palette warmth into charcoal surfaces so
+    // the shell feels anodized instead of flat matte grey; cover accents never
+    // shift these surface tokens. Light theme keeps its existing palette.
+    final darkShell = darkShellColor(palette);
     final surface = dark
-        ? const Color(0xff121214)
+        ? _mixDark(const Color(0xff121214), palette.seed, darkSurfaceTintStrength)
         : tint(const Color(0xfff8fafc), 0.020);
     final scheme = generated.copyWith(
       primary: primary,
@@ -72,16 +115,16 @@ abstract final class AppTheme {
       surface: surface,
       surfaceTint: dark ? Colors.transparent : generated.surfaceTint,
       surfaceContainerLow: dark
-          ? const Color(0xff18181b)
+          ? darkRailColor(palette)
           : tint(const Color(0xfff1f5f9), 0.016),
       surfaceContainer: dark
-          ? const Color(0xff1f1f24)
+          ? darkStageColor(palette)
           : tint(const Color(0xffe8eef5), 0.018),
       surfaceContainerHigh: dark
-          ? const Color(0xff202025)
+          ? darkControlColor(palette)
           : tint(const Color(0xffdce5f0), 0.020),
       surfaceContainerHighest: dark
-          ? const Color(0xff242429)
+          ? darkCardHoverColor(palette)
           : tint(const Color(0xffcfdbe9), 0.022),
       onSurface: dark ? const Color(0xffe4e4e7) : const Color(0xff0f172a),
       onSurfaceVariant: dark
@@ -89,14 +132,14 @@ abstract final class AppTheme {
           : const Color(0xff475569),
       outline: dark ? const Color(0xff3f3f46) : generated.outline,
       outlineVariant: dark
-          ? Colors.white.withValues(alpha: 0.07)
+          ? Colors.white.withValues(alpha: 0.08)
           : tint(const Color(0xffcbd5e1), 0.08),
     );
     final base = dark
         ? FlexThemeData.dark(colorScheme: scheme, useMaterial3: true)
         : FlexThemeData.light(colorScheme: scheme, useMaterial3: true);
     return base.copyWith(
-      scaffoldBackgroundColor: dark ? darkShellBackground : scheme.surface,
+      scaffoldBackgroundColor: dark ? darkShell : scheme.surface,
       pageTransitionsTheme: const PageTransitionsTheme(
         builders: <TargetPlatform, PageTransitionsBuilder>{
           TargetPlatform.windows: KiramiDesktopFadeTransitionBuilder(),

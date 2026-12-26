@@ -58,6 +58,7 @@ class WebviewWindowsPlugin : public flutter::Plugin {
   std::unique_ptr<WebviewPlatform> platform_;
   std::unique_ptr<WebviewHost> webview_host_;
   std::unordered_map<int64_t, std::unique_ptr<WebviewBridge>> instances_;
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 
   WNDCLASS window_class_ = {};
   flutter::TextureRegistrar* textures_;
@@ -101,6 +102,7 @@ WebviewWindowsPlugin::WebviewWindowsPlugin(flutter::TextureRegistrar* textures,
 }
 
 WebviewWindowsPlugin::~WebviewWindowsPlugin() {
+  *alive_ = false;
   instances_.clear();
   UnregisterClass(window_class_.lpszClassName, nullptr);
 }
@@ -119,7 +121,13 @@ void WebviewWindowsPlugin::HandleMethodCall(
                            "The platform is not supported");
     }
 
-    const auto& map = std::get<flutter::EncodableMap>(*method_call.arguments());
+    const auto* args = method_call.arguments();
+    const auto* map_ptr =
+        args ? std::get_if<flutter::EncodableMap>(args) : nullptr;
+    if (!map_ptr) {
+      return result->Error("invalid_args", "Expected an argument map");
+    }
+    const auto& map = *map_ptr;
 
     std::optional<std::wstring> browser_exe_wpath = std::nullopt;
     std::optional<std::string> browser_exe_path =
@@ -153,8 +161,11 @@ void WebviewWindowsPlugin::HandleMethodCall(
     LPWSTR version_info = nullptr;
     auto hr = GetAvailableCoreWebView2BrowserVersionString(nullptr, &version_info);
     if (SUCCEEDED(hr) && version_info != nullptr) {
-      return result->Success(flutter::EncodableValue(util::Utf8FromUtf16(version_info)));
+      const auto version = util::Utf8FromUtf16(version_info);
+      CoTaskMemFree(version_info);
+      return result->Success(flutter::EncodableValue(version));
     } else {
+      if (version_info != nullptr) CoTaskMemFree(version_info);
       return result->Success();
     }
   }
@@ -200,9 +211,16 @@ void WebviewWindowsPlugin::CreateWebviewInstance(
       shared_result = std::move(result);
   webview_host_->CreateWebview(
       hwnd, true, true,
-      [shared_result, this](std::unique_ptr<Webview> webview,
-                            std::unique_ptr<WebviewCreationError> error) {
+      [shared_result, alive = alive_, this, hwnd](
+          std::unique_ptr<Webview> webview,
+          std::unique_ptr<WebviewCreationError> error) {
+        if (!*alive) {
+          DestroyWindow(hwnd);
+          return shared_result->Error(kErrorCodeWebviewCreationFailed,
+                                      "Plugin disposed before webview creation completed.");
+        }
         if (!webview) {
+          DestroyWindow(hwnd);
           if (error) {
             return shared_result->Error(
                 kErrorCodeWebviewCreationFailed,

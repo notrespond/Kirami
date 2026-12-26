@@ -79,20 +79,44 @@ class _BangumiPosterCardState extends ConsumerState<BangumiPosterCard> {
                             ),
                           ),
                         ),
+                        if (item.seasonType == 4)
+                          Positioned(
+                            left: 7,
+                            top: 7,
+                            child: IgnorePointer(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.54),
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: const Text(
+                                  '国创',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 9.5,
+                                    height: 1.15,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
                         IgnorePointer(
                           child: Align(
                             alignment: Alignment.bottomCenter,
                             child: Container(
-                              height: 34,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                              ),
+                              height: 38,
+                              padding: const EdgeInsets.fromLTRB(8, 0, 8, 5),
                               decoration: const BoxDecoration(
                                 gradient: LinearGradient(
                                   begin: Alignment.bottomCenter,
                                   end: Alignment.topCenter,
                                   colors: [
-                                    Color(0xE6000000),
+                                    Color(0xD9000000),
                                     Color(0x00000000),
                                   ],
                                 ),
@@ -108,7 +132,7 @@ class _BangumiPosterCardState extends ConsumerState<BangumiPosterCard> {
                                       style: const TextStyle(
                                         color: Colors.white,
                                         fontSize: 10.5,
-                                        height: 1.5,
+                                        height: 1.35,
                                       ),
                                     ),
                                   ),
@@ -124,8 +148,8 @@ class _BangumiPosterCardState extends ConsumerState<BangumiPosterCard> {
                                         style: const TextStyle(
                                           color: Color(0xFFFFC45C),
                                           fontSize: 12,
-                                          height: 1.5,
-                                          fontWeight: FontWeight.w500,
+                                          height: 1.25,
+                                          fontWeight: FontWeight.w600,
                                           fontFeatures: [
                                             FontFeature.tabularFigures(),
                                           ],
@@ -183,45 +207,19 @@ class _BangumiPosterCardState extends ConsumerState<BangumiPosterCard> {
                     fontWeight: FontWeight.w500,
                   ),
                 ),
-                const SizedBox(height: 3),
-                Row(
-                  children: [
-                    if (item.playText.isNotEmpty)
-                      Expanded(
-                        child: Text(
-                          '${item.playText}播放',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: cs.onSurfaceVariant,
-                            fontSize: 10.5,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      )
-                    else
-                      const Spacer(),
-                    Container(
-                      height: 14,
-                      padding: const EdgeInsets.symmetric(horizontal: 5),
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(3),
-                        border: Border.all(
-                          color: cs.outlineVariant.withValues(alpha: 0.8),
-                        ),
-                      ),
-                      child: Text(
-                        item.categoryLabel,
-                        style: TextStyle(
-                          color: cs.onSurfaceVariant,
-                          fontSize: 8.5,
-                          height: 1,
-                        ),
-                      ),
+                if (item.playText.isNotEmpty) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    '${item.playText}播放',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: cs.onSurfaceVariant,
+                      fontSize: 10.5,
+                      fontFeatures: const [FontFeature.tabularFigures()],
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ],
             ),
           ),

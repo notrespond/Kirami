@@ -4,8 +4,14 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show debugPrint;
+
 class GeetestCancelledException implements Exception {
-  const GeetestCancelledException();
+  const GeetestCancelledException({this.reason});
+
+  /// Non-null when the verification widget itself emitted `close` rather than
+  /// the user cancelling the Kirami overlay explicitly.
+  final String? reason;
 }
 
 class GeetestErrorException implements Exception {
@@ -197,7 +203,8 @@ class CaptchaLocalServer {
       return true;
     }
     if (type == 'close') {
-      cancelChallenge(reqNonce);
+      debugPrint('[captcha] webMessage close received');
+      cancelChallenge(reqNonce, 'widget_closed');
       return true;
     }
     return false;
@@ -213,14 +220,16 @@ class CaptchaLocalServer {
     }
   }
 
-  void cancelChallenge([String? nonce]) {
+  void cancelChallenge([String? nonce, String? reason]) {
     final current = _active;
     if (current == null) return;
     if (nonce != null && current.nonce != nonce) return;
     _active = null;
     current.timeoutTimer.cancel();
     if (!current.completer.isCompleted) {
-      current.completer.completeError(const GeetestCancelledException());
+      current.completer.completeError(
+        GeetestCancelledException(reason: reason),
+      );
     }
   }
 
@@ -233,6 +242,9 @@ class CaptchaLocalServer {
     if (current == null || current.nonce != nonce) return;
     _active = null;
     current.timeoutTimer.cancel();
+    debugPrint(
+      '[captcha] verified via ${fromBrowser ? 'callback' : 'webMessage'}',
+    );
     if (!current.completer.isCompleted) {
       current.completer.complete(result);
     }
@@ -353,9 +365,13 @@ class CaptchaLocalServer {
     required String challenge,
     required String nonce,
   }) {
-    final gtJson = jsonEncode(gt);
-    final chJson = jsonEncode(challenge);
-    final nonceJson = jsonEncode(nonce);
+    String safeJsJson(String value) => jsonEncode(value)
+        .replaceAll('<', r'\u003c')
+        .replaceAll('\u2028', r'\u2028')
+        .replaceAll('\u2029', r'\u2029');
+    final gtJson = safeJsJson(gt);
+    final chJson = safeJsJson(challenge);
+    final nonceJson = safeJsJson(nonce);
     return '''
 <!doctype html>
 <html lang="zh-CN">
@@ -451,6 +467,19 @@ class CaptchaLocalServer {
         return false;
       }
 
+      function isPanelOpen() {
+        var panels = document.querySelectorAll('.geetest_panel, .geetest_panel_box');
+        for (var i = 0; i < panels.length; i++) {
+          var el = panels[i];
+          var style = window.getComputedStyle ? window.getComputedStyle(el) : el.style;
+          var rect = el.getBoundingClientRect();
+          if (style && style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 120 && rect.height > 120) {
+            return true;
+          }
+        }
+        return false;
+      }
+
       function autoClickTrigger() {
         var btn = document.querySelector('#box .geetest_radar_btn, #box .geetest_btn');
         if (btn && typeof btn.click === 'function') {
@@ -480,8 +509,18 @@ class CaptchaLocalServer {
         }
 
         captchaObj.onReady(function () {
-          try { captchaObj.verify(); } catch (_) {}
-          setTimeout(autoClickTrigger, 60);
+          var verifyCalled = false;
+          try {
+            if (typeof captchaObj.verify === 'function') {
+              captchaObj.verify();
+              verifyCalled = true;
+            }
+          } catch (_) {}
+          setTimeout(function () {
+            if (!finished && !isPanelOpen() && (!verifyCalled || !isCanvasLargeEnough())) {
+              autoClickTrigger();
+            }
+          }, verifyCalled ? 220 : 60);
           startedAt = Date.now();
           timer = setInterval(pollCanvas, 50);
         });
@@ -506,24 +545,50 @@ class CaptchaLocalServer {
           });
         }
 
-        captchaObj.onSuccess(function () {
+        function readValidResult() {
+          try {
+            var res = (typeof captchaObj.getValidate === 'function'
+              ? captchaObj.getValidate()
+              : null) || null;
+            if (res && res.geetest_challenge && res.geetest_validate && res.geetest_seccode) {
+              return {
+                challenge: res.geetest_challenge,
+                validate: res.geetest_validate,
+                seccode: res.geetest_seccode
+              };
+            }
+          } catch (_) {}
+          return null;
+        }
+
+        function emitSuccess(res) {
+          if (finished) return;
           finished = true;
           if (timer) clearInterval(timer);
-          var res = (typeof captchaObj.getValidate === 'function'
-            ? captchaObj.getValidate()
-            : null) || {};
           var payload = {
             type: 'success',
             nonce: nonce,
-            challenge: res.geetest_challenge || '',
-            validate: res.geetest_validate || '',
-            seccode: res.geetest_seccode || ''
+            challenge: res.challenge || '',
+            validate: res.validate || '',
+            seccode: res.seccode || ''
           };
           if (window.__kiramiSend(payload)) {
             setTimeout(function () { postCallback(payload, true); }, 120);
             return;
           }
           postCallback(payload, false);
+        }
+
+        captchaObj.onSuccess(function () {
+          var res = readValidResult();
+          if (res) {
+            emitSuccess(res);
+            return;
+          }
+          setTimeout(function () {
+            var retryRes = readValidResult() || { challenge: '', validate: '', seccode: '' };
+            emitSuccess(retryRes);
+          }, 80);
         });
 
         captchaObj.onError(function () {
@@ -537,11 +602,21 @@ class CaptchaLocalServer {
         if (typeof captchaObj.onClose === 'function') {
           captchaObj.onClose(function () {
             if (finished) return;
+            var res = readValidResult();
+            if (res) {
+              emitSuccess(res);
+              return;
+            }
             setTimeout(function () {
               if (finished) return;
+              var lateRes = readValidResult();
+              if (lateRes) {
+                emitSuccess(lateRes);
+                return;
+              }
               if (timer) clearInterval(timer);
               window.__kiramiSend({ type: 'close', nonce: nonce });
-            }, 150);
+            }, 450);
           });
         }
       });

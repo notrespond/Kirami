@@ -73,7 +73,8 @@ class LiveDanmakuClient {
       _authBody(overrideUid: overrideUid);
 
   @visibleForTesting
-  void parseFramesForTest(Uint8List raw) => _parseFrames(raw);
+  void parseFramesForTest(Uint8List raw, {int depth = 0}) =>
+      _parseFrames(raw, depth: depth);
 
   Future<void> connect() async {
     _lastAuthError = '直播弹幕服务器连接失败';
@@ -235,7 +236,11 @@ class LiveDanmakuClient {
     await subscription?.cancel();
     final socket = _socket;
     _socket = null;
-    await socket?.close();
+    if (socket != null) {
+      try {
+        await socket.close().timeout(const Duration(seconds: 2));
+      } catch (_) {}
+    }
   }
 
   Uint8List _packet(int operation, String body) {
@@ -249,12 +254,34 @@ class LiveDanmakuClient {
     return Uint8List.fromList([...header.buffer.asUint8List(0, 16), ...bytes]);
   }
 
+  static const int _maxFrameDepth = 3;
+  static const int _maxDecompressedBytes = 4 * 1024 * 1024;
+
   void _handleMessage(dynamic message) {
     if (message is! List<int>) return;
-    _parseFrames(Uint8List.fromList(message));
+    _parseFrames(Uint8List.fromList(message), depth: 0);
   }
 
-  void _parseFrames(Uint8List raw) {
+  Uint8List _decodeZlibBounded(Uint8List compressed) {
+    final builder = BytesBuilder(copy: false);
+    final decoder = ZLibDecoder().startChunkedConversion(
+      ByteConversionSink.withCallback((chunk) {
+        if (builder.length + chunk.length > _maxDecompressedBytes) {
+          throw const FormatException('弹幕解压体积超出上限');
+        }
+        builder.add(chunk);
+      }),
+    );
+    decoder.add(compressed);
+    decoder.close();
+    return builder.takeBytes();
+  }
+
+  void _parseFrames(Uint8List raw, {required int depth}) {
+    if (depth > _maxFrameDepth) {
+      onError('直播弹幕嵌套层数异常');
+      return;
+    }
     var offset = 0;
     while (offset + 16 <= raw.length) {
       final header = ByteData.sublistView(raw, offset);
@@ -262,13 +289,16 @@ class LiveDanmakuClient {
       final headerLength = header.getUint16(4);
       final version = header.getUint16(6);
       final operation = header.getUint32(8);
-      if (length < 16 || headerLength < 16 || offset + length > raw.length) {
+      if (length < 16 ||
+          headerLength < 16 ||
+          headerLength > length ||
+          offset + length > raw.length) {
         break;
       }
       final body = raw.sublist(offset + headerLength, offset + length);
       if (version == 2) {
         try {
-          _parseFrames(Uint8List.fromList(zlib.decode(body)));
+          _parseFrames(_decodeZlibBounded(body), depth: depth + 1);
         } catch (_) {
           onError('直播弹幕解压失败');
         }

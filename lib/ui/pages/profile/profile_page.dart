@@ -58,11 +58,13 @@ class ProfilePage extends ConsumerStatefulWidget {
     this.mid,
     this.previewName = '',
     this.previewFace = '',
+    this.initialTab,
   });
 
   final int? mid;
   final String previewName;
   final String previewFace;
+  final int? initialTab;
 
   @override
   ConsumerState<ProfilePage> createState() => _ProfilePageState();
@@ -165,14 +167,24 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
     final storedTab = ref.watch(profileTabProvider(mid));
     if (_tabInitializedMid != mid) {
       _tabInitializedMid = mid;
-      final defaultTab = isSelf
+      _signOverride = null;
+      _bangumiType = 1;
+      _bangumiStatus = 0;
+      _bangumiKeyword = '';
+      _bangumiSearchDebounce?.cancel();
+      if (_bangumiSearch.text.isNotEmpty) _bangumiSearch.clear();
+      final defaultTab = widget.initialTab != null
+          ? widget.initialTab!.clamp(0, 3)
+          : isSelf
           ? ref.read(profilePreferencesProvider).defaultTab
           : 0;
       _tabOverride = defaultTab.clamp(0, 3);
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
+        if (!mounted || _tabInitializedMid != mid) return;
         ref.read(profileTabProvider(mid).notifier).select(defaultTab);
-        if (mounted) setState(() => _tabOverride = null);
+        if (mounted && _tabInitializedMid == mid) {
+          setState(() => _tabOverride = null);
+        }
       });
     }
     final tab = _tabOverride ?? storedTab;
@@ -378,7 +390,7 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
               return BiliVideoCard(
                 video: _videoData(item, info),
                 showAuthor: false,
-                onTap: () => context.go(
+                onTap: () => context.push(
                   '/player?bvid=${item.bvid}',
                   extra: PlayerRoutePreview.fromSummary(item),
                 ),
@@ -1877,7 +1889,6 @@ class _StatColumnState extends State<_StatColumn> {
                   color: cs.onSurface,
                   fontSize: 15.5,
                   fontWeight: FontWeight.w500,
-                  fontFamily: 'Consolas',
                   fontFeatures: const [FontFeature.tabularFigures()],
                   height: 1.1,
                 ),
@@ -2837,9 +2848,9 @@ class _DynamicCard extends StatelessWidget {
               const SizedBox(height: 8),
               GestureDetector(
                 onTap: item.isVideo
-                    ? () => context.go('/player?bvid=${item.bvid}')
+                    ? () => context.push('/player?bvid=${item.bvid}')
                     : item.isLive
-                    ? () => context.go('/live/${item.roomId}')
+                    ? () => context.push('/live/${item.roomId}')
                     : null,
                 child: Container(
                   clipBehavior: Clip.antiAlias,

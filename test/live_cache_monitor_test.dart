@@ -391,6 +391,34 @@ void main() {
       );
       expect(restored, isNotNull);
       expect(sameLiveCacheState(original, restored!), isTrue);
+      const evicted = LiveDemuxerCacheState(
+        seekableRanges: [LiveSeekableRange(start: 144, end: 376)],
+        cacheEnd: 377,
+        cacheDuration: 233,
+        eof: false,
+        idle: false,
+        bofCached: false,
+      );
+      final restoredEvicted = decodeLiveCacheSnapshot(
+        encodeLiveCacheSnapshot(evicted),
+      );
+      expect(restoredEvicted, isNotNull);
+      expect(restoredEvicted!.bofCached, isFalse);
+      expect(sameLiveCacheState(evicted, restoredEvicted), isTrue);
+      expect(
+        sameLiveCacheState(
+          evicted,
+          const LiveDemuxerCacheState(
+            seekableRanges: [LiveSeekableRange(start: 144, end: 376)],
+            cacheEnd: 377,
+            cacheDuration: 233,
+            eof: false,
+            idle: false,
+            bofCached: true,
+          ),
+        ),
+        isFalse,
+      );
       expect(decodeLiveCacheSnapshot(null), isNull);
       expect(decodeLiveCacheSnapshot({'cacheEnd': 1}), isNull);
       expect(

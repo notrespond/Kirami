@@ -378,13 +378,11 @@ abstract class _ImageCacheManager extends CacheManager with ImageCacheManager {
 
 class _BiliImageCacheManager extends _ImageCacheManager {
   _BiliImageCacheManager._({
-    required FileSystem fileSystem,
-    required CacheInfoRepository repository,
+    required super.fileSystem,
+    required super.repository,
   }) : super(
          key: biliImageCacheKey,
          maxObjects: 2000,
-         fileSystem: fileSystem,
-         repository: repository,
        );
 
   factory _BiliImageCacheManager.configured(Directory root) {
@@ -411,13 +409,11 @@ class _BiliImageCacheManager extends _ImageCacheManager {
 
 class _BangumiCoverCacheManager extends _ImageCacheManager {
   _BangumiCoverCacheManager._({
-    required FileSystem fileSystem,
-    required CacheInfoRepository repository,
+    required super.fileSystem,
+    required super.repository,
   }) : super(
          key: bangumiCoverCacheKey,
          maxObjects: 2500,
-         fileSystem: fileSystem,
-         repository: repository,
        );
 
   factory _BangumiCoverCacheManager.configured(Directory root) {

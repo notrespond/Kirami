@@ -1,11 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../models/account.dart';
+import '../../../models/saved_account.dart';
 import '../../../providers/account_provider.dart';
 import '../../../providers/app_providers.dart';
 import '../../../core/webview/vip_webview_service.dart';
 import '../../widgets/account_avatar.dart';
+import '../../widgets/account_switcher_list.dart';
 import 'package:bilipure/core/widgets/pili_toast.dart';
 import '../../widgets/m3_widgets.dart';
 import 'qr_login_dialog.dart';
@@ -19,18 +23,73 @@ class VipPage extends ConsumerStatefulWidget {
 
 class _VipPageState extends ConsumerState<VipPage> {
   bool _busy = false;
+  int? _switchingMid;
 
-  Future<void> _login() async {
+  Future<void> _login({bool isAddingAccount = false}) async {
     setState(() => _busy = true);
     var loggedIn = false;
     try {
-      loggedIn = await showQrLogin(context) == true;
+      if (isAddingAccount) {
+        await ref.read(accountProvider.notifier).snapshotCurrentAccount();
+      }
+      if (!mounted) return;
+      loggedIn = await showQrLogin(context, isAddingAccount: isAddingAccount) == true;
       if (loggedIn == true) {
         await VipWebviewService.clearIfInitialized();
       }
     } catch (_) {
       if (mounted) {
         PiliToast.show(context, loggedIn ? '登录成功。请重新打开会员页面。' : '无法打开登录，请稍后重试。');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _selectSavedAccount(SavedAccountRecord record) async {
+    final active = ref.read(accountProvider).asData?.value;
+    if (active != null && active.mid == record.mid) return;
+    if (record.sessionExpired || !record.hasSession) {
+      await _login(isAddingAccount: active != null);
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _switchingMid = record.mid;
+    });
+    try {
+      final result = await ref
+          .read(accountProvider.notifier)
+          .switchAccount(record.mid);
+      if (!mounted) return;
+      if (result.ok) {
+        if (result.status == AccountSwitchStatus.switched) {
+          PiliToast.show(
+            context,
+            '已切换至「${result.account?.name ?? record.account.name}」',
+          );
+        }
+      } else {
+        PiliToast.show(context, result.message ?? '切换账号失败，请重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _switchingMid = null;
+        });
+      }
+    }
+  }
+
+  Future<void> _removeSavedAccount(SavedAccountRecord record) async {
+    final confirmed = await confirmRemoveSavedAccount(context, record);
+    if (!confirmed || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      await ref.read(accountProvider.notifier).removeSavedAccount(record.mid);
+      if (mounted) {
+        PiliToast.show(context, '已移除「${record.account.name}」');
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -63,10 +122,8 @@ class _VipPageState extends ConsumerState<VipPage> {
   Future<void> _logout() async {
     setState(() => _busy = true);
     try {
-      final client = await ref.read(biliClientProvider.future);
-      await VipWebviewService.clearSession();
-      await client.cookies.clearSession();
-      if (mounted) ref.read(accountProvider.notifier).signedOut();
+      await ref.read(accountProvider.notifier).signOut();
+      if (mounted) PiliToast.show(context, '已退出当前账号，本地记录已保留');
     } catch (_) {
       if (mounted) {
         PiliToast.show(context, '退出未完成，请稍后重试');
@@ -82,6 +139,8 @@ class _VipPageState extends ConsumerState<VipPage> {
     final state = ref.watch(accountProvider);
     final account =
         state.asData?.value ?? ref.read(accountProvider.notifier).lastAccount;
+    final savedAccounts =
+        ref.watch(savedAccountsProvider).asData?.value ?? const [];
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
@@ -163,7 +222,9 @@ class _VipPageState extends ConsumerState<VipPage> {
                           runSpacing: 4,
                           children: [
                             TextButton.icon(
-                              onPressed: _busy ? null : _login,
+                              onPressed: _busy
+                                  ? null
+                                  : () => _login(isAddingAccount: true),
                               icon: const Icon(
                                 Icons.switch_account_outlined,
                                 size: 18,
@@ -200,6 +261,54 @@ class _VipPageState extends ConsumerState<VipPage> {
                         child: const Text('重试'),
                       ),
                     ],
+                  ),
+                ],
+                if (savedAccounts.isNotEmpty) ...[
+                  const SizedBox(height: 20),
+                  M3Surface(
+                    key: const Key('vip-saved-accounts-card'),
+                    padding: const EdgeInsets.all(20),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.manage_accounts_outlined,
+                              color: scheme.primary,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '已记录账号',
+                                style: Theme.of(context).textTheme.titleMedium
+                                    ?.copyWith(fontWeight: FontWeight.w500),
+                              ),
+                            ),
+                            Text(
+                              '本地 DPAPI 加密',
+                              style: TextStyle(
+                                color: scheme.onSurfaceVariant,
+                                fontSize: 11.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 14),
+                        AccountSwitcherList(
+                          records: savedAccounts,
+                          activeMid: account?.mid,
+                          switchingMid: _switchingMid,
+                          onSelect: (record) =>
+                              unawaited(_selectSavedAccount(record)),
+                          onRemove: (record) =>
+                              unawaited(_removeSavedAccount(record)),
+                          onAdd: () =>
+                              unawaited(_login(isAddingAccount: account != null)),
+                        ),
+                      ],
+                    ),
                   ),
                 ],
                 if (account != null) ...[

@@ -39,12 +39,9 @@ class SearchHistoryStore {
 
   Future<void> save(List<String> items) async {
     final file = await _file();
-    final temp = File('${file.path}.tmp');
-    await temp.writeAsString(
+    await AppStorage.writeFileAtomically(
+      file,
       jsonEncode({'version': 1, 'items': items.take(maxItems).toList()}),
-      flush: true,
     );
-    if (await file.exists()) await file.delete();
-    await temp.rename(file.path);
   }
 }

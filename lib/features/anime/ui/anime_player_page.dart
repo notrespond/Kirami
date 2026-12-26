@@ -7,6 +7,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../../core/widgets/matte_popover.dart';
 import '../../../core/widgets/pili_context_menu.dart';
 import '../../../core/widgets/pili_loader.dart';
 import '../../../core/widgets/pili_player_top_bar.dart';
@@ -679,18 +680,27 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     final videoRight =
         (bar == null ? stack.size.width : barTopLeft!.dx + bar.size.width) -
         rightInset;
-    const panelWidth = 216.0;
+    const panelWidth = AnimeShaderMenu.menuWidth;
     final desiredLeft =
         buttonTopLeft.dx + button.size.width / 2 - panelWidth / 2;
     final minLeft = 12.0;
     final maxLeft = videoRight - panelWidth - 12;
     final effectiveMax = maxLeft < minLeft ? minLeft : maxLeft;
-    final left = desiredLeft < minLeft
+    final rawLeft = desiredLeft < minLeft
         ? minLeft
         : desiredLeft > effectiveMax
         ? effectiveMax
         : desiredLeft;
-    final bottom = stack.size.height - buttonTopLeft.dy + 8;
+    final rawBottom = stack.size.height - buttonTopLeft.dy + 8;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final stackOrigin = stack.localToGlobal(Offset.zero);
+    final left =
+        snapPopoverCoordinate(stackOrigin.dx + rawLeft, dpr) - stackOrigin.dx;
+    final snappedBottomGlobal = snapPopoverCoordinate(
+      stackOrigin.dy + stack.size.height - rawBottom,
+      dpr,
+    );
+    final bottom = (stackOrigin.dy + stack.size.height) - snappedBottomGlobal;
     final changed =
         (left - _shaderMenuLeft).abs() > 0.5 ||
         (bottom - _shaderMenuBottom).abs() > 0.5;
@@ -1494,7 +1504,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         _status = 'B 站官源 · ${episode.displayTitle}';
       });
       profiler.mark('pgc_ui_active');
-      if (announceResume) {
+      if (announceResume && mounted) {
         PiliToast.show(
           context,
           '已切换至「B站官源」 · 续播 '
@@ -1620,7 +1630,9 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         _pendingSourceId = null;
         _pendingSourceLabel = null;
       });
-      PiliToast.show(context, error.message, kind: PiliToastKind.error);
+      if (mounted) {
+        PiliToast.show(context, error.message, kind: PiliToastKind.error);
+      }
     } catch (error) {
       if (_stale(token)) return;
       setState(() {
@@ -1628,7 +1640,9 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         _pendingSourceId = null;
         _pendingSourceLabel = null;
       });
-      PiliToast.show(context, '清晰度切换失败：$error', kind: PiliToastKind.error);
+      if (mounted) {
+        PiliToast.show(context, '清晰度切换失败：$error', kind: PiliToastKind.error);
+      }
     }
   }
 
@@ -1695,7 +1709,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       if (_stale(token)) return;
       final candidate = result.candidate;
       if (candidate == null) {
-        if (!_isAlive) return;
+        if (!mounted || !_isAlive) return;
         setState(() {
           _fallbackLoading = false;
           _resolving = false;
@@ -1800,7 +1814,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         episodeTitle: episode.displayTitle,
       );
       if (match == null) {
-        if (!_isAlive) return;
+        if (!mounted || !_isAlive) return;
         setState(() {
           _fallbackLoading = false;
           _resolving = false;
@@ -1935,7 +1949,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       if (_stale(token)) return;
       final candidate = result.candidate;
       if (candidate == null) {
-        if (!_isAlive) return;
+        if (!mounted || !_isAlive) return;
         setState(() {
           _fallbackLoading = false;
           _resolving = false;
@@ -2102,6 +2116,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
     }
     final previousRoute = _routeIndex;
     final previousEpisode = _episodeIndex;
+    final previousEpisodeObj = _currentEpisode;
     final episodeLabel = episode.title.trim().isEmpty
         ? '第 ${episodeIndex + 1} 集'
         : episode.title.trim();
@@ -2175,8 +2190,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         setState(() {
           _routeIndex = previousRoute;
           _episodeIndex = previousEpisode;
-          _currentEpisode =
-              detail.routes[previousRoute].episodes[previousEpisode];
+          _currentEpisode = previousEpisodeObj;
           _pgcEpisode = previousPgcEpisode;
           _resolving = false;
           _pendingSourceId = null;
@@ -2211,7 +2225,8 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
         _osd.showMessage('已跳过 ${seconds}s 广告', Icons.auto_awesome_rounded);
       }
       if (sourceOverride != null &&
-          initialPosition > const Duration(seconds: 3)) {
+          initialPosition > const Duration(seconds: 3) &&
+          mounted) {
         PiliToast.show(
           context,
           '已切换至「${source.name}」 · 续播 ${formatSeconds(initialPosition.inSeconds)}',
@@ -2485,7 +2500,7 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
       _fallbackTried.addAll(result.attemptedSourceIds);
       final candidate = result.candidate;
       if (candidate == null) {
-        if (!_isAlive) return;
+        if (!mounted || !_isAlive) return;
         setState(() {
           _fallbackLoading = false;
           _resolving = false;
@@ -3084,29 +3099,27 @@ class _AnimePlayerPageState extends ConsumerState<AnimePlayerPage>
           bottom: _shaderMenuBottom,
           child: TweenAnimationBuilder<double>(
             tween: Tween(begin: 0, end: 1),
-            duration: const Duration(milliseconds: 150),
-            curve: Curves.easeOutCubic,
+            duration: kMattePopoverEnterDuration,
+            curve: kMattePopoverEnterCurve,
             builder: (context, value, child) => Opacity(
               opacity: value,
-              child: Transform.scale(
-                scale: 0.96 + 0.04 * value,
-                alignment: Alignment.bottomCenter,
-                child: child,
-              ),
+              child: child,
             ),
-            child: AnimeShaderMenu(
-              enabled: _shaderEnabled,
-              profile: _shaderProfile,
-              tier: settings.animeShaderTier,
-              forceUpscale: settings.forceUpscale,
-              accent: _shaderAccent(context),
-              busy: _shaderBusy,
-              onProfile: (profile) =>
-                  unawaited(_setAnimeShaderProfile(profile)),
-              onTier: (tier) => unawaited(_setAnimeShaderTier(tier)),
-              onOff: () => unawaited(_setAnimeShaderTier(null)),
-              onForce: (value) => unawaited(_setForceUpscale(value)),
-              onClose: _closeShaderMenu,
+            child: RepaintBoundary(
+              child: AnimeShaderMenu(
+                enabled: _shaderEnabled,
+                profile: _shaderProfile,
+                tier: settings.animeShaderTier,
+                forceUpscale: settings.forceUpscale,
+                accent: _shaderAccent(context),
+                busy: _shaderBusy,
+                onProfile: (profile) =>
+                    unawaited(_setAnimeShaderProfile(profile)),
+                onTier: (tier) => unawaited(_setAnimeShaderTier(tier)),
+                onOff: () => unawaited(_setAnimeShaderTier(null)),
+                onForce: (value) => unawaited(_setForceUpscale(value)),
+                onClose: _closeShaderMenu,
+              ),
             ),
           ),
         ),
@@ -5445,7 +5458,7 @@ class _PgcSourceCountBadge extends StatelessWidget {
         border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
       ),
       child: Text(
-        '共${total}源',
+        '共$total源',
         style: const TextStyle(
           fontSize: 9.5,
           fontWeight: FontWeight.w500,

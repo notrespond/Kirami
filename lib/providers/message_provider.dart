@@ -497,11 +497,17 @@ class WhisperChatController extends AsyncNotifier<WhisperChatState> {
 
   @override
   Future<WhisperChatState> build() async {
+    // Rebuild and dispose active polls/streams whenever the signed-in account changes.
+    ref.watch(accountProvider.select((v) => v.asData?.value?.mid));
     final token = CancelToken();
-    ref.onDispose(token.cancel);
+    var disposed = false;
+    ref.onDispose(() {
+      disposed = true;
+      token.cancel();
+    });
 
     final timer = Timer.periodic(const Duration(seconds: 9), (_) {
-      unawaited(pollLatest());
+      if (!disposed) unawaited(pollLatest());
     });
     ref.onDispose(timer.cancel);
 

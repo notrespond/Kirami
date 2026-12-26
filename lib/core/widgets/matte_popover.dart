@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 
 /// Shared popover motion tokens.
 ///
@@ -115,5 +116,114 @@ class _MattePopoverRevealState extends State<MattePopoverReveal>
         );
       },
     );
+  }
+}
+
+/// Rounds a card's laid-out height up to whole physical pixels so a
+/// bottom-anchored popover keeps both its top and bottom edges on integer
+/// physical pixels at fractional Windows DPI scales (e.g. 125%).
+class PixelSnappedHeight extends SingleChildRenderObjectWidget {
+  const PixelSnappedHeight({
+    super.key,
+    required this.devicePixelRatio,
+    required super.child,
+  });
+
+  final double devicePixelRatio;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderPixelSnappedHeight(devicePixelRatio);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    RenderObject renderObject,
+  ) {
+    if (renderObject is _RenderPixelSnappedHeight) {
+      renderObject.devicePixelRatio = devicePixelRatio;
+    }
+  }
+}
+
+class _RenderPixelSnappedHeight extends RenderShiftedBox {
+  _RenderPixelSnappedHeight(this._devicePixelRatio) : super(null);
+
+  double _devicePixelRatio;
+
+  set devicePixelRatio(double value) {
+    if (_devicePixelRatio == value) return;
+    _devicePixelRatio = value;
+    markNeedsLayout();
+  }
+
+  @override
+  void performLayout() {
+    final child = this.child;
+    if (child == null) {
+      size = constraints.smallest;
+      return;
+    }
+    child.layout(constraints, parentUsesSize: true);
+    var height = child.size.height;
+    if (_devicePixelRatio.isFinite && _devicePixelRatio > 0) {
+      height = (height * _devicePixelRatio).ceilToDouble() / _devicePixelRatio;
+    }
+    size = constraints.constrain(Size(child.size.width, height));
+    (child.parentData! as BoxParentData).offset = Offset.zero;
+  }
+}
+
+/// Centers a row child vertically on the physical pixel grid so glyphs do not
+/// shift on Windows fractional DPI scales during fade or hover repaints.
+class PixelSnappedVerticalCenter extends SingleChildRenderObjectWidget {
+  const PixelSnappedVerticalCenter({
+    super.key,
+    required this.devicePixelRatio,
+    required super.child,
+  });
+
+  final double devicePixelRatio;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderPixelSnappedVerticalCenter(devicePixelRatio);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    RenderObject renderObject,
+  ) {
+    if (renderObject is _RenderPixelSnappedVerticalCenter) {
+      renderObject.devicePixelRatio = devicePixelRatio;
+    }
+  }
+}
+
+class _RenderPixelSnappedVerticalCenter extends RenderShiftedBox {
+  _RenderPixelSnappedVerticalCenter(this._devicePixelRatio) : super(null);
+
+  double _devicePixelRatio;
+
+  set devicePixelRatio(double value) {
+    if (_devicePixelRatio == value) return;
+    _devicePixelRatio = value;
+    markNeedsLayout();
+  }
+
+  @override
+  void performLayout() {
+    final child = this.child;
+    if (child == null) {
+      size = constraints.smallest;
+      return;
+    }
+    child.layout(constraints.copyWith(minHeight: 0), parentUsesSize: true);
+    size = constraints.constrain(child.size);
+    var dy = (size.height - child.size.height) / 2.0;
+    if (_devicePixelRatio.isFinite && _devicePixelRatio > 0) {
+      dy = (dy * _devicePixelRatio).roundToDouble() / _devicePixelRatio;
+    }
+    (child.parentData! as BoxParentData).offset = Offset(0, dy);
   }
 }

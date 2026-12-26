@@ -22,12 +22,19 @@ void main() {
     expect(darkPrimaries, hasLength(AppPalette.values.length));
   });
 
-  test('dark shell background is #141418 while surface stays #121214', () {
-    final dark = AppTheme.build(Brightness.dark);
-    expect(dark.scaffoldBackgroundColor, const Color(0xff141418));
-    expect(dark.colorScheme.surface, const Color(0xff121214));
-    expect(AppTheme.darkShellBackground, const Color(0xff141418));
-    expect(AppTheme.darkMainStageBackground, const Color(0xff1b1b20));
+  test('dark shell and surfaces blend a subtle 5% palette tint', () {
+    final dark = AppTheme.build(Brightness.dark, palette: AppPalette.deepSea);
+    expect(dark.scaffoldBackgroundColor, AppTheme.darkShellColor(AppPalette.deepSea));
+    expect(dark.colorScheme.surfaceContainerLow, AppTheme.darkRailColor(AppPalette.deepSea));
+    expect(dark.colorScheme.surfaceContainer, AppTheme.darkStageColor(AppPalette.deepSea));
+    expect(dark.colorScheme.surfaceContainerHigh, AppTheme.darkControlColor(AppPalette.deepSea));
+    expect(dark.colorScheme.surfaceContainerHighest, AppTheme.darkCardHoverColor(AppPalette.deepSea));
+    expect(dark.scaffoldBackgroundColor, isNot(AppTheme.darkShellBackground));
+    expect(dark.colorScheme.surfaceContainer, isNot(AppTheme.darkMainStageBackground));
+
+    final forest = AppTheme.build(Brightness.dark, palette: AppPalette.forest);
+    expect(forest.scaffoldBackgroundColor, isNot(dark.scaffoldBackgroundColor));
+    expect(forest.colorScheme.surfaceContainer, isNot(dark.colorScheme.surfaceContainer));
   });
 
   test('light shell keeps the existing light surface token', () {
@@ -37,13 +44,17 @@ void main() {
   });
 
   test('cover accent does not change the dark shell background', () {
+    final paletteTheme = AppTheme.build(
+      Brightness.dark,
+      palette: AppPalette.deepSea,
+    );
     final theme = AppTheme.build(
       Brightness.dark,
       palette: AppPalette.deepSea,
       accent: const Color(0xFF2E7D5B),
     );
-    expect(theme.scaffoldBackgroundColor, const Color(0xff141418));
-    expect(theme.colorScheme.surface, const Color(0xff121214));
+    expect(theme.scaffoldBackgroundColor, paletteTheme.scaffoldBackgroundColor);
+    expect(theme.colorScheme.surface, paletteTheme.colorScheme.surface);
   });
 
   test('pink-blue palette exposes a cyan tertiary accent', () {
@@ -52,7 +63,7 @@ void main() {
     expect(theme.colorScheme.tertiary, const Color(0xFF00AEEC));
   });
 
-  test('cover accent changes the primary but dark surfaces stay neutral', () {
+  test('cover accent changes the primary without shifting dark surfaces', () {
     final paletteTheme = AppTheme.build(
       Brightness.dark,
       palette: AppPalette.deepSea,
@@ -67,9 +78,14 @@ void main() {
       isNot(paletteTheme.colorScheme.primary),
     );
     expect(coverTheme.colorScheme.surface, paletteTheme.colorScheme.surface);
-    expect(coverTheme.colorScheme.surface, const Color(0xff121214));
-    expect(coverTheme.colorScheme.surfaceContainerLow, const Color(0xff18181b));
-    expect(coverTheme.colorScheme.surfaceContainer, const Color(0xff1f1f24));
+    expect(
+      coverTheme.colorScheme.surfaceContainerLow,
+      paletteTheme.colorScheme.surfaceContainerLow,
+    );
+    expect(
+      coverTheme.colorScheme.surfaceContainer,
+      paletteTheme.colorScheme.surfaceContainer,
+    );
     expect(coverTheme.colorScheme.onSurface, const Color(0xffe4e4e7));
     expect(coverTheme.colorScheme.onSurfaceVariant, const Color(0xff8e8e96));
   });

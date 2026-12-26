@@ -844,7 +844,8 @@ class _SniffEngine {
     if (task.done) return;
     task.done = true;
     task.cancelTimers();
-    if (identical(_active, task)) _active = null;
+    final stillActive = identical(_active, task);
+    if (stillActive) _active = null;
     final summary = task.candidates.values
         .take(8)
         .map((c) => '${c.url} [${c.contentType}]')
@@ -854,6 +855,7 @@ class _SniffEngine {
       'candidates=${task.candidates.length} $summary',
     );
     if (!task.completer.isCompleted) task.completer.completeError(error);
+    if (!stillActive) return;
     if (_disposeWhenIdle && _active == null) {
       _disposeWhenIdle = false;
       dispose();
@@ -864,10 +866,20 @@ class _SniffEngine {
   }
 
   Map<String, String> _headersFor(_SniffTask task, SniffCandidate candidate) {
+    final keyPattern = RegExp(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$");
     final headers = <String, String>{};
     void put(String key, String value) {
+      final cleanKey = key.trim();
       final trimmed = value.trim();
-      if (trimmed.isNotEmpty) headers[key] = trimmed;
+      if (cleanKey.isEmpty ||
+          !keyPattern.hasMatch(cleanKey) ||
+          trimmed.isEmpty ||
+          trimmed.contains('\r') ||
+          trimmed.contains('\n') ||
+          trimmed.contains('\u0000')) {
+        return;
+      }
+      headers[cleanKey] = trimmed;
     }
 
     task.source.headers.forEach((key, value) {
@@ -904,9 +916,11 @@ class _SniffEngine {
     final controller = _controller;
     if (controller != null) {
       try {
-        final cookies = await controller
-            .getCookies(candidate.url)
-            .timeout(const Duration(seconds: 2));
+        final cookies = (await controller
+                .getCookies(candidate.url)
+                .timeout(const Duration(seconds: 2)))
+            .replaceAll(RegExp(r'[\r\n\x00]'), '')
+            .trim();
         if (cookies.isNotEmpty) headers['Cookie'] = cookies;
       } catch (error) {
         debugPrint('[anime-sniff] cookies failed: $error');
@@ -967,7 +981,7 @@ class _SniffEngine {
     _idleTimer?.cancel();
     _idleTimer = null;
     final task = _active;
-    if (task != null && !task.done) {
+    if (task != null) {
       task.done = true;
       task.cancelTimers();
       if (!task.completer.isCompleted) {

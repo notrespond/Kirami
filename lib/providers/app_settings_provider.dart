@@ -71,11 +71,13 @@ class AppSettingsController extends Notifier<AppSettings> {
     _saveQueue = _saveQueue
         .catchError((Object _) {})
         .then((_) async {
-          if (revision > _revision) return;
+          if (!ref.mounted || revision < _revision) return;
           await ref.read(settingsStoreProvider).save(snapshot);
+          if (!ref.mounted) return;
           ref.read(settingsSaveErrorProvider.notifier).set(null);
         })
         .catchError((Object error) {
+          if (!ref.mounted) return;
           ref.read(settingsSaveErrorProvider.notifier).set('$error');
         });
     return _saveQueue;

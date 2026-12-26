@@ -33,15 +33,12 @@ class DownloadStore {
 
   Future<void> save(List<DownloadTask> tasks) async {
     final file = await _file();
-    final temp = File('${file.path}.tmp');
-    await temp.writeAsString(
+    await AppStorage.writeFileAtomically(
+      file,
       jsonEncode({
         'version': 1,
         'items': [for (final t in tasks) t.toJson()],
       }),
-      flush: true,
     );
-    if (await file.exists()) await file.delete();
-    await temp.rename(file.path);
   }
 }

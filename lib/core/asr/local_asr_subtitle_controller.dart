@@ -1,7 +1,8 @@
 import 'dart:async';
-import 'dart:io' show pid;
+import 'dart:io' show File, Platform, pid;
 
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 
 import '../player/bili_subtitle_controller.dart';
 import 'asr_manifest.dart';
@@ -9,9 +10,45 @@ import 'asr_protocol.dart';
 import 'local_asr_plugin_manager.dart';
 import 'local_asr_sidecar.dart';
 import 'local_caption_layout.dart';
+import 'lookahead_subtitle_timeline.dart';
 import 'subtitle_translator.dart';
 
 enum LocalAsrPhase { inactive, starting, running, error }
+
+/// Source metadata required to run SenseVoice in VOD lookahead mode using the
+/// bundled `libmpv-2.dll`.
+class AsrLookaheadSource {
+  const AsrLookaheadSource({
+    required this.mediaUrl,
+    this.backupUrl = '',
+    this.userAgent = '',
+    this.referer = '',
+    this.cookie = '',
+    this.headers = const [],
+    this.positionMs = 0,
+    this.isPgc = false,
+  });
+
+  final String mediaUrl;
+  final String backupUrl;
+  final String userAgent;
+  final String referer;
+  final String cookie;
+  final List<String> headers;
+  final int positionMs;
+  final bool isPgc;
+
+  bool get isEligible => !isPgc && mediaUrl.trim().isNotEmpty;
+}
+
+String? _defaultResolveLibmpvPath() {
+  try {
+    final exeDir = p.dirname(Platform.resolvedExecutable);
+    final candidate = p.join(exeDir, 'libmpv-2.dll');
+    if (File(candidate).existsSync()) return candidate;
+  } catch (_) {}
+  return null;
+}
 
 /// Session-scoped local streaming caption source + sidecar lifecycle driver.
 ///
@@ -35,6 +72,7 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     this._partialRevealDelay = defaultPartialRevealDelay,
     this._partialClearDelay = defaultPartialClearDelay,
     this._partialTranslateInterval = defaultPartialTranslateInterval,
+    this._libmpvPathResolver = _defaultResolveLibmpvPath,
   }) : _sidecar = sidecar ?? LocalAsrSidecar(),
        _fontSize = _normalizeFontSize(fontSize),
        _bgOpacity = bgOpacity.clamp(0.0, 0.9).toDouble(),
@@ -72,6 +110,7 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
   final Duration _partialRevealDelay;
   final Duration _partialClearDelay;
   final Duration _partialTranslateInterval;
+  final String? Function() _libmpvPathResolver;
 
   @override
   final ValueNotifier<ActiveSubtitleFrame> activeFrame = ValueNotifier(
@@ -105,6 +144,26 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
   final List<({String source, String target})> _recentTranslationPairs = [];
   String _detectedBackend = '';
   String _deviceName = '';
+  final LookaheadSubtitleTimeline _timeline = LookaheadSubtitleTimeline();
+  bool _lookaheadActive = false;
+  bool _lookaheadFallbackUsed = false;
+  String? _lookaheadFallbackReason;
+  AsrLookaheadSource? _lookaheadSource;
+  Object? _lookaheadSourceOwner;
+  int _playbackPosMs = 0;
+  int _lookaheadStartMs = 0;
+  double _playbackRate = 1.0;
+  bool _buffering = false;
+  bool _heavyShaderActive = false;
+  DateTime? _lastPlaybackIpcAt;
+  bool _lastPlaybackIpcPaused = false;
+  int _lastPlaybackIpcPosMs = -1;
+  int _lastPlaybackIpcLookaheadMs = -1;
+  int _pendingShrinkLookaheadMs = -1;
+  DateTime? _pendingShrinkSince;
+  int _lastNotifiedAheadSec = -1;
+  bool _lastNotifiedEof = false;
+  bool _lookaheadTranslateInFlight = false;
   LocalAsrPhase _phase = LocalAsrPhase.inactive;
   Object? _owner;
   int? _targetPid;
@@ -158,6 +217,15 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
       _activeProfile.isGpu &&
       _phase == LocalAsrPhase.running &&
       _detectedBackend == 'cpu';
+  bool get isLookaheadActive =>
+      _lookaheadActive && _phase == LocalAsrPhase.running;
+  bool get isLookaheadMode => _lookaheadActive;
+  bool get lookaheadEof => _timeline.eof;
+  int get lookaheadDecodedMs => _timeline.decodedMs;
+  int get lookaheadInferredMs => _timeline.inferredMs;
+  int get lookaheadBufferedAheadMs =>
+      _lookaheadActive ? _timeline.bufferedAheadMs(_playbackPosMs) : 0;
+  String? get lookaheadFallbackReason => _lookaheadFallbackReason;
   bool get paused => _paused;
   bool get silenced => _silenced;
   String get modelVersion => _activeProfile.isGpu
@@ -174,6 +242,263 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
 
   @override
   int? get maxPrimaryLines => 2;
+
+  void setLookaheadSource(Object owner, AsrLookaheadSource? source) {
+    if (source == null) {
+      if (identical(_lookaheadSourceOwner, owner)) {
+        _lookaheadSourceOwner = null;
+        _lookaheadSource = null;
+      }
+      return;
+    }
+    _lookaheadSourceOwner = owner;
+    _lookaheadSource = source;
+  }
+
+  AsrLookaheadSource? _resolveLookaheadSourceFor(Object owner) {
+    if (!identical(_lookaheadSourceOwner, owner)) return null;
+    return _lookaheadSource;
+  }
+
+  void _clearLookaheadRuntimeState() {
+    _lookaheadActive = false;
+    _lookaheadStartMs = 0;
+    _lookaheadTranslateInFlight = false;
+    _lastPlaybackIpcAt = null;
+    _lastPlaybackIpcPaused = false;
+    _lastPlaybackIpcPosMs = -1;
+    _lastPlaybackIpcLookaheadMs = -1;
+    _pendingShrinkLookaheadMs = -1;
+    _pendingShrinkSince = null;
+    _lastNotifiedAheadSec = -1;
+    _lastNotifiedEof = false;
+    _timeline.resetForEpoch(_epoch);
+  }
+
+  ({int lookaheadMs, int translateAheadMs}) _currentLookaheadTargets() {
+    final isCpuProfile = !_activeProfile.isGpu;
+    return computeLookaheadTargets(
+      rate: _playbackRate,
+      paused: _paused,
+      buffering: _buffering,
+      heavyShaderActive: isCpuProfile ? false : _heavyShaderActive,
+      isCpuFallback: isUsingCpuFallback,
+      translateEnabled: _translateEnabled,
+      isCpuProfile: isCpuProfile,
+    );
+  }
+
+  int _resolveEffectiveLookaheadMs({required DateTime now}) {
+    final target = _currentLookaheadTargets().lookaheadMs;
+    if (_lastPlaybackIpcLookaheadMs < 0 ||
+        _buffering ||
+        target >= _lastPlaybackIpcLookaheadMs) {
+      _pendingShrinkLookaheadMs = -1;
+      _pendingShrinkSince = null;
+      return target;
+    }
+    if (_pendingShrinkLookaheadMs != target || _pendingShrinkSince == null) {
+      _pendingShrinkLookaheadMs = target;
+      _pendingShrinkSince = now;
+      return _lastPlaybackIpcLookaheadMs;
+    }
+    if (now.difference(_pendingShrinkSince!) >= const Duration(seconds: 2)) {
+      _pendingShrinkLookaheadMs = -1;
+      _pendingShrinkSince = null;
+      return target;
+    }
+    return _lastPlaybackIpcLookaheadMs;
+  }
+
+  ActiveSubtitleFrame _resolveLookaheadFrame(int posMs) {
+    final cue = _timeline.activeCueAt(posMs);
+    if (cue == null) return ActiveSubtitleFrame.empty;
+    return cue.frameAt(
+      posMs,
+      showTranslation: _translateEnabled,
+      bilingual: _bilingual,
+    );
+  }
+
+  bool _isLookaheadFallbackError(String code) {
+    return code.startsWith('LOOKAHEAD_') ||
+        code.startsWith('LIBMPV_') ||
+        code == 'PIPE_CREATE_FAILED' ||
+        code == 'SIDECAR_NO_LOOKAHEAD';
+  }
+
+  void _fallbackToWasapi(String reason) {
+    final owner = _owner;
+    final targetPid = _targetPid;
+    if (owner == null || targetPid == null || _lookaheadFallbackUsed) return;
+    debugPrint('[asr] lookahead falling back to WASAPI reason=$reason');
+    _lookaheadFallbackUsed = true;
+    _lookaheadFallbackReason = reason;
+    _lookaheadActive = false;
+    unawaited(
+      activate(
+        owner: owner,
+        targetPid: targetPid,
+        threads: _activeThreads,
+        profile: _activeProfile,
+        language: _activeLanguage,
+        preferGpu: _preferGpu,
+        paused: _paused,
+        silenced: _silenced,
+        allowLookahead: false,
+      ),
+    );
+  }
+
+  void _pumpLookaheadTranslation() {
+    if (_disposed ||
+        !_lookaheadActive ||
+        !_translateEnabled ||
+        _phase != LocalAsrPhase.running ||
+        _lookaheadTranslateInFlight) {
+      return;
+    }
+    final svc = translator;
+    if (svc == null || !svc.hasCredentials || svc.isCircuitOpen) return;
+    final cue = _timeline.nextCueToTranslate(
+      positionMs: _playbackPosMs,
+      translateAheadMs: _currentLookaheadTargets().translateAheadMs,
+      resolveSourceLang: (item) {
+        if (_activeProfile.isGpu && _activeLanguage != 'auto') {
+          return _activeLanguage;
+        }
+        return item.lang.isNotEmpty ? item.lang : 'auto';
+      },
+    );
+    if (cue == null) return;
+    cue.translationAttempted = true;
+    _lookaheadTranslateInFlight = true;
+    final epoch = cue.epoch;
+    final sourceLang = _activeProfile.isGpu && _activeLanguage != 'auto'
+        ? _activeLanguage
+        : (cue.lang.isNotEmpty ? cue.lang : 'auto');
+    final context = SubtitleTranslationContext(
+      mediaTitle: _mediaTitle,
+      recentPairs: _timeline.recentPairsBefore(cue.startMs),
+    );
+    unawaited(
+      svc
+          .translateFinal(
+            text: cue.text,
+            sourceLang: sourceLang,
+            epoch: epoch,
+            seq: cue.seq,
+            context: context,
+          )
+          .then((result) {
+            if (epoch != _epoch) return;
+            _lookaheadTranslateInFlight = false;
+            if (_disposed ||
+                !_lookaheadActive ||
+                !_translateEnabled ||
+                _phase != LocalAsrPhase.running) {
+              return;
+            }
+            if (result != null && result.isNotEmpty) {
+              cue.translatedText = result;
+              final current = _timeline.activeCueAt(_playbackPosMs);
+              if (current?.seq == cue.seq) {
+                _updateFrame();
+              }
+            }
+            _pumpLookaheadTranslation();
+          })
+          .catchError((Object _) {
+            if (epoch != _epoch) return;
+            _lookaheadTranslateInFlight = false;
+          }),
+    );
+  }
+
+  void syncPlaybackPosition({
+    required Object owner,
+    required Duration position,
+    required bool paused,
+    bool explicitSeek = false,
+    double? rate,
+    bool? buffering,
+    bool? heavyShaderActive,
+  }) {
+    if (_disposed || !identical(owner, _owner)) return;
+    final posMs = position.inMilliseconds < 0 ? 0 : position.inMilliseconds;
+    final prevPosMs = _playbackPosMs;
+    _playbackPosMs = posMs;
+    _paused = paused;
+    if (rate != null && rate.isFinite) _playbackRate = rate;
+    if (buffering != null) _buffering = buffering;
+    if (heavyShaderActive != null) _heavyShaderActive = heavyShaderActive;
+    if (!_lookaheadActive || _phase != LocalAsrPhase.running) return;
+
+    final delta = posMs - prevPosMs;
+    final isJump =
+        explicitSeek ||
+        (_lastPlaybackIpcPosMs >= 0 && (delta < -1500 || delta > 3500));
+    final now = DateTime.now();
+    if (isJump) {
+      _sendLookaheadSeek(posMs);
+      _lastPlaybackIpcAt = now;
+      _lastPlaybackIpcPaused = paused;
+      _lastPlaybackIpcPosMs = posMs;
+      return;
+    }
+
+    _timeline.pruneAround(posMs);
+    final effectiveLookaheadMs = _resolveEffectiveLookaheadMs(now: now);
+    final shouldSendPlayback =
+        _lastPlaybackIpcAt == null ||
+        _lastPlaybackIpcPaused != paused ||
+        _lastPlaybackIpcLookaheadMs != effectiveLookaheadMs ||
+        now.difference(_lastPlaybackIpcAt!) >= const Duration(milliseconds: 500);
+    if (shouldSendPlayback) {
+      _lastPlaybackIpcAt = now;
+      _lastPlaybackIpcPaused = paused;
+      _lastPlaybackIpcPosMs = posMs;
+      _lastPlaybackIpcLookaheadMs = effectiveLookaheadMs;
+      unawaited(
+        _sidecar.sendPlayback(
+          epoch: _epoch,
+          positionMs: posMs,
+          paused: paused,
+          lookaheadMs: effectiveLookaheadMs,
+        ),
+      );
+    }
+    if (_resolveLookaheadFrame(posMs) != activeFrame.value) {
+      _updateFrame();
+    }
+    _pumpLookaheadTranslation();
+    _maybeNotifyLookaheadBuffer();
+  }
+
+  void _sendLookaheadSeek(int posMs) {
+    _epoch++;
+    _sentenceId = -1;
+    _lastSeq = -1;
+    _lookaheadTranslateInFlight = false;
+    _timeline.resetForEpoch(_epoch);
+    translator?.cancelPending();
+    _updateFrame();
+    _maybeNotifyLookaheadBuffer(force: true);
+    if (_phase == LocalAsrPhase.running) {
+      unawaited(_sidecar.sendSeek(epoch: _epoch, positionMs: posMs));
+    }
+  }
+
+  void _maybeNotifyLookaheadBuffer({bool force = false}) {
+    if (!_lookaheadActive) return;
+    final aheadSec = (_timeline.bufferedAheadMs(_playbackPosMs) / 1000).floor();
+    final eof = _timeline.eof;
+    if (force || aheadSec != _lastNotifiedAheadSec || eof != _lastNotifiedEof) {
+      _lastNotifiedAheadSec = aheadSec;
+      _lastNotifiedEof = eof;
+      _notify();
+    }
+  }
 
   static double _normalizeFontSize(double size) {
     if (size <= 15.0) return 14.0;
@@ -226,10 +551,19 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
       refreshFrame = true;
       if (translateEnabled) {
         translator?.resetCircuitBreaker();
-        _maybeTranslateCurrentSentence();
+        if (_lookaheadActive) {
+          _timeline.clearTranslations();
+          _pumpLookaheadTranslation();
+        } else {
+          _maybeTranslateCurrentSentence();
+        }
       } else {
         translator?.cancelPending();
         _clearTranslatedText();
+        if (_lookaheadActive) {
+          _timeline.clearTranslations();
+          _lookaheadTranslateInFlight = false;
+        }
       }
     }
     if (bilingual != null && bilingual != _bilingual) {
@@ -277,6 +611,7 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
           preferGpu: _preferGpu,
           paused: _paused,
           silenced: _silenced,
+          allowLookahead: !_lookaheadFallbackUsed,
         ),
       );
       return;
@@ -299,6 +634,9 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
 
   void _onTranslatorChanged() {
     if (_disposed) return;
+    if (_lookaheadActive && _translateEnabled) {
+      _pumpLookaheadTranslation();
+    }
     _notify();
   }
 
@@ -584,6 +922,10 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     _detectedLang = '';
     _clearTranslatedText();
     translator?.cancelPending();
+    if (_lookaheadActive) {
+      _timeline.clearTranslations();
+      _lookaheadTranslateInFlight = false;
+    }
     _updateFrame();
     _notify();
     if (_activeProfile.isGpu &&
@@ -594,6 +936,10 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
       // loaded weights and Vulkan compute arena without a 1-2s process restart.
       final sent = await _sidecar.setLanguage(next, epoch: _epoch);
       if (sent) {
+        if (_lookaheadActive && _phase == LocalAsrPhase.running) {
+          _sendLookaheadSeek(_playbackPosMs);
+          return;
+        }
         if (_phase == LocalAsrPhase.running &&
             !_paused &&
             !_silenced &&
@@ -634,6 +980,8 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     bool? preferGpu,
     bool paused = false,
     bool silenced = false,
+    AsrLookaheadSource? lookaheadSource,
+    bool allowLookahead = true,
   }) async {
     if (!manager.isInstalled(profile)) {
       await manager.ensureReady();
@@ -647,6 +995,24 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     final effectiveLanguage = normalizeAsrLanguage(
       language ?? _preferredLanguage,
     );
+    final resolvedSource =
+        lookaheadSource ?? _resolveLookaheadSourceFor(owner);
+    if (lookaheadSource != null) {
+      _lookaheadSourceOwner = owner;
+      _lookaheadSource = lookaheadSource;
+    }
+    if (allowLookahead) {
+      _lookaheadFallbackUsed = false;
+      _lookaheadFallbackReason = null;
+    }
+    final libmpvPath =
+        allowLookahead &&
+            resolvedSource != null &&
+            resolvedSource.isEligible
+        ? _libmpvPathResolver()
+        : null;
+    final useLookahead =
+        libmpvPath != null && libmpvPath.isNotEmpty && resolvedSource != null;
     _owner = owner;
     _targetPid = targetPid ?? pid;
     _activeProfile = profile;
@@ -673,6 +1039,12 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     _sentenceId = -1;
     _lastSeq = -1;
     _sidecarGeneration = 0;
+    _clearLookaheadRuntimeState();
+    _lookaheadActive = useLookahead;
+    _playbackPosMs = useLookahead
+        ? (resolvedSource.positionMs < 0 ? 0 : resolvedSource.positionMs)
+        : 0;
+    _lookaheadStartMs = _playbackPosMs;
     _updateFrame();
     _notify();
 
@@ -696,6 +1068,28 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
       // sidecar strips ellipses and fake trailing periods even when false.
       stripPunctuation: profile.isGpu ? false : null,
       windowIntervalMs: profile.isGpu ? 500 : null,
+      mode: useLookahead ? 'lookahead' : null,
+      mediaUrl: useLookahead ? resolvedSource.mediaUrl : null,
+      backupUrl: useLookahead && resolvedSource.backupUrl.isNotEmpty
+          ? resolvedSource.backupUrl
+          : null,
+      libmpvPath: useLookahead ? libmpvPath : null,
+      userAgent: useLookahead && resolvedSource.userAgent.isNotEmpty
+          ? resolvedSource.userAgent
+          : null,
+      referer: useLookahead && resolvedSource.referer.isNotEmpty
+          ? resolvedSource.referer
+          : null,
+      cookie: useLookahead && resolvedSource.cookie.isNotEmpty
+          ? resolvedSource.cookie
+          : null,
+      headers: useLookahead && resolvedSource.headers.isNotEmpty
+          ? resolvedSource.headers
+          : null,
+      startMs: useLookahead ? _playbackPosMs : null,
+      lookaheadMs: useLookahead
+          ? _currentLookaheadTargets().lookaheadMs
+          : null,
     );
     _sidecarGeneration = _sidecar.generation;
     try {
@@ -733,6 +1127,10 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     }
     if (event is AsrReadyEvent) {
       if (_phase != LocalAsrPhase.starting) return;
+      if (_lookaheadActive && !event.supportsLookahead) {
+        _fallbackToWasapi('SIDECAR_NO_LOOKAHEAD');
+        return;
+      }
       _phase = LocalAsrPhase.running;
       _detectedBackend = event.backend.trim().toLowerCase().isNotEmpty
           ? event.backend.trim().toLowerCase()
@@ -740,10 +1138,73 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
       _deviceName = event.deviceName.trim();
       _errorCode = null;
       _errorMessage = null;
-      if (_paused || _silenced || _resetPending) {
+      if (_lookaheadActive) {
+        final now = DateTime.now();
+        final initialLookaheadMs = _resolveEffectiveLookaheadMs(now: now);
+        final driftedMs = (_playbackPosMs - _lookaheadStartMs).abs();
+        if (driftedMs > 2500) {
+          _lookaheadStartMs = _playbackPosMs;
+          _sendLookaheadSeek(_playbackPosMs);
+        }
+        _lastPlaybackIpcAt = now;
+        _lastPlaybackIpcPaused = _paused;
+        _lastPlaybackIpcPosMs = _playbackPosMs;
+        _lastPlaybackIpcLookaheadMs = initialLookaheadMs;
+        unawaited(
+          _sidecar.sendPlayback(
+            epoch: _epoch,
+            positionMs: _playbackPosMs,
+            paused: _paused,
+            lookaheadMs: initialLookaheadMs,
+          ),
+        );
+      } else if (_paused || _silenced || _resetPending) {
         _sendResetEpoch();
       }
       _updateFrame();
+      _notify();
+      return;
+    }
+    if (event is AsrCueEvent) {
+      if (_phase != LocalAsrPhase.running ||
+          !_lookaheadActive ||
+          event.epoch != _epoch) {
+        return;
+      }
+      final added = _timeline.addCue(event);
+      if (added == null) return;
+      if (added.lang.isNotEmpty) {
+        _detectedLang = added.lang;
+      }
+      _timeline.pruneAround(_playbackPosMs);
+      final active = _timeline.activeCueAt(_playbackPosMs);
+      if (active?.seq == added.seq) {
+        _updateFrame();
+      }
+      _pumpLookaheadTranslation();
+      _maybeNotifyLookaheadBuffer();
+      return;
+    }
+    if (event is AsrHorizonEvent) {
+      if (_phase != LocalAsrPhase.running ||
+          !_lookaheadActive ||
+          event.epoch != _epoch) {
+        return;
+      }
+      if (_timeline.updateHorizon(event)) {
+        _maybeNotifyLookaheadBuffer();
+      }
+      return;
+    }
+    if (event is AsrBackendEvent) {
+      if (_phase != LocalAsrPhase.running || event.epoch < _epoch) return;
+      final nextBackend = event.backend.trim().toLowerCase();
+      if (nextBackend.isNotEmpty) {
+        _detectedBackend = nextBackend;
+      }
+      if (event.deviceName.trim().isNotEmpty) {
+        _deviceName = event.deviceName.trim();
+      }
       _notify();
       return;
     }
@@ -874,6 +1335,12 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     }
     if (event is AsrErrorEvent) {
       if (event.fatal) {
+        if (_lookaheadActive &&
+            !_lookaheadFallbackUsed &&
+            _isLookaheadFallbackError(event.code)) {
+          _fallbackToWasapi(event.code);
+          return;
+        }
         _enterError(event.code, event.message);
       } else {
         debugPrint(
@@ -892,6 +1359,12 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     if (_phase == LocalAsrPhase.starting ||
         _phase == LocalAsrPhase.running ||
         _phase == LocalAsrPhase.error) {
+      if (_lookaheadActive &&
+          !_lookaheadFallbackUsed &&
+          _isLookaheadFallbackError(code)) {
+        _fallbackToWasapi(code);
+        return;
+      }
       _enterError(code, message);
     }
   }
@@ -913,6 +1386,8 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     _cancelCaptionTimers();
     _heldText = '';
     _resetPending = false;
+    _lookaheadActive = false;
+    _lookaheadTranslateInFlight = false;
     _updateFrame();
     _notify();
     unawaited(_sidecar.stop());
@@ -940,6 +1415,9 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     required bool muted,
     required double volume,
     required bool pipActive,
+    double? rate,
+    bool? buffering,
+    bool? heavyShaderActive,
   }) {
     if (_disposed || !identical(owner, _owner)) return;
     if (pipActive) {
@@ -948,6 +1426,35 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     }
     final paused = !playing;
     final silenced = muted || volume <= 0;
+    if (rate != null && rate.isFinite) _playbackRate = rate;
+    if (buffering != null) _buffering = buffering;
+    if (heavyShaderActive != null) _heavyShaderActive = heavyShaderActive;
+    if (_lookaheadActive) {
+      _silenced = silenced;
+      final pausedChanged = paused != _paused;
+      _paused = paused;
+      if (_phase == LocalAsrPhase.running) {
+        final now = DateTime.now();
+        final effectiveLookaheadMs = _resolveEffectiveLookaheadMs(now: now);
+        if (pausedChanged ||
+            _lastPlaybackIpcLookaheadMs != effectiveLookaheadMs) {
+          _lastPlaybackIpcAt = now;
+          _lastPlaybackIpcPaused = paused;
+          _lastPlaybackIpcPosMs = _playbackPosMs;
+          _lastPlaybackIpcLookaheadMs = effectiveLookaheadMs;
+          unawaited(
+            _sidecar.sendPlayback(
+              epoch: _epoch,
+              positionMs: _playbackPosMs,
+              paused: paused,
+              lookaheadMs: effectiveLookaheadMs,
+            ),
+          );
+        }
+      }
+      if (pausedChanged) _notify();
+      return;
+    }
     if (_phase == LocalAsrPhase.error) {
       _paused = paused;
       _silenced = silenced;
@@ -1021,6 +1528,31 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     }
     if (reason.isNotEmpty) {
       debugPrint('[asr] reset captions for $reason');
+    }
+    if (_lookaheadActive) {
+      if (reason == 'seek') return;
+      final currentOwner = _owner;
+      final currentTargetPid = _targetPid;
+      if (currentOwner != null && currentTargetPid != null) {
+        final refreshed = _resolveLookaheadSourceFor(currentOwner);
+        if (reason == 'page' || reason == 'load') {
+          unawaited(
+            activate(
+              owner: currentOwner,
+              targetPid: currentTargetPid,
+              threads: _activeThreads,
+              profile: _activeProfile,
+              language: _activeLanguage,
+              preferGpu: _preferGpu,
+              paused: _paused,
+              silenced: _silenced,
+              lookaheadSource: refreshed,
+            ),
+          );
+          return;
+        }
+      }
+      return;
     }
     _clearCaptionsAndReset();
     _updateFrame();
@@ -1142,6 +1674,12 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
     _heldText = '';
     _sentenceId = -1;
     _lastSeq = -1;
+    _clearLookaheadRuntimeState();
+    _playbackRate = 1.0;
+    _buffering = false;
+    _heavyShaderActive = false;
+    _lookaheadFallbackUsed = false;
+    _lookaheadFallbackReason = null;
     if (!activeFrame.value.isEmpty) {
       activeFrame.value = ActiveSubtitleFrame.empty;
     }
@@ -1169,7 +1707,9 @@ class LocalAsrController extends ChangeNotifier implements SubtitleOverlaySource
       case LocalAsrPhase.error:
         next = const ActiveSubtitleFrame(hint: errorHint);
       case LocalAsrPhase.running:
-        if (_silenced) {
+        if (_lookaheadActive) {
+          next = _resolveLookaheadFrame(_playbackPosMs);
+        } else if (_silenced) {
           next = const ActiveSubtitleFrame(hint: mutedHint);
         } else {
           final original = _displayPrimaryText();

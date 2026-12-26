@@ -80,7 +80,9 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('menu offers profile and tier options', (tester) async {
+  testWidgets('menu offers compact single-line profiles and expandable tier/force controls', (
+    tester,
+  ) async {
     ShaderTier? tier;
     UpscaleProfile? profile;
     var off = false;
@@ -100,39 +102,43 @@ void main() {
       ),
     );
 
-    expect(find.text('画质增强'), findsOneWidget);
-    expect(find.text('Anime4K 动漫'), findsOneWidget);
+    expect(find.text('Anime4K'), findsOneWidget);
+    expect(find.text('动漫'), findsOneWidget);
     expect(find.text('FSR + CAS'), findsOneWidget);
+    expect(find.text('锐化'), findsOneWidget);
+    expect(find.text('关闭'), findsOneWidget);
+    expect(find.text('档位'), findsOneWidget);
     expect(find.text('极致'), findsOneWidget);
     expect(find.text('均衡'), findsOneWidget);
     expect(find.text('效率'), findsOneWidget);
-    expect(find.text('关闭'), findsOneWidget);
-    expect(find.text('A+A 双重建 · 最清晰，高 GPU 负载'), findsOneWidget);
-    expect(find.text('画质与功耗平衡（推荐）'), findsOneWidget);
-    expect(find.text('轻度线稿锐化 · 低负载'), findsOneWidget);
-    expect(find.text('原画直出'), findsOneWidget);
+    // Verbose legacy copy removed.
+    expect(find.text('A+A 双重建 · 最清晰，高 GPU 负载'), findsNothing);
+    expect(find.text('画质与功耗平衡（推荐）'), findsNothing);
+    expect(find.text('轻度线稿锐化 · 低负载'), findsNothing);
+    expect(find.text('原画直出'), findsNothing);
     expect(find.text('强制超分'), findsNothing);
-    expect(find.byIcon(Icons.check_rounded), findsNWidgets(2));
+    expect(find.byIcon(Icons.check_rounded), findsOneWidget);
 
     await tester.tap(find.text('FSR + CAS'));
     await tester.pump();
     expect(profile, UpscaleProfile.videoFsr);
-    expect(closed, 1);
+    // Keeps popover open while adjusting profile/tier, matching VOD dock.
+    expect(closed, 0);
 
     await tester.tap(find.text('极致'));
     await tester.pump();
     expect(tier, ShaderTier.ultra);
-    expect(closed, 2);
+    expect(closed, 0);
 
     await tester.tap(find.text('关闭'));
     await tester.pump();
     expect(off, isTrue);
-    expect(closed, 3);
+    expect(closed, 0);
     expect(tester.takeException(), isNull);
   });
 
   testWidgets(
-    'force upscale switch reports changes and explains the off state',
+    'force upscale switch toggles when enabled and collapses when off',
     (tester) async {
       bool? forced;
       await tester.pumpWidget(
@@ -151,7 +157,6 @@ void main() {
         ),
       );
       expect(find.text('强制超分'), findsOneWidget);
-      expect(find.text('画质增强开启后生效'), findsNothing);
       await tester.tap(find.byKey(const Key('anime-force-upscale-switch')));
       await tester.pump();
       expect(forced, isTrue);
@@ -172,12 +177,15 @@ void main() {
           ),
         ),
       );
-      expect(find.text('画质增强开启后生效'), findsOneWidget);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('anime-shader-extension')), findsNothing);
+      expect(find.text('上次'), findsOneWidget);
+      expect(find.byIcon(Icons.check_rounded), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
 
-  testWidgets('menu marks the off row when enhancement is disabled', (
+  testWidgets('menu marks off and shows last badge when disabled', (
     tester,
   ) async {
     await tester.pumpWidget(
@@ -195,6 +203,8 @@ void main() {
       ),
     );
     expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+    expect(find.text('上次'), findsOneWidget);
+    expect(find.text('档位'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

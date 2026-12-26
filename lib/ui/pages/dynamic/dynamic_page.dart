@@ -97,8 +97,11 @@ class _DynamicPageState extends ConsumerState<DynamicPage>
     final current = ref.read(dynamicFeedProvider).asData?.value;
     if (current == null || !current.hasMore || current.loadingMore) return;
     _loadingMore = true;
-    await ref.read(dynamicFeedProvider.notifier).loadMore();
-    if (mounted) _loadingMore = false;
+    try {
+      await ref.read(dynamicFeedProvider.notifier).loadMore();
+    } finally {
+      if (mounted) _loadingMore = false;
+    }
   }
 
   void _openComments(DynamicItem item) {

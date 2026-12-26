@@ -279,21 +279,6 @@ class _AnimeDetailPageState extends ConsumerState<AnimeDetailPage> {
     );
   }
 
-  Future<void> _searchTag(String tag) async {
-    final sources = ref.read(animeRankedSourcesProvider);
-    if (sources.isEmpty) {
-      PiliToast.show(context, '请先在源管理中启用番源');
-      return;
-    }
-    final hit = await showAnimeSourcePicker(
-      context,
-      title: tag,
-      sources: sources,
-      alternateTitle: _detail?.originalTitle,
-    );
-    if (hit != null && mounted) _openHit(hit);
-  }
-
   Future<void> _copyTitle() async {
     await Clipboard.setData(ClipboardData(text: _item.title));
     if (mounted) PiliToast.show(context, '已复制标题');
@@ -682,20 +667,16 @@ class _AnimeDetailPageState extends ConsumerState<AnimeDetailPage> {
       runSpacing: 6,
       children: [
         for (final tag in tags)
-          InkWell(
-            borderRadius: BorderRadius.circular(6),
-            onTap: () => unawaited(_searchTag(tag)),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
-              decoration: BoxDecoration(
-                color: cs.surfaceContainerHigh,
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: cs.outlineVariant),
-              ),
-              child: Text(
-                tag,
-                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
-              ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerHigh,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: cs.outlineVariant),
+            ),
+            child: Text(
+              tag,
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
             ),
           ),
         if (detail.tags.length > 10)
@@ -1002,49 +983,131 @@ class _SectionTitle extends StatelessWidget {
   }
 }
 
-class _FullStaffDialog extends StatelessWidget {
+class _FullStaffDialog extends StatefulWidget {
   const _FullStaffDialog({required this.groups});
 
   final List<AnimeStaffGroup> groups;
 
   @override
+  State<_FullStaffDialog> createState() => _FullStaffDialogState();
+}
+
+class _FullStaffDialogState extends State<_FullStaffDialog> {
+  final _searchCtrl = TextEditingController();
+  String _query = '';
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  List<AnimeStaffGroup> _filteredGroups() {
+    final q = _query.trim().toLowerCase();
+    if (q.isEmpty) return widget.groups;
+    final result = <AnimeStaffGroup>[];
+    for (final group in widget.groups) {
+      if (group.role.toLowerCase().contains(q)) {
+        result.add(group);
+        continue;
+      }
+      final matchedNames = [
+        for (final name in group.names)
+          if (name.toLowerCase().contains(q)) name,
+      ];
+      if (matchedNames.isNotEmpty) {
+        result.add(AnimeStaffGroup(role: group.role, names: matchedNames));
+      }
+    }
+    return result;
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final total = animeStaffTotalMembers(groups);
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    final outerBorder = cs.onSurface.withValues(alpha: dark ? 0.10 : 0.12);
+    final dividerColor = cs.onSurface.withValues(alpha: dark ? 0.08 : 0.09);
+    final cardBorder = cs.onSurface.withValues(alpha: dark ? 0.06 : 0.08);
+    final searchBorder = cs.onSurface.withValues(alpha: dark ? 0.09 : 0.10);
+    final total = animeStaffTotalMembers(widget.groups);
+    final showSearch = total > 12 || widget.groups.length > 4;
+    final visible = _filteredGroups();
+    final featured = animeFeaturedStaffGroups(visible);
+    final featuredRoles = <String>{for (final g in featured) g.role};
+    final others = [
+      for (final group in visible)
+        if (!featuredRoles.contains(group.role)) group,
+    ];
+    final isFiltering = _query.trim().isNotEmpty;
+    final visibleTotal = animeStaffTotalMembers(visible);
+
     return Dialog(
       backgroundColor: cs.surfaceContainer,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: cs.outlineVariant),
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: outerBorder),
       ),
       child: ConstrainedBox(
         constraints: BoxConstraints(
-          maxWidth: 560,
-          maxHeight: MediaQuery.sizeOf(context).height * 0.72,
+          maxWidth: 720,
+          maxHeight: MediaQuery.sizeOf(context).height * 0.80,
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(18, 14, 8, 12),
+              padding: const EdgeInsets.fromLTRB(22, 14, 12, 12),
               child: Row(
                 children: [
                   Text(
                     '完整名单',
                     style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
                       color: cs.onSurface,
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Text(
-                    '共 $total 人',
-                    style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                  const SizedBox(width: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerHigh,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: cardBorder),
+                    ),
+                    child: Text(
+                      '共 $total 人',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                        color: cs.onSurfaceVariant,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
                   ),
-                  const Spacer(),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      isFiltering
+                          ? '匹配 $visibleTotal 人'
+                          : '${widget.groups.length} 个职位',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: cs.onSurfaceVariant.withValues(alpha: 0.78),
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
                   IconButton(
                     tooltip: '关闭',
                     onPressed: () => Navigator.of(context).pop(),
@@ -1057,22 +1120,133 @@ class _FullStaffDialog extends StatelessWidget {
                 ],
               ),
             ),
-            Divider(height: 1, thickness: 1, color: cs.outlineVariant),
-            Flexible(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(18, 8, 18, 18),
-                child: Column(
-                  children: [
-                    for (var index = 0; index < groups.length; index++) ...[
-                      _staffRow(cs, groups[index]),
-                      if (index != groups.length - 1)
-                        Divider(
-                          height: 1,
-                          thickness: 1,
-                          color: cs.outlineVariant.withValues(alpha: 0.45),
+            if (showSearch)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(22, 0, 22, 14),
+                child: SizedBox(
+                  height: 36,
+                  child: TextField(
+                    key: const Key('staff-dialog-search'),
+                    controller: _searchCtrl,
+                    onChanged: (value) => setState(() => _query = value),
+                    style: TextStyle(fontSize: 12.5, color: cs.onSurface),
+                    decoration: InputDecoration(
+                      hintText: '搜索职位或人名...',
+                      hintStyle: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant.withValues(alpha: 0.72),
+                      ),
+                      prefixIcon: Icon(
+                        Icons.search_rounded,
+                        size: 16,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      prefixIconConstraints: const BoxConstraints(
+                        minWidth: 36,
+                        minHeight: 36,
+                      ),
+                      suffixIcon: isFiltering
+                          ? IconButton(
+                              tooltip: '清空',
+                              padding: EdgeInsets.zero,
+                              iconSize: 15,
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                setState(() => _query = '');
+                              },
+                              icon: Icon(
+                                Icons.close_rounded,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            )
+                          : null,
+                      suffixIconConstraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                      filled: true,
+                      fillColor: cs.surfaceContainerLow,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 0,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide(color: searchBorder),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide(color: searchBorder),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide(
+                          color: cs.primary.withValues(alpha: 0.75),
                         ),
-                    ],
-                  ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            Divider(height: 1, thickness: 1, color: dividerColor),
+            Flexible(
+              child: SelectionArea(
+                contextMenuBuilder: buildPiliSelectableContextMenu,
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(22, 16, 22, 22),
+                  child: visible.isEmpty
+                      ? Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 42),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.search_off_rounded,
+                                size: 28,
+                                color: cs.onSurfaceVariant.withValues(
+                                  alpha: 0.55,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Text(
+                                '未找到匹配的职位或人名',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (featured.isNotEmpty) ...[
+                              _sectionHeader(
+                                cs,
+                                title: '核心主创',
+                                count: featured.length,
+                              ),
+                              const SizedBox(height: 10),
+                              _featuredGrid(cs, featured, cardBorder),
+                            ],
+                            if (featured.isNotEmpty && others.isNotEmpty)
+                              const SizedBox(height: 20),
+                            if (others.isNotEmpty) ...[
+                              _sectionHeader(
+                                cs,
+                                title: '制作阵容',
+                                count: others.length,
+                              ),
+                              const SizedBox(height: 10),
+                              for (var i = 0; i < others.length; i++) ...[
+                                _productionCard(cs, others[i], cardBorder),
+                                if (i != others.length - 1)
+                                  const SizedBox(height: 8),
+                              ],
+                            ],
+                          ],
+                        ),
                 ),
               ),
             ),
@@ -1082,31 +1256,227 @@ class _FullStaffDialog extends StatelessWidget {
     );
   }
 
-  Widget _staffRow(ColorScheme cs, AnimeStaffGroup group) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 92,
-            child: Text(
-              group.role,
-              style: TextStyle(
-                fontSize: 11.5,
-                height: 1.45,
-                color: cs.onSurfaceVariant,
+  Widget _sectionHeader(
+    ColorScheme cs, {
+    required String title,
+    required int count,
+  }) {
+    return Row(
+      children: [
+        Container(
+          width: 3,
+          height: 13,
+          decoration: BoxDecoration(
+            color: cs.primary,
+            borderRadius: BorderRadius.circular(2),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          title,
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w600,
+            color: cs.onSurface,
+          ),
+        ),
+        const SizedBox(width: 6),
+        Text(
+          '$count',
+          style: TextStyle(
+            fontSize: 11,
+            color: cs.onSurfaceVariant.withValues(alpha: 0.75),
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _featuredGrid(
+    ColorScheme cs,
+    List<AnimeStaffGroup> groups,
+    Color cardBorder,
+  ) {
+    // Place multi-name roles (spanning full width) after compact pairs so
+    // two-column cards stay symmetrically packed without orphaned gaps.
+    final compact = [
+      for (final group in groups)
+        if (group.names.length <= 3) group,
+    ];
+    final wideGroups = [
+      for (final group in groups)
+        if (group.names.length > 3) group,
+    ];
+    final ordered = [...compact, ...wideGroups];
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final twoCol = constraints.maxWidth >= 460;
+        const spacing = 10.0;
+        final halfWidth = (constraints.maxWidth - spacing) / 2;
+        return Wrap(
+          spacing: spacing,
+          runSpacing: spacing,
+          children: [
+            for (final group in ordered)
+              SizedBox(
+                width: !twoCol || group.names.length > 3
+                    ? constraints.maxWidth
+                    : halfWidth,
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(14, 9, 14, 10),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: cardBorder),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              group.role,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                                color: cs.primary,
+                              ),
+                            ),
+                          ),
+                          if (group.names.length > 1) ...[
+                            const SizedBox(width: 6),
+                            _countPill(cs, group.names.length),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        group.names.join(' / '),
+                        style: TextStyle(
+                          fontSize: 13,
+                          height: 1.5,
+                          fontWeight: FontWeight.w500,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              group.names.join(' / '),
-              style: TextStyle(fontSize: 12, height: 1.45, color: cs.onSurface),
-            ),
-          ),
-        ],
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _productionCard(
+    ColorScheme cs,
+    AnimeStaffGroup group,
+    Color cardBorder,
+  ) {
+    final isLarge = group.names.length > 5;
+    final namesText = Text(
+      group.names.join(' / '),
+      style: TextStyle(
+        fontSize: 12.5,
+        height: 1.7,
+        color: cs.onSurface.withValues(alpha: 0.88),
+      ),
+    );
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 11, 14, 12),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: cardBorder),
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (isLarge || constraints.maxWidth < 460) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        group.role,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                    ),
+                    if (group.names.length > 1) ...[
+                      const SizedBox(width: 8),
+                      _countPill(cs, group.names.length, suffix: ' 人'),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 8),
+                namesText,
+              ],
+            );
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 128,
+                child: Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        group.role,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.7,
+                          fontWeight: FontWeight.w500,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    if (group.names.length > 1) ...[
+                      const SizedBox(width: 6),
+                      _countPill(cs, group.names.length),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(child: namesText),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _countPill(ColorScheme cs, int count, {String suffix = ''}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        '$count$suffix',
+        style: TextStyle(
+          fontSize: 10,
+          height: 1.35,
+          fontWeight: FontWeight.w500,
+          color: cs.onSurfaceVariant,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
       ),
     );
   }
@@ -1302,6 +1672,7 @@ class _CharacterAvatar extends StatelessWidget {
         child: BiliNetworkImage(
           url: url,
           fit: BoxFit.cover,
+          alignment: Alignment.topCenter,
           memCacheWidth: 96,
           borderRadius: BorderRadius.circular(21),
           fallback: _initial(context),

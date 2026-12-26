@@ -1,8 +1,44 @@
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+
+typedef _MoveFileExWNative = Int32 Function(
+  Pointer<Uint16> lpExistingFileName,
+  Pointer<Uint16> lpNewFileName,
+  Uint32 dwFlags,
+);
+typedef _MoveFileExWDart = int Function(
+  Pointer<Uint16> lpExistingFileName,
+  Pointer<Uint16> lpNewFileName,
+  int dwFlags,
+);
+typedef _GetLastErrorNative = Uint32 Function();
+typedef _GetLastErrorDart = int Function();
+typedef _GetProcessHeapNative = IntPtr Function();
+typedef _GetProcessHeapDart = int Function();
+typedef _HeapAllocNative = Pointer<Void> Function(
+  IntPtr hHeap,
+  Uint32 dwFlags,
+  IntPtr dwBytes,
+);
+typedef _HeapAllocDart = Pointer<Void> Function(
+  int hHeap,
+  int dwFlags,
+  int dwBytes,
+);
+typedef _HeapFreeNative = Int32 Function(
+  IntPtr hHeap,
+  Uint32 dwFlags,
+  Pointer<Void> lpMem,
+);
+typedef _HeapFreeDart = int Function(
+  int hHeap,
+  int dwFlags,
+  Pointer<Void> lpMem,
+);
 
 /// Resolves a directory the app can actually write to. Windows can deny the
 /// path_provider company directory (for example under restricted accounts or
@@ -26,6 +62,7 @@ abstract final class AppStorage {
   ];
 
   static Future<Directory>? _rootFuture;
+  static int _atomicWriteSeq = 0;
 
   /// Single-flight entry for the application data directory.
   ///
@@ -71,13 +108,105 @@ abstract final class AppStorage {
     }
   }
 
-  static Future<void> writeFileAtomically(File file, String contents) {
-    final temp = File('${file.path}.tmp');
-    return retryFileSystem(() async {
-      await temp.writeAsString(contents, flush: true);
-      if (await file.exists()) await file.delete();
-      await temp.rename(file.path);
+  static void _replaceFileAtomicallySync(String tempPath, String targetPath) {
+    if (!Platform.isWindows) {
+      File(tempPath).renameSync(targetPath);
+      return;
+    }
+    final kernel32 = DynamicLibrary.open('kernel32.dll');
+    final moveFileEx = kernel32
+        .lookupFunction<_MoveFileExWNative, _MoveFileExWDart>('MoveFileExW');
+    final getLastError = kernel32
+        .lookupFunction<_GetLastErrorNative, _GetLastErrorDart>('GetLastError');
+    final getProcessHeap = kernel32
+        .lookupFunction<_GetProcessHeapNative, _GetProcessHeapDart>(
+          'GetProcessHeap',
+        );
+    final heapAlloc = kernel32.lookupFunction<_HeapAllocNative, _HeapAllocDart>(
+      'HeapAlloc',
+    );
+    final heapFree = kernel32.lookupFunction<_HeapFreeNative, _HeapFreeDart>(
+      'HeapFree',
+    );
+    final heap = getProcessHeap();
+    if (heap == 0) {
+      throw FileSystemException(
+        '无法获取进程堆',
+        targetPath,
+        const OSError('GetProcessHeap failed', 0),
+      );
+    }
+    Pointer<Uint16> allocUtf16(String value) {
+      final units = value.codeUnits;
+      final ptr = heapAlloc(heap, 0, (units.length + 1) * 2).cast<Uint16>();
+      if (ptr == nullptr) {
+        throw FileSystemException(
+          '分配路径缓冲区失败',
+          targetPath,
+          const OSError('HeapAlloc failed', 0),
+        );
+      }
+      final list = ptr.asTypedList(units.length + 1);
+      list.setRange(0, units.length, units);
+      list[units.length] = 0;
+      return ptr;
+    }
+
+    final src = allocUtf16(tempPath);
+    final dst = allocUtf16(targetPath);
+    try {
+      // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8)
+      final ok = moveFileEx(src, dst, 0x1 | 0x8);
+      if (ok == 0) {
+        final code = getLastError();
+        throw FileSystemException(
+          '原子替换文件失败',
+          targetPath,
+          OSError('MoveFileExW failed', code),
+        );
+      }
+    } finally {
+      heapFree(heap, 0, src.cast<Void>());
+      heapFree(heap, 0, dst.cast<Void>());
+    }
+  }
+
+  /// Atomically replaces [target] with [temp] on the same volume without
+  /// pre-deleting [target].
+  static Future<void> replaceFileAtomically(File temp, File target) async {
+    await retryFileSystem(() async {
+      _replaceFileAtomicallySync(temp.path, target.path);
     });
+  }
+
+  /// Writes [bytes] to a unique temp file and atomically replaces [file]
+  /// without pre-deleting the existing target.
+  static Future<void> writeBytesAtomically(File file, List<int> bytes) async {
+    final seq = ++_atomicWriteSeq;
+    final temp = File('${file.path}.$pid.$seq.tmp');
+    try {
+      await temp.writeAsBytes(bytes, flush: true);
+      await replaceFileAtomically(temp, file);
+    } catch (_) {
+      try {
+        if (await temp.exists()) await temp.delete();
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  static Future<void> writeFileAtomically(File file, String contents) async {
+    final seq = ++_atomicWriteSeq;
+    final temp = File('${file.path}.$pid.$seq.tmp');
+    try {
+      await temp.writeAsString(contents, flush: true);
+      await replaceFileAtomically(temp, file);
+    } catch (_) {
+      try {
+        if (await temp.exists()) await temp.delete();
+      } catch (_) {}
+      rethrow;
+    }
   }
 
   static Future<Directory> _resolveRoot(

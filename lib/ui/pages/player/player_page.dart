@@ -269,7 +269,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with RouteAware {
     final session = _session;
     if (session != null) {
       session.removeListener(_onSessionChanged);
+      session.positionNotifier.removeListener(_onSessionPositionChanged);
+      session.rateNotifier.removeListener(_onSessionRateChanged);
       session.onLocalCaptionReset = null;
+      session.onLocalSeek = null;
+      _localAsr.setLookaheadSource(session, null);
       unawaited(_localAsr.disable(owner: session));
       if (identical(ActivePlayerRegistry.session, session)) {
         ActivePlayerRegistry.session = null;
@@ -392,16 +396,97 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with RouteAware {
     session.onLocalCaptionReset = (reason) {
       _localAsr.resetForMediaChange(owner: session, reason: reason);
     };
+    session.onLocalSeek = (target) {
+      _localAsr.syncPlaybackPosition(
+        owner: session,
+        position: target,
+        paused: !session.playing,
+        explicitSeek: true,
+        rate: session.rate,
+        buffering: session.buffering,
+        heavyShaderActive: session.heavyShaderActive,
+      );
+    };
   }
 
-  void _syncLocalAsr(PlayerSession session) {
-    _localAsr.setMediaTitle(session.video?.title);
+  void _onSessionPositionChanged() {
+    final session = _session;
+    if (session == null || !_localAsr.isOwnerSelected(session)) return;
+    _localAsr.syncPlaybackPosition(
+      owner: session,
+      position: session.positionNotifier.value,
+      paused: !session.playing,
+      rate: session.rate,
+      buffering: session.buffering,
+      heavyShaderActive: session.heavyShaderActive,
+    );
+  }
+
+  void _onSessionRateChanged() {
+    final session = _session;
+    if (session == null || !_localAsr.isOwnerSelected(session)) return;
     _localAsr.syncSession(
       owner: session,
       playing: session.playing,
       muted: session.muted,
       volume: session.volume,
       pipActive: session.pipActive || _enteringPip,
+      rate: session.rate,
+      buffering: session.buffering,
+      heavyShaderActive: session.heavyShaderActive,
+    );
+  }
+
+  void _syncLocalAsr(PlayerSession session) {
+    _localAsr.setMediaTitle(session.video?.title);
+    final audio = session.activeAudioStream;
+    if (session.ready && audio != null) {
+      final preferred = audio.preferredUrl;
+      final backupCandidates = [audio.baseUrl, ...audio.backupUrls]
+          .where((u) => u.isNotEmpty && u != preferred)
+          .toList(growable: false);
+      final headers = session.activeStreamHeaders;
+      var userAgent = '';
+      var referer = '';
+      var cookie = '';
+      final extra = <String>[];
+      for (final entry in headers.entries) {
+        final k = entry.key.toLowerCase();
+        if (k == 'user-agent') {
+          userAgent = entry.value;
+        } else if (k == 'referer' || k == 'referrer') {
+          referer = entry.value;
+        } else if (k == 'cookie') {
+          cookie = entry.value;
+        } else if (entry.value.isNotEmpty) {
+          extra.add('${entry.key}: ${entry.value}');
+        }
+      }
+      _localAsr.setLookaheadSource(
+        session,
+        AsrLookaheadSource(
+          mediaUrl: preferred,
+          backupUrl: backupCandidates.isNotEmpty ? backupCandidates.first : '',
+          userAgent: userAgent,
+          referer: referer,
+          cookie: cookie,
+          headers: extra,
+          positionMs: session.position.inMilliseconds,
+          isPgc: false,
+        ),
+      );
+    } else {
+      _localAsr.setLookaheadSource(session, null);
+    }
+    _localAsr.syncSession(
+      owner: session,
+      playing: session.playing,
+      muted: session.muted,
+      volume: session.volume,
+      pipActive: session.pipActive || _enteringPip,
+      rate: session.rate,
+      buffering: session.buffering,
+      heavyShaderActive: session.heavyShaderActive,
     );
   }
 
@@ -428,6 +513,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with RouteAware {
     _applySettingsToSession(session, settings);
     _bindSessionCallbacks(session);
     session.addListener(_onSessionChanged);
+    session.positionNotifier.addListener(_onSessionPositionChanged);
+    session.rateNotifier.addListener(_onSessionRateChanged);
     ActivePlayerRegistry.session = session;
     ActivePlayerRegistry.lastBvid = parsed;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -572,7 +659,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with RouteAware {
         : null;
     if (session != null) {
       session.removeListener(_onSessionChanged);
+      session.positionNotifier.removeListener(_onSessionPositionChanged);
+      session.rateNotifier.removeListener(_onSessionRateChanged);
       session.onLocalCaptionReset = null;
+      session.onLocalSeek = null;
+      _localAsr.setLookaheadSource(session, null);
       unawaited(_localAsr.disable(owner: session));
     }
     if (keptForPip) {
@@ -1116,17 +1207,25 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with RouteAware {
           preferredLang: next.biliSubtitlePreferredLang,
         );
       }
+      final shaderProfileChanged =
+          previous?.shaderProfile != next.shaderProfile;
       final pipelineChanged =
-          previous?.shaderProfile != next.shaderProfile ||
+          shaderProfileChanged ||
           previous?.shaderTier != next.shaderTier ||
           previous?.forceUpscale != next.forceUpscale ||
           previous?.rtxVsr != next.rtxVsr ||
           previous?.outputDriver != next.outputDriver ||
           previous?.hardwareDecoding != next.hardwareDecoding;
       if (pipelineChanged) {
+        // Keep the session-local shader toggle untouched when unrelated
+        // pipeline fields (such as hardwareDecoding or driver) change.
+        final targetProfile = shaderProfileChanged
+            ? next.shaderProfile
+            : session.shaderProfile;
+        session.preferredShaderProfile = next.shaderProfile;
         unawaited(
           session.applyPipeline(
-            profile: next.shaderProfile,
+            profile: targetProfile,
             tier: next.shaderTier,
             forceUpscale: next.forceUpscale,
             vsr: next.rtxVsr,
@@ -1218,6 +1317,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with RouteAware {
           _resumeToastShownForSession = false;
           session.initialPosition = widget.initialPosition;
           session.addListener(_onSessionChanged);
+          session.positionNotifier.addListener(_onSessionPositionChanged);
+          session.rateNotifier.addListener(_onSessionRateChanged);
           ActivePlayerRegistry.session = session;
           ActivePlayerRegistry.lastBvid = parsed;
           final openPreview = widget.preview;
@@ -1699,6 +1800,14 @@ class _VideoStageState extends ConsumerState<_VideoStage>
         event is WindowMinimizedEvent ||
         event is WindowClosedEvent) {
       _holdBoost.cancelAndRestore();
+    }
+    if (event is WindowClosedEvent) {
+      // Immediately silence mpv and abort translation/sidecar before Flutter
+      // engine teardown so active HTTPS sockets never cause ghost audio.
+      widget.session.requestExit(silencePlayer: true);
+      unawaited(
+        ref.read(localAsrControllerProvider).disable(owner: widget.session),
+      );
     }
   }
 

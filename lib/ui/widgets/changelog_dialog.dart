@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -7,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/update/app_version.dart';
 import '../../core/update/changelog_repository.dart';
+import '../../core/webview/in_app_link_policy.dart';
 import '../../core/widgets/pili_loader.dart';
 import '../../core/widgets/pili_toast.dart';
 import '../../models/update_manifest.dart';
@@ -118,7 +118,7 @@ class _ChangelogDialogState extends ConsumerState<ChangelogDialog> {
       return;
     }
     try {
-      await Process.start('cmd', ['/c', 'start', '', url], runInShell: true);
+      await launchExternalBrowserUri(uri);
     } catch (error) {
       if (!mounted) return;
       PiliToast.show(

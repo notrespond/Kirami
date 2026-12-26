@@ -787,15 +787,19 @@ abstract final class PlayerEngine {
   static List<List<String>> externalHeaderCommands(
     Map<String, String> headers,
   ) {
+    final keyPattern = RegExp(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$");
+    bool safeValue(String v) =>
+        !v.contains('\r') && !v.contains('\n') && !v.contains('\u0000');
     return [
       ['change-list', 'http-header-fields', 'clr', ''],
       for (final entry in headers.entries)
-        [
-          'change-list',
-          'http-header-fields',
-          'append',
-          '${entry.key}: ${entry.value}',
-        ],
+        if (keyPattern.hasMatch(entry.key.trim()) && safeValue(entry.value))
+          [
+            'change-list',
+            'http-header-fields',
+            'append',
+            '${entry.key.trim()}: ${entry.value}',
+          ],
     ];
   }
 
